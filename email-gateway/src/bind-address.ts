@@ -41,3 +41,11 @@ export function exposureWarning(address: string, adminToken: string | undefined)
     'Set ADMIN_TOKEN, or bind to 127.0.0.1 (in Docker, keep the 127.0.0.1:PORT:PORT port mapping).'
   );
 }
+
+/**
+ * A non-loopback bind with no ADMIN_TOKEN refuses to start, unless ALLOW_NO_ADMIN_TOKEN=true says the port
+ * is reachable from loopback only anyway (docker-compose publishes it as 127.0.0.1:PORT:PORT and sets it).
+ */
+export function refusesToStart(address: string, adminToken: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  return exposureWarning(address, adminToken) !== null && (env.ALLOW_NO_ADMIN_TOKEN ?? '').trim().toLowerCase() !== 'true';
+}

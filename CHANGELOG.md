@@ -3,6 +3,14 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-02
+
+### Fix: a gateway no longer starts with an open API on the network (B017)
+
+Gateway versions: slack-gateway 0.1.6, email-gateway 0.1.6, discord-gateway 0.1.5, whatsapp-gateway 0.1.5, google-chat-gateway 0.1.6.
+
+A gateway bound to a non-loopback address with no `ADMIN_TOKEN` used to start with a warning, and anyone who could reach the port could use the management API. It now refuses to start and says why. It still starts when a token is set, when it is bound to loopback, or when `ALLOW_NO_ADMIN_TOKEN=true` says the port is reachable from loopback only. `docker-compose.yml` sets that flag, because it publishes each port as `127.0.0.1:PORT:PORT` while the image binds `0.0.0.0` inside the container. A plain `docker run -p PORT:PORT` without a token now stops. Hostnames other than `localhost` count as non-loopback (no DNS lookup), which only errs on the safe side. Tests in each gateway's `bind-address.test.ts`.
+
 ## 2026-10-28 (4)
 
 ### Fix: a reply could fail with "No such file or directory" in the gateway inbox

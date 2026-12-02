@@ -3,6 +3,9 @@ services:
     build: ./discord-gateway
     ports:
       - "127.0.0.1:3023:3023"
+    environment:
+      # The port above is published on 127.0.0.1 only, so the API may run without ADMIN_TOKEN (B017)
+      - ALLOW_NO_ADMIN_TOKEN=true
     env_file:
       - ./discord-gateway/.env
     restart: unless-stopped
@@ -11,6 +14,9 @@ services:
     build: ./slack-gateway
     ports:
       - "127.0.0.1:3022:3022"
+    environment:
+      # The port above is published on 127.0.0.1 only, so the API may run without ADMIN_TOKEN (B017)
+      - ALLOW_NO_ADMIN_TOKEN=true
     env_file:
       - ./slack-gateway/.env
     restart: unless-stopped
@@ -19,6 +25,9 @@ services:
     build: ./google-chat-gateway
     ports:
       - "127.0.0.1:3024:3024"
+    environment:
+      # The port above is published on 127.0.0.1 only, so the API may run without ADMIN_TOKEN (B017)
+      - ALLOW_NO_ADMIN_TOKEN=true
     env_file:
       - ./google-chat-gateway/.env
     restart: unless-stopped
@@ -27,6 +36,9 @@ services:
     build: ./email-gateway
     ports:
       - "127.0.0.1:3020:3020"
+    environment:
+      # The port above is published on 127.0.0.1 only, so the API may run without ADMIN_TOKEN (B017)
+      - ALLOW_NO_ADMIN_TOKEN=true
     env_file:
       - ./email-gateway/.env
     restart: unless-stopped
@@ -35,6 +47,9 @@ services:
     build: ./whatsapp-gateway
     ports:
       - "127.0.0.1:3021:3021"
+    environment:
+      # The port above is published on 127.0.0.1 only, so the API may run without ADMIN_TOKEN (B017)
+      - ALLOW_NO_ADMIN_TOKEN=true
     env_file:
       - ./whatsapp-gateway/.env
     restart: unless-stopped

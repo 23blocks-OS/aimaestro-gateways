@@ -5,6 +5,7 @@ import {
   isLoopbackAddress,
   formatHttpUrl,
   exposureWarning,
+  refusesToStart,
 } from '../bind-address.js';
 
 describe('resolveBindAddress', () => {
@@ -49,5 +50,19 @@ describe('exposureWarning', () => {
     assert.strictEqual(exposureWarning('127.0.0.1', ''), null);
     assert.strictEqual(exposureWarning('0.0.0.0', 'secret'), null);
     assert.ok(!(exposureWarning('0.0.0.0', undefined) ?? '').includes('secret'));
+  });
+});
+
+describe('refusesToStart (B017)', () => {
+  it('refuses a non-loopback bind with no token', () => {
+    assert.strictEqual(refusesToStart('0.0.0.0', '', {}), true);
+    assert.strictEqual(refusesToStart('192.168.1.5', undefined, {}), true);
+    assert.strictEqual(refusesToStart('gateway.example', '', {}), true);
+  });
+  it('starts with a token, on loopback, or when told the port is loopback-only', () => {
+    assert.strictEqual(refusesToStart('0.0.0.0', 'secret', {}), false);
+    assert.strictEqual(refusesToStart('127.0.0.1', '', {}), false);
+    assert.strictEqual(refusesToStart('::1', '', {}), false);
+    assert.strictEqual(refusesToStart('0.0.0.0', '', { ALLOW_NO_ADMIN_TOKEN: 'true' }), false);
   });
 });
