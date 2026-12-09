@@ -7,7 +7,7 @@ gateway versions they changed.
 
 - lark-gateway: a reply on an old thread is not sent when the person's slug now names a different Lark user.
 - lark-gateway: queued message files no longer hold Lark's verification token (card-action files already did not).
-- Docs: ALLOW_NO_ADMIN_TOKEN, and the live-Lark note in the README table.
+- Docs: ALLOW_NO_ADMIN_TOKEN (lark README, .env.example and, in a follow-up, the root README, which wrongly said the gateway only warns), the live-Lark note, and the inbound retry limit (100 attempts, not eight).
 
 ## 2026-12-09
 
