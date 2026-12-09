@@ -949,3 +949,25 @@ test('@AIM tags override routing only for admins and alternate-agent content is 
     globalThis.fetch = oldFetch;
   }
 });
+
+test('a queued message file never holds the verification token', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lark-token-'));
+  const routing: RoutingConfig = { people: {}, default_reply_unknown: '', disabled_person: '', group_pointer: '' };
+  const processor = new InboundProcessor(
+    { stateDir: dir } as GatewayConfig,
+    () => routing,
+    new DedupeStore(path.join(dir, 'dedupe.json')),
+    new ThreadStore(path.join(dir, 'threads.json')),
+    {} as LarkOps,
+  );
+  (processor as unknown as { busy: boolean }).busy = true; // keep the file in the queue to read it
+  processor.enqueue({
+    schema: '2.0',
+    token: 'VERIFY-SECRET',
+    header: { event_id: 'e1', token: 'VERIFY-SECRET', event_type: 'im.message.receive_v1' },
+    event: { message: { message_id: 'om_1', chat_id: 'oc_1', content: '{"text":"hi"}' } },
+  } as never);
+  const queued = fs.readFileSync(path.join(dir, 'inbound-queue', 'om_1.json'), 'utf8');
+  assert.ok(queued.includes('om_1'));
+  assert.ok(!queued.includes('VERIFY-SECRET'));
+});

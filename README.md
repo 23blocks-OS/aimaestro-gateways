@@ -38,7 +38,7 @@ AI Maestro Gateways solve all of this with a consistent architecture across 4 pl
 | [**Discord**](./discord-gateway/) | discord.js v14 (Gateway Intents) | Slash commands, thread support, DMs, guild channels | Production |
 | [**Slack**](./slack-gateway/) | Bolt SDK (Socket Mode) | App mentions, threads, DMs, multi-workspace | Production |
 | [**Google Chat**](./google-chat-gateway/) | Chat API + Cloud Pub/Sub (pull, no public URL) | DMs, @mentions in spaces, threads, one shared app or one app per agent | New (tested with fake events; not yet run against a live Workspace) |
-| [**Lark**](./lark-gateway/) | @larksuiteoapi/node-sdk (long connection) | Sender routing, DMs, interactive cards, attachments, button actions | New (tested with fake events; not yet run against a live Lark app) |
+| [**Lark**](./lark-gateway/) | @larksuiteoapi/node-sdk (long connection) | Sender routing, DMs, interactive cards, attachments, button actions | New (run against a live Lark app by its contributor; our tests use fake events) |
 | [**Email**](./email-gateway/) | Mandrill webhooks + SMTP | Inbound parsing, SPF/DKIM trust, management UI | Production |
 | [**WhatsApp**](./whatsapp-gateway/) | Baileys (WhatsApp Web) | QR login, media handling, group support | Beta |
 
