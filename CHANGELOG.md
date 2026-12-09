@@ -3,6 +3,32 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-09
+
+### lark-gateway 0.1.0 (new), by Camilo Caceres (#13)
+
+Connects one Lark/Feishu bot app to AI Maestro through AMP over Lark's persistent long connection: per-person
+`open_id` routing (agents see a person slug, never the raw id), prompt-injection scanning, a durable inbound queue with
+24-hour dedupe, thread context, attachments both ways, Markdown cards and buttons, owner-checked card actions, progress
+reactions, retries with parking, management endpoints and Docker packaging. Run against a live Lark app by the author;
+see `lark-gateway/README.md` for the Console setup and the smoke procedure.
+
+Changed in review, before merge:
+
+- Routing in `routing.yaml` decides every time. An agent can no longer reach a person through an old thread after the
+  person was moved to another agent, removed or disabled; the same goes for a person's replies to old messages and for
+  clicks on old buttons.
+- A button's value always reaches the agent wrapped and scanned as outside content.
+- HTTP callback mode (opt-in) needs `LARK_ENCRYPT_KEY` as well, so Lark signs each request, and refuses requests older
+  than five minutes. The verification token is no longer written into the queue files.
+- An agent's attachment URL is fetched only as AI Maestro's own attachment route at `AMP_MAESTRO_URL`, without
+  redirects, and downloads stop at 25 MB while reading instead of after.
+- A wrong or rotated `AMP_API_KEY` (401) and a Lark rate limit (230020) are retried instead of parking messages.
+- A message AMP accepted while the gateway was stopping is not sent again after the restart; the inbound queue drains
+  in arrival order.
+- The management API refuses to start open on a non-loopback address (B017), as in the other gateways.
+- `ws` updated for GHSA-37g9-w4hg-h9qr; a duplicate example routing file removed.
+
 ## 2026-12-02
 
 ### Fix: a gateway no longer starts with an open API on the network (B017)
@@ -100,7 +126,7 @@ names could be `..`. They now go through `safeSegment`, so they stay one plain p
   google-chat, fixed by @google-cloud/pubsub 4 to 6.
 - low: esbuild (GHSA-g7r4-m6w7-qqqr, dev server), @babel/core (GHSA-4x5r-pxfx-6jf8).
 
-## Unreleased
+## 2026-10-28 (Google Chat gateway)
 
 ### google-chat-gateway 0.1.0 (new)
 
