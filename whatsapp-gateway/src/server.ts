@@ -8,7 +8,7 @@
 import { timingSafeEqual } from 'crypto';
 import express, { Request, Response, NextFunction } from 'express';
 import { loadConfig } from './config.js';
-import { resolveBindAddress, formatHttpUrl, exposureWarning } from './bind-address.js';
+import { resolveBindAddress, formatHttpUrl, exposureWarning, refusesToStart } from './bind-address.js';
 import { createSession, getStatus, getSelfJid, closeSession } from './session.js';
 import { handleInboundMessage } from './inbound.js';
 import { startOutboundPoller } from './outbound.js';
@@ -96,6 +96,10 @@ async function main(): Promise<void> {
 
   const bindAddress = resolveBindAddress();
   const exposure = exposureWarning(bindAddress, config.adminToken);
+  if (refusesToStart(bindAddress, config.adminToken)) {
+    console.error(`\n!!! ${exposure}\nNot starting. Set ADMIN_TOKEN, or bind to 127.0.0.1, or set ALLOW_NO_ADMIN_TOKEN=true if the port is published to loopback only.\n`);
+    process.exit(1);
+  }
   if (exposure) console.warn(`\n!!! ${exposure}\n`);
 
   const server = app.listen(config.port, bindAddress, () => {

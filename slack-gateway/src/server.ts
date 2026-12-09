@@ -22,7 +22,7 @@ import { timingSafeEqual } from 'crypto';
 import express, { Request, Response, NextFunction } from 'express';
 import { App } from '@slack/bolt';
 import { loadConfig } from './config.js';
-import { resolveBindAddress, formatHttpUrl, exposureWarning } from './bind-address.js';
+import { resolveBindAddress, formatHttpUrl, exposureWarning, refusesToStart } from './bind-address.js';
 import { loadSecurityConfig, type SecurityConfig } from './content-security.js';
 import { createAgentResolver } from './agent-resolver.js';
 import { createTargetResolver } from './slack-target.js';
@@ -159,6 +159,10 @@ async function main(): Promise<void> {
 
   const bindAddress = resolveBindAddress();
   const exposure = exposureWarning(bindAddress, config.adminToken);
+  if (refusesToStart(bindAddress, config.adminToken)) {
+    console.error(`\n!!! ${exposure}\nNot starting. Set ADMIN_TOKEN, or bind to 127.0.0.1, or set ALLOW_NO_ADMIN_TOKEN=true if the port is published to loopback only.\n`);
+    process.exit(1);
+  }
   if (exposure) console.warn(`\n!!! ${exposure}\n`);
 
   const server = httpApp.listen(config.port, bindAddress, () => {
