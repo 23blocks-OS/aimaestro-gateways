@@ -135,6 +135,7 @@ export function hasLiveCredentials(config: GatewayConfig): boolean {
     config.appId &&
     config.appSecret &&
     config.amp.apiKey &&
-    (config.cardCallbackMode !== 'http' || config.verificationToken),
+    (config.cardCallbackMode !== 'http' ||
+      (config.verificationToken && config.encryptKey)),
   );
 }

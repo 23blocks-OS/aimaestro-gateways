@@ -11,11 +11,13 @@ import { once } from 'node:events';
 function config(
   mode: 'long-connection' | 'http',
   verificationToken: string,
+  encryptKey = '',
 ): GatewayConfig {
   return {
     appId: 'app-id',
     appSecret: 'app-secret',
     verificationToken,
+    encryptKey,
     cardCallbackMode: mode,
     amp: { apiKey: 'amp-key' },
   } as GatewayConfig;
@@ -25,9 +27,10 @@ test('long-connection card actions do not require a verification token', () => {
   assert.equal(hasLiveCredentials(config('long-connection', '')), true);
 });
 
-test('HTTP callback mode requires its verification token', () => {
+test('HTTP callback mode requires its verification token and encrypt key (signed callbacks)', () => {
   assert.equal(hasLiveCredentials(config('http', '')), false);
-  assert.equal(hasLiveCredentials(config('http', 'callback-token')), true);
+  assert.equal(hasLiveCredentials(config('http', 'callback-token')), false);
+  assert.equal(hasLiveCredentials(config('http', 'callback-token', 'encrypt-key')), true);
 });
 
 test('SDK Express callback adapter answers Lark URL verification before card dispatch', async () => {

@@ -278,7 +278,7 @@ export class OutboundPoller {
       } catch (error) {
         const text = errLine(error);
         if (
-          /Lark API (?:400|2300\d{2}|2300\d{3})|invalid (?:content|param)|too large|card.*(?:invalid|size)/i.test(
+          /Lark API (?:400|2300(?!20)\d{2}|2300\d{3})|invalid (?:content|param)|too large|card.*(?:invalid|size)/i.test(
             text,
           )
         )
@@ -331,6 +331,12 @@ export class OutboundPoller {
         `Unauthorized AMP sender for Lark destination ${direct.person}; expected ${agentAddress(expectedAgent || 'unknown', this.config.amp.tenant)}`,
       );
     }
+    // routing.yaml today, not the thread's record, decides: a moved, removed or disabled person is no longer reachable
+    const current = this.routing().people[direct.person];
+    if (!current || !current.enabled || (current.agent !== expectedAgent && !current.admin))
+      throw new UndeliverableError(
+        `Lark destination ${direct.person} is no longer routed to ${expectedAgent}`,
+      );
     const chatId = direct.chatId || direct.openId;
     const parent = direct.messageId || undefined;
     this.authorized.set(file, { chatId, parentId: parent });

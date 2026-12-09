@@ -33,10 +33,12 @@ export async function routeCardAction(
 ): Promise<string> {
   const selectedAgent = typeof value.agent === 'string' ? value.agent : '';
   if (!selectedAgent) throw new Error('Card action has no agent');
-  const target =
-    routing.people[clicker]?.agent === selectedAgent ? 'operator' : 'external';
+  const route = routing.people[clicker];
+  if (!route?.enabled || (route.agent !== selectedAgent && !route.admin))
+    throw new Error(`Card action for ${selectedAgent} is not routed from ${clicker}`);
+  // A button's value is card data, not words the person typed: always wrapped and scanned
   const text = JSON.stringify({ action: value.action, value: value.value });
-  const sanitized = sanitizeMessage(text, clicker, target, false);
+  const sanitized = sanitizeMessage(text, clicker, 'external', false);
   const request = {
     to: agentAddress(selectedAgent, config.amp.tenant),
     subject: `Lark card action from ${clicker}`,

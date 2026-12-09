@@ -538,3 +538,55 @@ test('partial outbound sends checkpoint completed chunks and do not resend after
     `all chunks should have been delivered; inbox=${JSON.stringify(fs.readdirSync(inbox))}, parked=${JSON.stringify(fs.readdirSync(path.join(dir, 'undeliverable')))}; local=${localFailures}`,
   );
 });
+
+test('a stored thread does not outlive a routing change: moved or disabled people are not reachable', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lark-moved-'));
+  const inbox = path.join(dir, 'inbox');
+  const config = {
+    amp: { inboxDir: inbox, tenant: 'example' },
+    pollIntervalMs: 5,
+  } as GatewayConfig;
+  // bob moved from old-agent to new-agent; carol was disabled
+  const routing: RoutingConfig = {
+    people: {
+      bob: { open_id: 'ou_bob', agent: 'new-agent', enabled: true, admin: false },
+      carol: { open_id: 'ou_carol', agent: 'carol-agent', enabled: false, admin: false },
+    },
+    default_reply_unknown: '',
+    disabled_person: '',
+    group_pointer: '',
+  };
+  const sent: string[] = [];
+  const ops = {
+    reply: async () => {},
+    sendText: async (chat: string): Promise<string> => {
+      sent.push(chat);
+      return 'm';
+    },
+    sendCard: async () => '',
+    sendAttachment: async () => {},
+    finishReaction: async () => {},
+  };
+  const threads = new ThreadStore(path.join(dir, 'threads.json'));
+  const thread = (id: string, person: string, agent: string) =>
+    threads.set(id, { messageId: id, rootId: id, chatId: `oc_${person}`, chatType: 'p2p', openId: `ou_${person}`, person, agent, createdAt: Date.now() });
+  thread('t-bob', 'bob', 'old-agent');
+  thread('t-carol', 'carol', 'carol-agent');
+  const write = (agent: string, name: string, payload: object, inReplyTo: string | null) => {
+    const d = path.join(inbox, `${agent.replace(/-/g, '_')}_example_aimaestro_local`);
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, name), JSON.stringify({ envelope: { id: name, from: `${agent}@example.aimaestro.local`, in_reply_to: inReplyTo }, payload }));
+  };
+  write('old-agent', 'old.json', { message: 'still here?' }, 't-bob');
+  write('carol-agent', 'thread.json', { message: 'hi carol' }, 't-carol');
+  write('carol-agent', 'direct.json', { message: 'hi carol', context: { lark: { to: 'carol' } } }, null);
+  const poller = new OutboundPoller(config, () => routing, threads, ops);
+  poller.start();
+  for (let i = 0; i < 300 && inboxFiles(inbox).length; i++) await wait(10);
+  await wait(20);
+  poller.stop();
+  threads.close();
+  assert.deepEqual(sent, []);
+  for (const f of ['old.json', 'thread.json', 'direct.json'])
+    assert.ok(fs.existsSync(path.join(dir, 'undeliverable', `${f}.reason.json`)), f);
+});

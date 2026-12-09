@@ -177,24 +177,25 @@ export async function downloadAmpAttachment(
   const directUrl = String(attachment.url || attachment.download_url || '');
   const id = String(attachment.attachment_id || attachment.id || '');
   const token = String(attachment.token || '');
-  const url =
-    directUrl ||
-    (id && token
+  const url = directUrl
+    ? maestroAttachmentUrl(config.amp.maestroUrl, directUrl)
+    : id && token
       ? `${config.amp.maestroUrl.replace(/\/$/, '')}/api/v1/attachments/${encodeURIComponent(id)}/content?token=${encodeURIComponent(token)}`
-      : '');
+      : '';
   if (!url)
     throw new Error(
-      `AMP attachment ${name} has no content URL or inline bytes`,
+      directUrl
+        ? `AMP attachment ${name} points outside AI Maestro's attachment route; not fetched`
+        : `AMP attachment ${name} has no content URL or inline bytes`,
     );
 
   const response = await fetchImpl(url, {
     signal: AbortSignal.timeout(config.timeoutMs),
+    redirect: 'error',
   });
   if (!response.ok)
     throw new Error(`AMP attachment download failed (${response.status})`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > 25 * 1024 * 1024)
-    throw new Error(`Attachment ${name} exceeds 25 MB`);
+  const bytes = await readCapped(response, MAX_ATTACHMENT_BYTES, name);
   return {
     name:
       response.headers
@@ -203,4 +204,38 @@ export async function downloadAmpAttachment(
     contentType: response.headers.get('content-type') || contentType,
     bytes,
   };
+}
+
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+/**
+ * An agent's attachment URL, fetched only as AI Maestro's own attachment route (/api/v1/attachments/<id>/content,
+ * its capability token kept) at the configured AMP_MAESTRO_URL. AI Maestro writes its public address into the URL,
+ * which may differ from the gateway's; any other URL is refused, so an agent cannot make the gateway fetch
+ * internal or outside addresses.
+ */
+export function maestroAttachmentUrl(maestroUrl: string, url: string): string {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return '';
+  }
+  if (!/^\/api\/v1\/attachments\/[^/]+\/content$/.test(u.pathname)) return '';
+  return `${maestroUrl.replace(/\/$/, '')}${u.pathname}${u.search}`;
+}
+
+/** The body, refused as soon as it passes max bytes (the size header is checked first) */
+export async function readCapped(response: Response, max: number, name: string): Promise<Buffer> {
+  if (Number(response.headers.get('content-length') || 0) > max)
+    throw new Error(`Attachment ${name} exceeds 25 MB`);
+  if (!response.body) return Buffer.alloc(0);
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const part of response.body as unknown as AsyncIterable<Uint8Array>) {
+    size += part.length;
+    if (size > max) throw new Error(`Attachment ${name} exceeds 25 MB`);
+    parts.push(Buffer.from(part));
+  }
+  return Buffer.concat(parts);
 }

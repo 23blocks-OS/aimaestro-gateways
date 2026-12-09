@@ -75,6 +75,18 @@ function pickEvent(raw: InboundEvent): Dict {
   return Object.keys(obj(raw.event)).length ? obj(raw.event) : (raw as Dict);
 }
 
+/** A callback without Lark's verification token (top level and header), for writing to disk */
+function withoutToken(raw: unknown): unknown {
+  const outer = { ...obj(raw) };
+  delete outer.token;
+  if (outer.header && typeof outer.header === 'object') {
+    const header = { ...obj(outer.header) };
+    delete header.token;
+    outer.header = header;
+  }
+  return outer;
+}
+
 function selectTargetAgent(
   isAdmin: boolean,
   taggedAgent: string | undefined,
@@ -82,7 +94,8 @@ function selectTargetAgent(
   senderAgent: string,
 ): string {
   if (isAdmin && taggedAgent) return taggedAgent;
-  if (stickyAgent) return stickyAgent;
+  // an old thread's agent only while routing still sends this person there (admins may address any agent)
+  if (stickyAgent && (isAdmin || stickyAgent === senderAgent)) return stickyAgent;
   return senderAgent;
 }
 
@@ -139,7 +152,7 @@ export class InboundProcessor {
       const temporary = `${file}.tmp`;
       fs.writeFileSync(
         temporary,
-        JSON.stringify({ kind: 'card_action', eventId, raw }),
+        JSON.stringify({ kind: 'card_action', eventId, raw: withoutToken(raw) }),
         { mode: 0o600 },
       );
       fs.renameSync(temporary, file);
@@ -170,7 +183,9 @@ export class InboundProcessor {
       const files = fs
         .readdirSync(this.queueDir)
         .filter((n) => n.endsWith('.json') && !n.endsWith('.retry.json'))
-        .sort();
+        .map((n) => ({ n, t: fs.statSync(path.join(this.queueDir, n)).mtimeMs }))
+        .sort((a, b) => a.t - b.t || a.n.localeCompare(b.n))
+        .map(({ n }) => n);
       for (const name of files) {
         const file = path.join(this.queueDir, name);
         const retry = this.loadRetry(file);
@@ -178,10 +193,10 @@ export class InboundProcessor {
         try {
           const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as InboundEvent;
           await this.process(raw);
-          if (this.stopped) return;
           fs.unlinkSync(file);
           const retryPath = this.retryFile(file);
           if (fs.existsSync(retryPath)) fs.unlinkSync(retryPath);
+          if (this.stopped) return;
         } catch (error) {
           await this.handleFailure(file, name, error, retry);
         }
@@ -384,10 +399,10 @@ export class InboundProcessor {
       signal: AbortSignal.timeout(this.config.timeoutMs),
     });
     if (!response.ok) throw new Error(`AMP route failed (${response.status})`);
-    if (this.stopped) return;
-    const result = (await response.json()) as { id?: string };
-    if (result.id) this.threads.set(result.id, ctx);
     this.dedupe.markRouted(id);
+    const result = (await response.json().catch(() => ({}))) as { id?: string };
+    if (result.id) this.threads.set(result.id, ctx);
+    if (this.stopped) return;
     await this.ops.react(id, 'THUMBSUP').catch(() => {});
     const progressTimer = setTimeout(() => {
       const current = this.threads.findByRoot(rootId);
@@ -527,7 +542,7 @@ export class InboundProcessor {
       this.retryOptions.baseDelayMs ?? this.config.pollIntervalMs;
     const ageMs = now - retry.firstFailedAt;
     const permanent =
-      /(?:AMP route failed|API failed) \((?:400|401|403|404|413)\)/.test(
+      /(?:AMP route failed|API failed) \((?:400|403|404|413)\)/.test(
         (error as Error).message || '',
       );
     if (permanent || retry.attempts >= maxAttempts || ageMs >= maxAgeMs) {

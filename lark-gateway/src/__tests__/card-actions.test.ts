@@ -81,7 +81,8 @@ test('card actions are owner-only and route to the button agent with person slug
   });
   assert.equal(request.payload.context.channel.sender_id, 'alice');
   assert.equal(JSON.stringify(request).includes('ou_example_alice'), false);
-  assert.equal(request.payload.context.security.trust, 'operator');
+  // a button's value is card data: always wrapped as external
+  assert.equal(request.payload.context.security.trust, 'external');
 });
 
 test('a clicker who owns another configured person is rejected before route', () => {
@@ -265,4 +266,20 @@ test('queued card click stores its AMP thread and delivers the agent reply to th
     threads.close();
     globalThis.fetch = oldFetch;
   }
+});
+
+test('a button for an agent the clicker is no longer routed to is refused before route', async () => {
+  let called = 0;
+  const config = {
+    amp: { tenant: 'example', agentAddress: 'lark-bot@example.aimaestro.local', maestroUrl: 'http://amp', apiKey: 'key' },
+    timeoutMs: 1000,
+  } as GatewayConfig;
+  await assert.rejects(
+    routeCardAction(config, routing, { agent: 'old-agent', action: 'approve', value: 1 }, 'alice', async () => {
+      called++;
+      return new Response('{}');
+    }),
+    /not routed/,
+  );
+  assert.equal(called, 0);
 });

@@ -14,9 +14,17 @@ function check(response: any): any {
     );
   return response?.data || response;
 }
-async function streamBuffer(stream: Readable): Promise<Buffer> {
+async function streamBuffer(stream: Readable, max = 25 * 1024 * 1024): Promise<Buffer> {
   const parts: Buffer[] = [];
-  for await (const part of stream) parts.push(Buffer.from(part));
+  let size = 0;
+  for await (const part of stream) {
+    size += part.length;
+    if (size > max) {
+      stream.destroy();
+      throw new Error('Lark attachment exceeds 25 MB');
+    }
+    parts.push(Buffer.from(part));
+  }
   return Buffer.concat(parts);
 }
 

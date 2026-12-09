@@ -18,6 +18,7 @@ import { hasLiveCredentials, loadConfig, loadRoutingFile } from './config.js';
 import {
   resolveBindAddress,
   exposureWarning,
+  refusesToStart,
   formatHttpUrl,
 } from './bind-address.js';
 import { DedupeStore } from './dedupe.js';
@@ -110,7 +111,7 @@ async function main(): Promise<void> {
         cardCallbackMode: config.cardCallbackMode,
         cardCallbackConfigured:
           config.cardCallbackMode === 'long-connection' ||
-          Boolean(config.verificationToken),
+          Boolean(config.verificationToken && config.encryptKey),
       },
       amp: {
         agentAddress: config.amp.agentAddress,
@@ -142,6 +143,10 @@ async function main(): Promise<void> {
   app.use('/api/activity', createActivityRouter());
   const bind = resolveBindAddress({ BIND_ADDRESS: config.bindAddress });
   const warning = exposureWarning(bind, config.adminToken);
+  if (refusesToStart(bind, config.adminToken)) {
+    console.error(`\n!!! ${warning}\nNot starting. Set ADMIN_TOKEN, or bind to 127.0.0.1, or set ALLOW_NO_ADMIN_TOKEN=true if the port is published to loopback only.\n`);
+    process.exit(1);
+  }
   if (warning) console.warn(warning);
   const server = app.listen(config.port, bind, () =>
     console.log(`[HTTP] Management API on ${formatHttpUrl(bind, config.port)}`),
@@ -151,7 +156,7 @@ async function main(): Promise<void> {
   if (credsMissing) {
     const callbackHint =
       config.cardCallbackMode === 'http'
-        ? ', LARK_VERIFICATION_TOKEN (HTTP callback mode)'
+        ? ', LARK_VERIFICATION_TOKEN and LARK_ENCRYPT_KEY (HTTP callback mode)'
         : '';
     console.error(
       `[CONFIG ERROR] Lark gateway is in health-only mode. Set LARK_APP_ID, LARK_APP_SECRET${callbackHint}, AMP_API_KEY (or AMP_AUTO_REGISTER=true), then restart.`,
@@ -220,6 +225,15 @@ async function main(): Promise<void> {
     );
     app.use(
       '/lark/callback',
+      // The signature covers the timestamp, so an old one is a replay. Without the header the signature check
+      // fails anyway; Lark's URL check (a challenge) may come without it, so it passes on to the SDK.
+      (req, res, next) => {
+        const header = req.headers['x-lark-request-timestamp'];
+        const sent = Number(header);
+        if (header !== undefined && !(Math.abs(Date.now() / 1000 - sent) <= 300))
+          return void res.status(401).json({ error: 'stale timestamp' });
+        next();
+      },
       adaptExpress(cardDispatcher, { autoChallenge: true, logger: larkLogger }),
     );
     console.log(

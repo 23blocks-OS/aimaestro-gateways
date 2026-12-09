@@ -113,8 +113,10 @@ test("sanitizes Lark filenames using Maestro's published filename rules", () => 
 
 test('downloads references by capability URL and still accepts inline base64', async () => {
   let fetchCount = 0;
-  const fetchFake: typeof fetch = async () => {
+  const fetched: string[] = [];
+  const fetchFake: typeof fetch = async (input) => {
     fetchCount++;
+    fetched.push(String(input));
     return new Response(Buffer.from('from reference'), {
       headers: {
         'content-type': 'text/plain',
@@ -127,7 +129,7 @@ test('downloads references by capability URL and still accepts inline base64', a
     {
       filename: 'fallback.txt',
       content_type: 'application/octet-stream',
-      url: 'https://maestro.example.invalid/content?token=cap',
+      url: 'https://public-name.example.invalid/api/v1/attachments/att1/content?token=cap',
     },
     fetchFake,
   );
@@ -145,6 +147,20 @@ test('downloads references by capability URL and still accepts inline base64', a
   );
   assert.equal(inline.bytes.toString(), 'inline');
   assert.equal(fetchCount, 1);
+  // fetched from the configured AI Maestro, whatever host the agent's URL named
+  assert.equal(fetched[0], `${config.amp.maestroUrl.replace(/\/$/, '')}/api/v1/attachments/att1/content?token=cap`);
+});
+
+test('refuses an attachment URL that is not AI Maestro\'s attachment route', async () => {
+  let fetchCount = 0;
+  const fetchFake: typeof fetch = async () => {
+    fetchCount++;
+    return new Response('secret');
+  };
+  for (const url of ['http://169.254.169.254/latest/meta-data/', 'https://evil.example/x.bin', 'not a url']) {
+    await assert.rejects(downloadAmpAttachment(config, { name: 'x', url }, fetchFake), /not fetched|no content URL/);
+  }
+  assert.equal(fetchCount, 0);
 });
 
 test('rejects an outbound reference larger than the 25 MB limit', async () => {
@@ -155,7 +171,7 @@ test('rejects an outbound reference larger than the 25 MB limit', async () => {
       config,
       {
         name: 'large.bin',
-        url: 'https://maestro.example.invalid/content?token=cap',
+        url: 'https://maestro.example.invalid/api/v1/attachments/att1/content?token=cap',
       },
       fetchLarge,
     ),

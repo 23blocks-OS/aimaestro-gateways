@@ -48,6 +48,8 @@ services:
       - ./lark-gateway/data:/app/data
     environment:
       LARK_ROUTING_FILE: /app/config/routing.yaml
+      # The port above is published on 127.0.0.1 only, so the API may run without ADMIN_TOKEN (B017)
+      ALLOW_NO_ADMIN_TOKEN: "true"
     restart: unless-stopped
 
   email-gateway:
