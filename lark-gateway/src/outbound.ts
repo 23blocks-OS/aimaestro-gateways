@@ -337,6 +337,11 @@ export class OutboundPoller {
       throw new UndeliverableError(
         `Lark destination ${direct.person} is no longer routed to ${expectedAgent}`,
       );
+    // the slug now names another Lark user: the stored thread's chat belongs to the old one
+    if (direct.openId && current.open_id !== direct.openId)
+      throw new UndeliverableError(
+        `Lark destination ${direct.person} is now a different Lark user; the stored thread is not reachable`,
+      );
     const chatId = direct.chatId || direct.openId;
     const parent = direct.messageId || undefined;
     this.authorized.set(file, { chatId, parentId: parent });

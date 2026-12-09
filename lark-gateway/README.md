@@ -28,7 +28,7 @@ The gateway has been run against a live Lark app (a Lark test company, AI Maestr
 6. Save changes, create a version, and publish it to the intended test users. A draft app version will not receive production events. Add the bot to your test users' available range. To test without waiting for a tenant administrator to approve each version, create a Lark **test company** from the Developer Console and install the app there: changes apply immediately (the test company has a monthly API call quota).
 7. Each person's `open_id` for `routing.yaml` is specific to this app: the same person has a different `open_id` under every Lark app. Resolve it with this app's credentials (for example, the contact API by email); never copy an `open_id` from another app.
 8. Copy the app ID and app secret to `.env` as `LARK_APP_ID` and `LARK_APP_SECRET`. Keep the secret private.
-9. The management server listens on `127.0.0.1` by default. Set `BIND_ADDRESS` only when the service itself needs another interface, and set `ADMIN_TOKEN` before exposing management routes.
+9. The management server listens on `127.0.0.1` by default. Set `BIND_ADDRESS` only when the service itself needs another interface, and set `ADMIN_TOKEN` before exposing management routes. On a non-loopback address without `ADMIN_TOKEN` the gateway refuses to start; `ALLOW_NO_ADMIN_TOKEN=true` overrides that, only for a container whose port is published on loopback (as in the Compose file).
 
 Scopes depend on the tenant's Console catalog and the APIs it exposes. If a call returns a missing-scope message, grant the scope named in the Lark response, publish a new version, and restart the gateway.
 
@@ -102,6 +102,7 @@ The in-flight restart soak exercises this boundary with 100 DMs from five sender
 | `PORT` | `3025` | Management API port |
 | `BIND_ADDRESS` (`HOST`) | `127.0.0.1` | Management API bind address |
 | `ADMIN_TOKEN` | empty | Bearer token for management API; required for `/api/*` |
+| `ALLOW_NO_ADMIN_TOKEN` | empty | `true` lets it start on a non-loopback address without `ADMIN_TOKEN`; only behind a loopback-only port mapping |
 | `POLL_INTERVAL_MS` | `3000` | AMP inbox poll interval |
 | `POLL_TIMEOUT_MS` | `15000` | AMP route timeout |
 | `WORKING_DELAY_MS` | `30000` | Delay before one “Still working on it.” reply |

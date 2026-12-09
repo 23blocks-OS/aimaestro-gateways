@@ -131,7 +131,7 @@ export class InboundProcessor {
     );
     const tmp = `${file}.tmp`;
     if (!fs.existsSync(file)) {
-      fs.writeFileSync(tmp, JSON.stringify(raw), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify(withoutToken(raw)), { mode: 0o600 });
       fs.renameSync(tmp, file);
     }
     this.dedupe.mark(eventId, messageId);

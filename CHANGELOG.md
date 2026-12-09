@@ -3,6 +3,12 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-09 (Lark fixes after an independent check)
+
+- lark-gateway: a reply on an old thread is not sent when the person's slug now names a different Lark user.
+- lark-gateway: queued message files no longer hold Lark's verification token (card-action files already did not).
+- Docs: ALLOW_NO_ADMIN_TOKEN, and the live-Lark note in the README table.
+
 ## 2026-12-09
 
 ### lark-gateway 0.1.0 (new), by Camilo Caceres (#13)
