@@ -151,7 +151,7 @@ BIND_ADDRESS=127.0.0.1                 # Management API bind address (HOST also 
 ```
 
 The management API binds to `127.0.0.1` by default. Set `ADMIN_TOKEN` before you change `BIND_ADDRESS` to anything else:
-the gateway prints a loud warning at startup if it listens on a non-loopback address with no token.
+on a non-loopback address with no token the gateway refuses to start. `ALLOW_NO_ADMIN_TOKEN=true` overrides that; use it only inside a container whose port is published on loopback (as the Compose file does).
 
 ## Agent Routing
 
