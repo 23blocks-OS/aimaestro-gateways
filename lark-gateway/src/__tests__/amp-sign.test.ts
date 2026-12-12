@@ -1,0 +1,110 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fetchRoute, signRoute } from '../amp-sign.js';
+
+// A copy of AI Maestro's check (agents-web lib/amp-trust.ts, lib/amp-canonical-json.ts,
+// lib/amp-keys.ts verifySignature), so a canonical-string mismatch fails here.
+function sortedKeysReplacer(_key: string, value: unknown): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+  const obj = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const k of Object.keys(obj).sort()) sorted[k] = obj[k];
+  return sorted;
+}
+interface RouteBody { to: string; subject: string; priority?: string; in_reply_to?: string; signature: string; payload: unknown }
+function maestroVerify(body: RouteBody, from: string, publicKeyHex: string): boolean {
+  const payloadHash = crypto.createHash('sha256').update(JSON.stringify(body.payload, sortedKeysReplacer)).digest('base64');
+  const message = [from, body.to, body.subject, body.priority || 'normal', body.in_reply_to || '', payloadHash].join('|');
+  const header = Buffer.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
+  const publicKey = crypto.createPublicKey({ key: Buffer.concat([header, Buffer.from(publicKeyHex, 'hex')]), format: 'der', type: 'spki' });
+  return crypto.verify(null, Buffer.from(message), publicKey, Buffer.from(body.signature, 'base64'));
+}
+
+function agentDir(address?: string) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amp-sign-'));
+  const inboxDir = path.join(dir, 'messages', 'inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.mkdirSync(path.join(dir, 'keys'));
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  fs.writeFileSync(path.join(dir, 'keys', 'private.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  if (address) fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ address }));
+  const publicHex = (publicKey.export({ type: 'spki', format: 'der' }) as Buffer).subarray(-32).toString('hex');
+  return { inboxDir, publicHex };
+}
+
+const request = {
+  to: 'support@acme.aimaestro.local',
+  subject: 'Message from Ana\twith a tab, ñ and a | pipe',
+  payload: { type: 'request', message: 'hi', context: { z: 1, a: { y: [3, { b: 2, a: 1 }], x: null }, skip: undefined } },
+};
+
+describe('signRoute', () => {
+  it('signs what AI Maestro verifies, after the JSON round trip', () => {
+    const { inboxDir, publicHex } = agentDir('bridge@acme.aimaestro.local');
+    const signed = signRoute(request, { agentAddress: 'ignored@default.aimaestro.local', inboxDir });
+    const body = JSON.parse(JSON.stringify(signed));
+    assert.ok(maestroVerify(body, 'bridge@acme.aimaestro.local', publicHex));
+    assert.ok(!maestroVerify({ ...body, subject: body.subject + ' ' }, 'bridge@acme.aimaestro.local', publicHex));
+    assert.ok(!maestroVerify({ ...body, priority: 'urgent' }, 'bridge@acme.aimaestro.local', publicHex));
+  });
+
+  it('covers priority and in_reply_to when set', () => {
+    const { inboxDir, publicHex } = agentDir();
+    const req = { ...request, priority: 'low', in_reply_to: 'msg_123' };
+    const body = JSON.parse(JSON.stringify(signRoute(req, { agentAddress: 'bridge@acme.aimaestro.local', inboxDir })));
+    assert.ok(maestroVerify(body, 'bridge@acme.aimaestro.local', publicHex));
+    assert.ok(!maestroVerify({ ...body, in_reply_to: 'msg_999' }, 'bridge@acme.aimaestro.local', publicHex));
+  });
+
+  it('sends unsigned when there is no key', () => {
+    const signed = signRoute(request, { agentAddress: 'bridge@acme.aimaestro.local', inboxDir: path.join(os.tmpdir(), 'amp-sign-none', 'messages', 'inbox') });
+    assert.strictEqual(signed.signature, undefined);
+    assert.strictEqual(signRoute(request, { agentAddress: 'bridge@acme.aimaestro.local', inboxDir: '' }).signature, undefined);
+  });
+});
+
+describe('fetchRoute', () => {
+  function fakeFetch(answers: Response[]) {
+    const bodies: Record<string, unknown>[] = [];
+    const impl = (async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(init.body as string));
+      return answers.shift()!;
+    }) as typeof fetch;
+    return { impl, bodies };
+  }
+  const refused = () => new Response(JSON.stringify({ error: 'invalid_signature' }), { status: 403 });
+  const signedInit = { method: 'POST', body: JSON.stringify({ ...request, signature: 'c2ln' }) };
+
+  it('retries once unsigned when AI Maestro refuses the signature', async () => {
+    const { impl, bodies } = fakeFetch([refused(), new Response('{"id":"msg_1"}', { status: 200 })]);
+    const res = await fetchRoute('http://maestro.example.com/api/v1/route', signedInit, impl);
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(bodies.length, 2);
+    assert.strictEqual(bodies[0].signature, 'c2ln');
+    assert.strictEqual('signature' in bodies[1], false);
+    assert.deepStrictEqual({ ...bodies[1] }, JSON.parse(JSON.stringify(request)));
+  });
+
+  it('returns the refusal of the unsigned retry (strict mode), without a third try', async () => {
+    const { impl, bodies } = fakeFetch([refused(), refused()]);
+    const res = await fetchRoute('http://maestro.example.com/api/v1/route', signedInit, impl);
+    assert.strictEqual(res.status, 403);
+    assert.strictEqual(bodies.length, 2);
+  });
+
+  it('does not retry other answers, or an unsigned request', async () => {
+    for (const answer of [new Response('{"error":"forbidden"}', { status: 403 }), new Response('{}', { status: 404 })]) {
+      const { impl, bodies } = fakeFetch([answer]);
+      const res = await fetchRoute('http://maestro.example.com/api/v1/route', signedInit, impl);
+      assert.strictEqual(bodies.length, 1);
+      assert.ok(await res.text(), 'body still readable');
+    }
+    const { impl, bodies } = fakeFetch([refused()]);
+    await fetchRoute('http://maestro.example.com/api/v1/route', { body: JSON.stringify(request) }, impl);
+    assert.strictEqual(bodies.length, 1);
+  });
+});

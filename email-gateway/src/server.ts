@@ -26,6 +26,7 @@ import { createConfigRouter } from './api/config-api.js';
 import { createActivityRouter } from './api/activity-api.js';
 import { createStatsRouter } from './api/stats-api.js';
 import type { GatewayConfig, AMPRouteRequest, AMPRouteResponse } from './types.js';
+import { fetchRoute, signRoute } from './amp-sign.js';
 
 const __filename_local = fileURLToPath(import.meta.url);
 const __dirname_local = path.dirname(__filename_local);
@@ -221,13 +222,13 @@ async function forwardToAgent(
     },
   };
 
-  const response = await fetch(`${config.amp.maestroUrl}/api/v1/route`, {
+  const response = await fetchRoute(`${config.amp.maestroUrl}/api/v1/route`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${config.amp.apiKey}`,
     },
-    body: JSON.stringify(ampRequest),
+    body: JSON.stringify(signRoute(ampRequest, config.amp)),
     signal: AbortSignal.timeout(10000),
   });
 

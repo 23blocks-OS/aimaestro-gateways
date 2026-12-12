@@ -11,6 +11,7 @@ import type { AgentResolver } from './agent-resolver.js';
 import type { ThreadStore } from './thread-store.js';
 import { sanitizeDiscordMessage, type SecurityConfig } from './content-security.js';
 import { logEvent } from './api/activity-log.js';
+import { fetchRoute, signRoute } from './amp-sign.js';
 
 /**
  * Parse @AIM:agent-name routing from message text.
@@ -110,13 +111,13 @@ async function sendToAgent(
     },
   };
 
-  const response = await fetch(`${config.amp.maestroUrl}/api/v1/route`, {
+  const response = await fetchRoute(`${config.amp.maestroUrl}/api/v1/route`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${config.amp.apiKey}`,
     },
-    body: JSON.stringify(ampRequest),
+    body: JSON.stringify(signRoute(ampRequest, config.amp)),
     signal: AbortSignal.timeout(config.polling.timeoutMs),
   });
 

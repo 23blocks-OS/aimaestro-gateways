@@ -3,6 +3,22 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-12 (AMP route signing)
+
+### discord-gateway 0.1.6, google-chat-gateway 0.1.7, lark-gateway 0.1.1, slack-gateway 0.1.7, whatsapp-gateway 0.1.6, email-gateway
+
+- Every `POST /api/v1/route` now carries an AMP Ed25519 `signature`, so the gateways keep working when AI Maestro runs
+  with `AMP_REQUIRE_SIGNATURES=1`. The signed text is the one AI Maestro verifies:
+  `from|to|subject|priority|in_reply_to|base64(sha256(payload as JSON with sorted keys))`, with `from` the address
+  registered with the key, priority `normal` and in_reply_to empty when not set.
+- The key is the one auto-registration saved, `<agent dir>/keys/private.pem` beside the AMP inbox. Without it the gateway
+  logs once and sends unsigned, as before.
+- If AI Maestro answers a signed request with 403 `invalid_signature` (the registered address or key differs from
+  what the gateway signed with), the gateway warns once, naming the address it signed as, and retries that request once
+  unsigned. Without `AMP_REQUIRE_SIGNATURES` this keeps today's behavior; with it the retry is refused too.
+- `src/amp-sign.ts` is the same file in every gateway; its test checks the signature with a copy of AI Maestro's check.
+  whatsapp-gateway gets an `npm test` script, and the root `npm test` runs it.
+
 ## 2026-12-12
 
 ### email-gateway 0.1.7: spam signals and duplicate Mandrill retries
