@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { canonicalStringify, fetchRoute, signRoute } from '../amp-sign.js';
+import { canonicalStringify, fetchRoute, omitNulls, signRoute } from '../amp-sign.js';
 
 // A copy of AI Maestro's check (agents-web lib/amp-trust.ts, lib/amp-canonical-json.ts,
 // lib/amp-keys.ts verifySignature), so a canonical-string mismatch fails here.
@@ -84,6 +84,50 @@ describe('signRoute', () => {
     const signed = signRoute(request, { agentAddress: 'bridge@acme.aimaestro.local', inboxDir: path.join(os.tmpdir(), 'amp-sign-none', 'messages', 'inbox') });
     assert.strictEqual(signed.signature, undefined);
     assert.strictEqual(signRoute(request, { agentAddress: 'bridge@acme.aimaestro.local', inboxDir: '' }).signature, undefined);
+  });
+});
+
+describe('omitNulls', () => {
+  // The fields the gateways leave unknown: sender_name, fromName, messageId, inReplyTo, spam_score, auth.*
+  const unknown = {
+    to: 'support@acme.aimaestro.local',
+    subject: 'Email from someone',
+    in_reply_to: null,
+    payload: {
+      type: 'email', message: 'hi', fromName: null, messageId: undefined, inReplyTo: null,
+      context: {
+        channel: { sender_name: null, sender_id: 'u1' },
+        security: { trust: 'external', spam_score: null, auth: { spf: null, dkim: undefined, dmarc: 'pass' } },
+        attachments: [{ name: 'a.txt', contentType: null }, null],
+        when: new Date(0),
+      },
+    },
+  };
+  const hasNull = (v: unknown): boolean => v === null
+    || (typeof v === 'object' && !(v instanceof Date) && Object.values(v as object).some((x) => hasNull(x)));
+
+  it('drops null and undefined keys at every level, keeps array elements and Dates', () => {
+    assert.deepStrictEqual(omitNulls(unknown.payload), {
+      type: 'email', message: 'hi',
+      context: {
+        channel: { sender_id: 'u1' },
+        security: { trust: 'external', auth: { dmarc: 'pass' } },
+        attachments: [{ name: 'a.txt' }, null],
+        when: new Date(0),
+      },
+    });
+  });
+
+  it('signRoute sends no null field, signed or not, and the signature verifies', () => {
+    const { inboxDir, publicHex } = agentDir();
+    const body = JSON.parse(JSON.stringify(signRoute(unknown, { agentAddress: 'bridge@acme.aimaestro.local', inboxDir })));
+    assert.ok(maestroVerify(body, 'bridge@acme.aimaestro.local', publicHex));
+    assert.ok(!('in_reply_to' in body));
+    body.payload.context.attachments.pop(); // the null array element is kept on purpose
+    assert.ok(!hasNull(body));
+    const unsigned = JSON.parse(JSON.stringify(signRoute(unknown, { agentAddress: 'bridge@acme.aimaestro.local', inboxDir: '' })));
+    unsigned.payload.context.attachments.pop();
+    assert.ok(!hasNull(unsigned));
   });
 });
 

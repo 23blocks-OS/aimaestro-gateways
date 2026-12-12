@@ -3,6 +3,21 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-12 (AMP payloads: omit null fields)
+
+### discord-gateway 0.1.8, email-gateway 0.1.9, google-chat-gateway 0.1.9, lark-gateway 0.1.3, slack-gateway 0.1.9, whatsapp-gateway 0.1.8
+
+- `POST /api/v1/route` no longer sends `null`. AMP spec 04 (JSON Profile rule 1, and the Context Object for
+  `sender_name`) says to omit a field whose value is unknown. `signRoute` in `src/amp-sign.ts` now drops object keys
+  whose value is `null` or `undefined`, at every level of the request and its payload, before it signs, and returns
+  the cleaned request also when there is no key. Every route request in the six gateways goes through it.
+- Fields that now are absent when unknown include `sender_name`, `fromName`, `messageId`, `inReplyTo`,
+  `in_reply_to`, and in email-gateway `context.security.spam_score` and `context.security.auth.spf` / `dkim` /
+  `dmarc`. A reader must treat a missing field as unknown, as it treated `null` before.
+- Array elements are kept as they are (the spec rule names fields, not array elements); objects inside arrays are cleaned.
+- `src/amp-sign.ts` and its test stay the same file in every gateway. The test checks that a request with unknown
+  values carries no `null` and that AI Maestro's check still verifies its signature.
+
 ## 2026-12-12 (AMP canonical JSON: integer-like keys)
 
 ### discord-gateway 0.1.7, email-gateway 0.1.8, google-chat-gateway 0.1.8, lark-gateway 0.1.2, slack-gateway 0.1.8, whatsapp-gateway 0.1.7
