@@ -15,6 +15,7 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { parse as parseYaml } from 'yaml';
 import { bootstrapAMP } from './amp-bootstrap.js';
+import { parseSpamDropScore } from './inbound-guard.js';
 import type { GatewayConfig, RouteTarget } from './types.js';
 
 const __filename_local = fileURLToPath(import.meta.url);
@@ -162,6 +163,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
     },
     adminToken: process.env.ADMIN_TOKEN || '',
     emailBaseDomain: process.env.EMAIL_BASE_DOMAIN || 'example.com',
+    spamDropScore: parseSpamDropScore(process.env.EMAIL_SPAM_DROP_SCORE),
   };
 
   // Validate essentials
@@ -170,6 +172,9 @@ export async function loadConfig(): Promise<GatewayConfig> {
   }
   if (Object.keys(config.mandrill.webhookKeys).length === 0) {
     console.warn('[CONFIG] No webhook keys loaded - signature verification will fail');
+  }
+  if (process.env.EMAIL_SPAM_DROP_SCORE?.trim() && config.spamDropScore === null) {
+    console.warn('[CONFIG] EMAIL_SPAM_DROP_SCORE is not a number - spam drop is off');
   }
   if (!config.amp.apiKey) {
     throw new Error('AMP_API_KEY not available after bootstrap');
