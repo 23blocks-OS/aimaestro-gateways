@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { signRoute } from '../amp-sign.js';
+import { fetchRoute, signRoute } from '../amp-sign.js';
 
 // A copy of AI Maestro's check (agents-web lib/amp-trust.ts, lib/amp-canonical-json.ts,
 // lib/amp-keys.ts verifySignature), so a canonical-string mismatch fails here.
@@ -64,5 +64,47 @@ describe('signRoute', () => {
     const signed = signRoute(request, { agentAddress: 'bridge@acme.aimaestro.local', inboxDir: path.join(os.tmpdir(), 'amp-sign-none', 'messages', 'inbox') });
     assert.strictEqual(signed.signature, undefined);
     assert.strictEqual(signRoute(request, { agentAddress: 'bridge@acme.aimaestro.local', inboxDir: '' }).signature, undefined);
+  });
+});
+
+describe('fetchRoute', () => {
+  function fakeFetch(answers: Response[]) {
+    const bodies: Record<string, unknown>[] = [];
+    const impl = (async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(init.body as string));
+      return answers.shift()!;
+    }) as typeof fetch;
+    return { impl, bodies };
+  }
+  const refused = () => new Response(JSON.stringify({ error: 'invalid_signature' }), { status: 403 });
+  const signedInit = { method: 'POST', body: JSON.stringify({ ...request, signature: 'c2ln' }) };
+
+  it('retries once unsigned when AI Maestro refuses the signature', async () => {
+    const { impl, bodies } = fakeFetch([refused(), new Response('{"id":"msg_1"}', { status: 200 })]);
+    const res = await fetchRoute('http://maestro.example.com/api/v1/route', signedInit, impl);
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(bodies.length, 2);
+    assert.strictEqual(bodies[0].signature, 'c2ln');
+    assert.strictEqual('signature' in bodies[1], false);
+    assert.deepStrictEqual({ ...bodies[1] }, JSON.parse(JSON.stringify(request)));
+  });
+
+  it('returns the refusal of the unsigned retry (strict mode), without a third try', async () => {
+    const { impl, bodies } = fakeFetch([refused(), refused()]);
+    const res = await fetchRoute('http://maestro.example.com/api/v1/route', signedInit, impl);
+    assert.strictEqual(res.status, 403);
+    assert.strictEqual(bodies.length, 2);
+  });
+
+  it('does not retry other answers, or an unsigned request', async () => {
+    for (const answer of [new Response('{"error":"forbidden"}', { status: 403 }), new Response('{}', { status: 404 })]) {
+      const { impl, bodies } = fakeFetch([answer]);
+      const res = await fetchRoute('http://maestro.example.com/api/v1/route', signedInit, impl);
+      assert.strictEqual(bodies.length, 1);
+      assert.ok(await res.text(), 'body still readable');
+    }
+    const { impl, bodies } = fakeFetch([refused()]);
+    await fetchRoute('http://maestro.example.com/api/v1/route', { body: JSON.stringify(request) }, impl);
+    assert.strictEqual(bodies.length, 1);
   });
 });

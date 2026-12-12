@@ -39,6 +39,8 @@ export function signingString(from: string, f: RouteFields): string {
 }
 
 const signers = new Map<string, Signer | null>();
+let signedAs = '';
+let warnedRefused = false;
 
 /** Bootstrap keeps the agent dir as <dir>/messages/inbox, <dir>/keys/private.pem and <dir>/config.json. */
 function loadSigner(amp: { agentAddress: string; inboxDir: string }): Signer | null {
@@ -54,6 +56,7 @@ function loadSigner(amp: { agentAddress: string; inboxDir: string }): Signer | n
       from = JSON.parse(readFileSync(resolve(agentDir, 'config.json'), 'utf-8')).address || from;
     } catch { /* no config.json: use the configured address */ }
     signer = { key, from };
+    signedAs = from;
   } catch (err) {
     console.warn(`[AMP] No signing key (${(err as Error).message}); route requests go out unsigned`);
   }
@@ -70,4 +73,24 @@ export function signRoute<T extends RouteFields>(
   if (!signer) return req;
   const signature = sign(null, Buffer.from(signingString(signer.from, req)), signer.key).toString('base64');
   return { ...req, signature };
+}
+
+/**
+ * fetch for /api/v1/route: when AI Maestro refuses the signature (403 invalid_signature),
+ * warn and send once more unsigned. A wrong registration then keeps working as before signing;
+ * under AMP_REQUIRE_SIGNATURES=1 the unsigned retry is refused too, so nothing is weakened.
+ */
+export async function fetchRoute(url: string, init: RequestInit, fetchImpl: typeof fetch = fetch): Promise<Response> {
+  const response = await fetchImpl(url, init);
+  if (response.status !== 403 || typeof init.body !== 'string') return response;
+  const body = JSON.parse(init.body) as { signature?: string };
+  if (!body.signature) return response;
+  const answer = (await response.clone().json().catch(() => null)) as { error?: string } | null;
+  if (answer?.error !== 'invalid_signature') return response;
+  if (!warnedRefused) {
+    warnedRefused = true;
+    console.warn(`[AMP] AI Maestro refused this gateway's signature (signed as ${signedAs || 'unknown'}): its registered address or key differs. Fix the gateway's AMP registration; sending unsigned meanwhile`);
+  }
+  delete body.signature;
+  return fetchImpl(url, { ...init, body: JSON.stringify(body) });
 }

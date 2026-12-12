@@ -18,7 +18,7 @@ import { chooseAgent } from './routing.js';
 import { Cache } from './cache.js';
 import { logEvent } from './api/activity-log.js';
 import { errLine, clip } from './log-hygiene.js';
-import { signRoute } from './amp-sign.js';
+import { fetchRoute, signRoute } from './amp-sign.js';
 
 export interface BotRuntime {
   bot: BotConfig;
@@ -160,7 +160,7 @@ async function sendToAgent(
     },
   };
 
-  const response = await fetch(`${config.amp.maestroUrl}/api/v1/route`, {
+  const response = await fetchRoute(`${config.amp.maestroUrl}/api/v1/route`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.amp.apiKey}` },
     body: JSON.stringify(signRoute(ampRequest, config.amp)),

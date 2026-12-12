@@ -19,7 +19,7 @@ import {
 } from './attachment-flow.js';
 import { normalizeCardAction } from '@larksuiteoapi/node-sdk';
 import { authorizeCardAction, routeCardAction } from './card-actions.js';
-import { signRoute } from './amp-sign.js';
+import { fetchRoute, signRoute } from './amp-sign.js';
 
 type Dict = Record<string, unknown>;
 export interface ParentMessage {
@@ -390,7 +390,7 @@ export class InboundProcessor {
     // A response can arrive as soon as Maestro accepts the route, before the
     // HTTP response gives us the AMP id. Key the destination by Lark id too.
     this.threads.set(id, ctx);
-    const response = await fetch(`${this.config.amp.maestroUrl}/api/v1/route`, {
+    const response = await fetchRoute(`${this.config.amp.maestroUrl}/api/v1/route`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',

@@ -4,7 +4,7 @@ import { sanitizeMessage } from './content-security.js';
 import type { GatewayConfig, RoutingConfig } from './types.js';
 import { DedupeStore } from './dedupe.js';
 import { normalizeCardAction } from '@larksuiteoapi/node-sdk';
-import { signRoute } from './amp-sign.js';
+import { fetchRoute, signRoute } from './amp-sign.js';
 
 type Dict = Record<string, unknown>;
 function object(value: unknown): Dict {
@@ -71,7 +71,7 @@ export async function routeCardAction(
       },
     },
   };
-  const response = await fetchImpl(`${config.amp.maestroUrl}/api/v1/route`, {
+  const response = await fetchRoute(`${config.amp.maestroUrl}/api/v1/route`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -79,7 +79,7 @@ export async function routeCardAction(
     },
     body: JSON.stringify(signRoute(request, config.amp)),
     signal: AbortSignal.timeout(config.timeoutMs),
-  });
+  }, fetchImpl);
   if (!response.ok) throw new Error(`AMP route failed (${response.status})`);
   const result = (await response.json()) as {
     id?: string;

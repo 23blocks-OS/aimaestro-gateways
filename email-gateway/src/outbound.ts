@@ -31,7 +31,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { GatewayConfig, AMPMessage, AMPRouteRequest } from './types.js';
 import { logEvent } from './api/activity-log.js';
-import { signRoute } from './amp-sign.js';
+import { fetchRoute, signRoute } from './amp-sign.js';
 
 /**
  * An empty sender folder is only removed after it has been quiet for this long. amp-send.sh creates the folder
@@ -139,7 +139,7 @@ async function sendConfirmation(
   };
 
   try {
-    await fetch(`${config.amp.maestroUrl}/api/v1/route`, {
+    await fetchRoute(`${config.amp.maestroUrl}/api/v1/route`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

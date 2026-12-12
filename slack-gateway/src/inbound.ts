@@ -12,7 +12,7 @@ import type { AgentResolver } from './agent-resolver.js';
 import type { ThreadStore } from './thread-store.js';
 import { sanitizeSlackMessage, type SecurityConfig } from './content-security.js';
 import { logEvent } from './api/activity-log.js';
-import { signRoute } from './amp-sign.js';
+import { fetchRoute, signRoute } from './amp-sign.js';
 
 /**
  * Parse @AIM:agent-name routing from message text.
@@ -105,7 +105,7 @@ async function sendToAgent(
     },
   };
 
-  const response = await fetch(`${config.amp.maestroUrl}/api/v1/route`, {
+  const response = await fetchRoute(`${config.amp.maestroUrl}/api/v1/route`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
