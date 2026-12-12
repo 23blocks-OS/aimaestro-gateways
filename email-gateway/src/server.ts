@@ -21,6 +21,7 @@ import { startOutboundPoller } from './outbound.js';
 import { loadSecurityConfig, sanitizeEmail, type SecurityConfig, type EmailAuthResult } from './content-security.js';
 import { logEvent } from './api/activity-log.js';
 import { safeSegment } from './safe-path.js';
+import { spamSignals, shouldDropSpam, InboundDedupStore } from './inbound-guard.js';
 import { createConfigRouter } from './api/config-api.js';
 import { createActivityRouter } from './api/activity-api.js';
 import { createStatsRouter } from './api/stats-api.js';
@@ -215,6 +216,7 @@ async function forwardToAgent(
           scanned: true,
           injection_flags: hasSecurityFlags ? sanitized.flags.map((f: any) => f.category) : [],
           scanned_at: new Date().toISOString(),
+          ...spamSignals(msg, authResult ?? {}),
         },
       },
     },
@@ -277,6 +279,7 @@ async function main(): Promise<void> {
   // Assign to module-level vars for use in handlers
   config = configLoaded;
   securityConfig = secConfigLoaded;
+  inboundDedup = new InboundDedupStore(path.join(config.storage.attachmentsPath, '.inbound-dedup.json'));
 
   const ALLOWED_TENANTS = new Set(Object.keys(config.mandrill.webhookKeys));
 
@@ -376,6 +379,8 @@ async function main(): Promise<void> {
 
       let routed = 0;
       let unroutable = 0;
+      let dropped = 0;
+      let duplicates = 0;
 
       for (const event of events) {
         if (event.event !== 'inbound') continue;
@@ -391,14 +396,36 @@ async function main(): Promise<void> {
 
         console.log(`[${tenant}] Email received: ${clip(msg.from_email, 80)} -> ${clip(toEmail, 80)} (SPF=${authResult.spf}, DKIM=${authResult.dkim?.valid ?? 'none'}, DMARC=${authResult.dmarc})`);
 
+        const { spam_score: spamScore } = spamSignals(msg, authResult);
+        if (shouldDropSpam(spamScore, config.spamDropScore)) {
+          console.log(`  [SECURITY] Dropped spam (score ${spamScore} >= ${config.spamDropScore}) from ${clip(msg.from_email, 80)}`);
+          logEvent('security', `Dropped spam (score ${spamScore}) from ${clip(msg.from_email, 80)}`, {
+            from: clip(msg.from_email, 80),
+            to: toEmail,
+            tenant,
+            error: `spam_score ${spamScore} >= ${config.spamDropScore}`,
+          });
+          dropped++;
+          continue;
+        }
+
         const route = await resolveRoute(toEmail, tenant, config);
 
         if (route) {
+          // Mandrill retries a webhook not answered in time; skip an event already forwarded or in flight.
+          const eventId = typeof event._id === 'string' ? event._id : '';
+          if (eventId && !inboundDedup.claim(eventId)) {
+            console.log(`  Duplicate Mandrill event ${clip(eventId, 40)} skipped`);
+            duplicates++;
+            continue;
+          }
           try {
             await forwardToAgent(tenant, toEmail, route.agentAddress, route.displayName, msg, authResult);
+            if (eventId) inboundDedup.markDone(eventId);
             console.log(`  Forwarded to ${route.agentAddress} (${route.matchType}) via AMP`);
             routed++;
           } catch (err) {
+            if (eventId) inboundDedup.release(eventId);
             console.error(`  Failed to forward via AMP: ${errLine(err)}`);
             logEvent('error', `Failed to forward email from ${msg.from_email}`, {
               from: msg.from_email,
@@ -421,8 +448,8 @@ async function main(): Promise<void> {
         }
       }
 
-      console.log(`[${tenant}] Processed: ${routed} routed, ${unroutable} unroutable`);
-      res.status(200).json({ received: true, events: events.length, routed, unroutable });
+      console.log(`[${tenant}] Processed: ${routed} routed, ${unroutable} unroutable, ${dropped} dropped, ${duplicates} duplicates`);
+      res.status(200).json({ received: true, events: events.length, routed, unroutable, dropped, duplicates });
 
     } catch (error) {
       console.error(`[${tenant}] Error processing webhook: ${errLine(error)}`);
@@ -524,6 +551,7 @@ async function main(): Promise<void> {
 // Module-level config refs (set in main())
 let config: GatewayConfig;
 let securityConfig: SecurityConfig;
+let inboundDedup: InboundDedupStore;
 
 main().catch((err) => {
   console.error('Fatal error:', err);

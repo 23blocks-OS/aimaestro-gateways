@@ -19,6 +19,14 @@ gateway versions they changed.
 - `src/amp-sign.ts` is the same file in every gateway; its test checks the signature with a copy of AI Maestro's check.
   whatsapp-gateway gets an `npm test` script, and the root `npm test` runs it.
 
+## 2026-12-12
+
+### email-gateway 0.1.7: spam signals and duplicate Mandrill retries
+
+- Each forwarded email carries `spam_score` (Mandrill's `spam_report.score`, or `null`) and `auth: { spf, dkim, dmarc }` in `payload.context.security`, so the agent can weigh them.
+- New `EMAIL_SPAM_DROP_SCORE`, unset by default (no drop). When set, mail scoring at or above it is not forwarded; it is logged as a security event and counted as `dropped` in the webhook response.
+- Mandrill retries a webhook not answered in time. An inbound event whose `_id` was already forwarded, or is being forwarded, is now skipped and counted as `duplicates`. A failed forward forgets the id, so the retry is delivered. Forwarded ids are kept 24 hours in `{ATTACHMENTS_PATH}/.inbound-dedup.json` (atomic write, pruned on load and save), so a restart does not lose them. Events without `_id` are forwarded as before. Tests in `email-gateway/src/__tests__/inbound-guard.test.ts`.
+
 ## 2026-12-09 (Lark fixes after an independent check)
 
 - lark-gateway: a reply on an old thread is not sent when the person's slug now names a different Lark user.
