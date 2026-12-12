@@ -1,6 +1,6 @@
 {
   "name": "@aimaestro/whatsapp-gateway",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "WhatsApp gateway for AI Maestro - routes WhatsApp messages to AI Maestro agents via Baileys",
   "main": "src/server.ts",
   "type": "module",
@@ -9,6 +9,7 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test src/__tests__/*.test.ts",
     "login": "tsx scripts/login.ts"
   },
   "dependencies": {

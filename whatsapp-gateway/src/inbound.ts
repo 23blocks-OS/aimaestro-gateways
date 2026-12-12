@@ -13,6 +13,7 @@ import { resolveRoute } from './router.js';
 import { getSocket, getSelfJid } from './session.js';
 import { sanitizeWhatsAppMessage, createSecurityConfig } from './content-security.js';
 import { logEvent } from './api/activity-log.js';
+import { signRoute } from './amp-sign.js';
 
 function isAllowed(phone: string, config: GatewayConfig): boolean {
   if (config.whatsapp.dmPolicy === 'open') return true;
@@ -196,7 +197,7 @@ async function deliverViaAMP(
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${config.amp.apiKey}`,
     },
-    body: JSON.stringify(ampRequest),
+    body: JSON.stringify(signRoute(ampRequest, config.amp)),
     signal: AbortSignal.timeout(10000),
   });
 

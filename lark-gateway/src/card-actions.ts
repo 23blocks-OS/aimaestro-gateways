@@ -4,6 +4,7 @@ import { sanitizeMessage } from './content-security.js';
 import type { GatewayConfig, RoutingConfig } from './types.js';
 import { DedupeStore } from './dedupe.js';
 import { normalizeCardAction } from '@larksuiteoapi/node-sdk';
+import { signRoute } from './amp-sign.js';
 
 type Dict = Record<string, unknown>;
 function object(value: unknown): Dict {
@@ -76,7 +77,7 @@ export async function routeCardAction(
       'content-type': 'application/json',
       authorization: `Bearer ${config.amp.apiKey}`,
     },
-    body: JSON.stringify(request),
+    body: JSON.stringify(signRoute(request, config.amp)),
     signal: AbortSignal.timeout(config.timeoutMs),
   });
   if (!response.ok) throw new Error(`AMP route failed (${response.status})`);

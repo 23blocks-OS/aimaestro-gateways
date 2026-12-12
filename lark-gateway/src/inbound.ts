@@ -19,6 +19,7 @@ import {
 } from './attachment-flow.js';
 import { normalizeCardAction } from '@larksuiteoapi/node-sdk';
 import { authorizeCardAction, routeCardAction } from './card-actions.js';
+import { signRoute } from './amp-sign.js';
 
 type Dict = Record<string, unknown>;
 export interface ParentMessage {
@@ -395,7 +396,7 @@ export class InboundProcessor {
         'content-type': 'application/json',
         authorization: `Bearer ${this.config.amp.apiKey}`,
       },
-      body: JSON.stringify(ampPayload),
+      body: JSON.stringify(signRoute(ampPayload, this.config.amp)),
       signal: AbortSignal.timeout(this.config.timeoutMs),
     });
     if (!response.ok) throw new Error(`AMP route failed (${response.status})`);

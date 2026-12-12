@@ -12,6 +12,7 @@ import type { AgentResolver } from './agent-resolver.js';
 import type { ThreadStore } from './thread-store.js';
 import { sanitizeSlackMessage, type SecurityConfig } from './content-security.js';
 import { logEvent } from './api/activity-log.js';
+import { signRoute } from './amp-sign.js';
 
 /**
  * Parse @AIM:agent-name routing from message text.
@@ -110,7 +111,7 @@ async function sendToAgent(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${config.amp.apiKey}`,
     },
-    body: JSON.stringify(ampRequest),
+    body: JSON.stringify(signRoute(ampRequest, config.amp)),
     signal: AbortSignal.timeout(config.polling.timeoutMs),
   });
 

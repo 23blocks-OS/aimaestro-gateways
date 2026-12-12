@@ -31,6 +31,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { GatewayConfig, AMPMessage, AMPRouteRequest } from './types.js';
 import { logEvent } from './api/activity-log.js';
+import { signRoute } from './amp-sign.js';
 
 /**
  * An empty sender folder is only removed after it has been quiet for this long. amp-send.sh creates the folder
@@ -144,7 +145,7 @@ async function sendConfirmation(
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${config.amp.apiKey}`,
       },
-      body: JSON.stringify(ampRequest),
+      body: JSON.stringify(signRoute(ampRequest, config.amp)),
       signal: AbortSignal.timeout(10000),
     });
   } catch (err) {
