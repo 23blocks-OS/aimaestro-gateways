@@ -35,6 +35,7 @@ Agent → AI Maestro message → Gateway (polls inbox) → Mandrill API → Reci
 
 - Messages are marked as read immediately before processing (not after)
 - In-flight message IDs tracked in a `Set<string>` to prevent duplicate sends across poll cycles
+- Inbound: Mandrill retries a webhook that is not answered with 200 in time. Each inbound event's `_id` is marked in flight before it is forwarded and done after; a retry of an id that is done or in flight is skipped and counted as `duplicates` in the webhook response. A failed forward forgets the id, so the retry is delivered. Done ids are kept 24 hours in `{ATTACHMENTS_PATH}/.inbound-dedup.json`, so a restart does not lose them. Events without `_id` are always forwarded.
 
 ## Domain Setup
 
@@ -67,6 +68,8 @@ Trust level determines:
 - Whether content is wrapped in security tags
 - Whether attachments go to `inbox/` or `quarantine/`
 - Whether security warnings are injected into the message
+
+Each forwarded message also carries Mandrill's signals in `payload.context.security`: `spam_score` (Mandrill's `spam_report.score`, or `null`) and `auth: { spf, dkim, dmarc }` (`dkim` is `true`, `false` or `null`). With `EMAIL_SPAM_DROP_SCORE` set, mail scoring at or above it is not forwarded: it is logged as a security event and counted as `dropped` in the webhook response.
 
 ## Attachment Storage
 
@@ -144,7 +147,8 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `ROUTING_FILE` | `./routing.yaml` | Local routing fallback |
 | `OUTBOUND_POLL_INTERVAL_MS` | `30000` | How often to check for outbound requests |
 | `OPERATOR_EMAILS` | (empty) | Comma-separated trusted sender emails |
-| `ATTACHMENTS_PATH` | `./attachments` | Root path for attachment storage |
+| `ATTACHMENTS_PATH` | `./attachments` | Root path for attachment storage (also holds `.inbound-dedup.json`) |
+| `EMAIL_SPAM_DROP_SCORE` | (unset: never drop) | Mandrill spam score at or above which inbound mail is dropped instead of forwarded |
 | `ADMIN_TOKEN` | (empty) | Bearer token for management API authentication. Required for config changes |
 | `BIND_ADDRESS` (or `HOST`) | `127.0.0.1` | Address the HTTP server binds to. The Docker image sets `0.0.0.0`; compose publishes on `127.0.0.1` only. Non-loopback with no `ADMIN_TOKEN` logs a security warning |
 | `DEBUG` | `false` | Enable debug logging |
@@ -169,6 +173,7 @@ mandrill:
 | `src/config.ts` | Config loading from env + YAML files |
 | `src/router.ts` | Email → agent routing (AI Maestro index + local fallback) |
 | `src/content-security.ts` | Trust model, content wrapping, injection detection |
+| `src/inbound-guard.ts` | Spam signals and drop, duplicate Mandrill retry store |
 | `src/api/activity-log.ts` | Activity event logging |
 | `src/api/activity-api.ts` | Activity log REST endpoint |
 | `src/api/config-api.ts` | Config inspection REST endpoint |

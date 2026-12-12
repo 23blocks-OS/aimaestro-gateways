@@ -84,6 +84,8 @@ export interface GatewayConfig {
   };
   adminToken: string;
   emailBaseDomain: string;
+  /** Mandrill spam score at or above which inbound mail is dropped; null = never drop */
+  spamDropScore: number | null;
 }
 
 export interface RouteTarget {
