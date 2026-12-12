@@ -45,6 +45,21 @@ export function canonicalStringify(value: unknown, key = ''): string {
   return `{${parts.join(',')}}`;
 }
 
+/**
+ * The value without object keys whose value is null or undefined, at every level (spec 04, JSON Profile
+ * rule 1: omit, never null). Array elements are kept as they are, since the rule names fields only;
+ * objects inside arrays are cleaned. Only plain objects are rebuilt, so values with toJSON (Date) pass through.
+ */
+export function omitNulls<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((x) => omitNulls(x)) as T;
+  if (value === null || typeof value !== 'object') return value;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) if (v !== null && v !== undefined) out[k] = omitNulls(v);
+  return out as T;
+}
+
 export function signingString(from: string, f: RouteFields): string {
   const payloadHash = createHash('sha256').update(canonicalStringify(f.payload)).digest('base64');
   return [from, f.to, f.subject, f.priority || 'normal', f.in_reply_to || '', payloadHash].join('|');
@@ -76,11 +91,12 @@ function loadSigner(amp: { agentAddress: string; inboxDir: string }): Signer | n
   return signer;
 }
 
-/** The route request with its AMP signature added, or unchanged when there is no key. */
+/** The route request without null fields (omitNulls), with its AMP signature added when there is a key. */
 export function signRoute<T extends RouteFields>(
-  req: T,
+  request: T,
   amp: { agentAddress: string; inboxDir: string },
 ): T & { signature?: string } {
+  const req = omitNulls(request);
   const signer = loadSigner(amp);
   if (!signer) return req;
   const signature = sign(null, Buffer.from(signingString(signer.from, req)), signer.key).toString('base64');
