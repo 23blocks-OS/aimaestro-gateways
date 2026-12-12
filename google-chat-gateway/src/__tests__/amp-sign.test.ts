@@ -4,20 +4,27 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fetchRoute, signRoute } from '../amp-sign.js';
+import { canonicalStringify, fetchRoute, signRoute } from '../amp-sign.js';
 
 // A copy of AI Maestro's check (agents-web lib/amp-trust.ts, lib/amp-canonical-json.ts,
 // lib/amp-keys.ts verifySignature), so a canonical-string mismatch fails here.
-function sortedKeysReplacer(_key: string, value: unknown): unknown {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+function maestroCanonical(key: string, value: unknown): string | undefined {
+  if (value !== null && typeof value === 'object' && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    value = (value as { toJSON: (k: string) => unknown }).toJSON(key);
+  }
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map((v, i) => maestroCanonical(String(i), v) ?? 'null').join(',') + ']';
   const obj = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
-  for (const k of Object.keys(obj).sort()) sorted[k] = obj[k];
-  return sorted;
+  const parts: string[] = [];
+  for (const k of Object.keys(obj).sort()) {
+    const v = maestroCanonical(k, obj[k]);
+    if (v !== undefined) parts.push(JSON.stringify(k) + ':' + v);
+  }
+  return '{' + parts.join(',') + '}';
 }
 interface RouteBody { to: string; subject: string; priority?: string; in_reply_to?: string; signature: string; payload: unknown }
 function maestroVerify(body: RouteBody, from: string, publicKeyHex: string): boolean {
-  const payloadHash = crypto.createHash('sha256').update(JSON.stringify(body.payload, sortedKeysReplacer)).digest('base64');
+  const payloadHash = crypto.createHash('sha256').update(maestroCanonical('', body.payload) as string).digest('base64');
   const message = [from, body.to, body.subject, body.priority || 'normal', body.in_reply_to || '', payloadHash].join('|');
   const header = Buffer.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
   const publicKey = crypto.createPublicKey({ key: Buffer.concat([header, Buffer.from(publicKeyHex, 'hex')]), format: 'der', type: 'spki' });
@@ -41,6 +48,19 @@ const request = {
   subject: 'Message from Ana\twith a tab, ñ and a | pipe',
   payload: { type: 'request', message: 'hi', context: { z: 1, a: { y: [3, { b: 2, a: 1 }], x: null }, skip: undefined } },
 };
+
+describe('canonicalStringify', () => {
+  it('matches AMP spec vector hash-004: integer-like keys sort as strings', () => {
+    const payload = { '2': 1, '10': 1 };
+    assert.strictEqual(canonicalStringify(payload), '{"10":1,"2":1}');
+    assert.strictEqual(crypto.createHash('sha256').update(canonicalStringify(payload)).digest('base64'), '+2UpMfTUVtSqTx2vvIu+Zs49wGJ+5U5b44ziVuotxLs=');
+  });
+
+  it('writes what JSON.stringify writes for other values', () => {
+    const value = { s: 'a"\\\n\u0001ñ', u: undefined, f: () => 1, d: new Date(0), arr: [undefined, 1.5, -0, NaN], n: null };
+    assert.strictEqual(canonicalStringify(value), '{"arr":[null,1.5,0,null],"d":"1970-01-01T00:00:00.000Z","n":null,"s":"a\\"\\\\\\n\\u0001ñ"}');
+  });
+});
 
 describe('signRoute', () => {
   it('signs what AI Maestro verifies, after the JSON round trip', () => {

@@ -25,12 +25,24 @@ export interface RouteFields {
 
 interface Signer { key: KeyObject; from: string }
 
-/** JSON with keys sorted at every level, compact separators: the payload form AMP hashes. */
-export function canonicalStringify(value: unknown): string {
-  return JSON.stringify(value, (_k, v) =>
-    v === null || typeof v !== 'object' || Array.isArray(v)
-      ? v
-      : Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])));
+/**
+ * JSON with keys sorted at every level by UTF-16 code units, compact separators: the payload form
+ * AMP hashes (spec 04, Canonical Payload JSON). Written by hand because a JS object always puts
+ * integer-like keys ("2", "10") first in numeric order; rule 1 writes {"10":1,"2":1} (hash-004).
+ * Otherwise as JSON.stringify: toJSON honoured, undefined skipped in objects and null in arrays.
+ */
+export function canonicalStringify(value: unknown, key = ''): string {
+  const v = value !== null && typeof value === 'object' && typeof (value as { toJSON?: unknown }).toJSON === 'function'
+    ? (value as { toJSON: (k: string) => unknown }).toJSON(key)
+    : value;
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map((x, i) => canonicalStringify(x, String(i)) ?? 'null').join(',')}]`;
+  const obj = v as Record<string, unknown>;
+  const parts = Object.keys(obj).sort()
+    .map((k) => [k, canonicalStringify(obj[k], k)])
+    .filter(([, x]) => x !== undefined)
+    .map(([k, x]) => `${JSON.stringify(k)}:${x}`);
+  return `{${parts.join(',')}}`;
 }
 
 export function signingString(from: string, f: RouteFields): string {
