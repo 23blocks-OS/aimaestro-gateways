@@ -3,6 +3,17 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-12 (AMP canonical JSON: integer-like keys)
+
+### discord-gateway 0.1.7, email-gateway 0.1.8, google-chat-gateway 0.1.8, lark-gateway 0.1.2, slack-gateway 0.1.8, whatsapp-gateway 0.1.7
+
+- `canonicalStringify` in `src/amp-sign.ts` now writes the payload JSON by hand, keys sorted by UTF-16 code units at
+  every level. Rebuilding a sorted JS object put integer-like keys (`"2"`, `"10"`) first in numeric order, so a payload
+  with such keys hashed differently from the AMP spec, `jq -S` and Python (spec test vector hash-004). AI Maestro
+  0.107.111 signs and verifies the same way and still accepts the old order until 2027-03-01. An older AI Maestro
+  refuses the new signature only for such payloads, and the gateway then retries unsigned, as before.
+- The amp-sign test checks hash-004 and copies AI Maestro's new check. `src/amp-sign.ts` stays the same file in every gateway.
+
 ## 2026-12-12 (AMP route signing)
 
 ### discord-gateway 0.1.6, google-chat-gateway 0.1.7, lark-gateway 0.1.1, slack-gateway 0.1.7, whatsapp-gateway 0.1.6, email-gateway
