@@ -847,6 +847,18 @@ const rows = [
   ['Mandrill: routed on the address it received the mail at', 'inbound-email.ts',
     "return String((typeof msg?.email === 'string' && msg.email) || msg?.to?.[0]?.[0] || '');", "return String(msg?.to?.[0]?.[0] || '');",
     DELIVER, 'routes on the address Mandrill received'],
+  ['timers: one dead-letter alarm per mailbox per hour', 'timers.ts',
+    'if (dla.waiting.length > 0 && (now.getTime() < dla.lastAt || now.getTime() - dla.lastAt >= DEAD_LETTER_ALARM_EVERY_MS)) {', 'if (dla.waiting.length > 0) {',
+    '__tests__/timers.test.ts', 'at most one per mailbox per hour'],
+  ['timers: a burst of dead letters is one alarm', 'timers.ts',
+    'if (dla.waiting.length < DEAD_LETTER_ALARM_LINES) dla.waiting.push(line); else dla.more++;', "dla.waiting.push(line); this.alarm('event', 'dead-letter', name, line, now);",
+    '__tests__/timers.test.ts', 'alarmed once per mail'],
+  ['timers: a wrong-shaped dead-letter entry starts over', 'timers.ts',
+    "const dla = dlas[name] = isObj(prev) && Number.isFinite(prev.lastAt) && Array.isArray(prev.waiting) && Number.isFinite(prev.more)", 'const dla = dlas[name] = prev ? prev : false',
+    '__tests__/timers.test.ts', 'wrong-shaped saved entry'],
+  ['timers: a clock set back does not hold dead-letter alarms', 'timers.ts',
+    '(now.getTime() < dla.lastAt || now.getTime() - dla.lastAt >= DEAD_LETTER_ALARM_EVERY_MS)', '(now.getTime() - dla.lastAt >= DEAD_LETTER_ALARM_EVERY_MS)',
+    '__tests__/timers.test.ts', 'wrong-shaped saved entry'],
 ];
 
 let failed = 0;

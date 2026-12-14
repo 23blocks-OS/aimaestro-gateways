@@ -248,9 +248,51 @@ describe('alarms (spec 3.13, 5.2 case 14)', () => {
     s.fail.on = true;
     await s.runTo(6);
     s.restart();
-    await s.runTo(12);
+    await s.runTo(75); // past the hourly limit, so a mail alarmed twice would show
     const dead = s.sent.filter((x) => x.to.startsWith('acme-desk') && /dead letter/.test(x.subject));
-    assert.deepStrictEqual(dead.map((x) => /UID (\d+)/.exec(x.message)![1]), ['1', '2']);
+    assert.deepStrictEqual(dead.map((x) => [...x.message.matchAll(/UID (\d+)/g)].map((m) => m[1])), [['1', '2']], 'both mails, in one alarm, once');
+  });
+
+  it('dead-letter alarms: a wrong-shaped saved entry or a clock set back never stops them', async () => {
+    const r = routingWithTimers();
+    r.imap.mailboxes['acme-desk'].max_send_retries = 1;
+    const s = setup({ routing: r });
+    await s.runTo(0.5);
+    const file = path.join(s.cfg.stateDir, 'timers.json');
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    saved.deadLetterAlarm = { 'acme-desk': 5 };
+    saved.deadLettersSeen = { 'acme-desk': 7 };
+    fs.writeFileSync(file, JSON.stringify(saved));
+    s.restart();
+    s.fail.on = true;
+    s.box.folders.INBOX.messages.push(mail(1));
+    await s.runTo(6);
+    const dead = () => s.sent.filter((x) => x.to.startsWith('acme-desk') && /dead letter/.test(x.subject));
+    assert.strictEqual(dead().length, 1, 'the bad entry started over');
+    // The clock was a day ahead when the last alarm went out and has been set back: the next one is not held a day
+    s.timers.state.deadLetterAlarm!['acme-desk'].lastAt = T0 + 24 * 3600_000;
+    s.box.folders.INBOX.messages.push(mail(2));
+    await s.runTo(12);
+    assert.strictEqual(dead().length, 2, 'not held until the clock catches up');
+  });
+
+  it('dead-letter alarms: at most one per mailbox per hour, the rest counted into the next one', async () => {
+    const r = routingWithTimers();
+    r.imap.mailboxes['acme-desk'].max_send_retries = 1;
+    const s = setup({ routing: r });
+    await s.runTo(0.5);
+    s.fail.on = true;
+    for (let i = 1; i <= 14; i++) s.box.folders.INBOX.messages.push(mail(i));
+    await s.runTo(6); // 14 dead letters at once: one alarm, 10 listed, 4 counted
+    for (let i = 15; i <= 16; i++) s.box.folders.INBOX.messages.push(mail(i));
+    await s.runTo(30); // two more inside the hour: no alarm yet
+    const dead = () => s.sent.filter((x) => x.to.startsWith('acme-desk') && /dead letter/.test(x.subject));
+    assert.strictEqual(dead().length, 1);
+    assert.match(dead()[0].message, /14 dead letters: .*and 4 more/);
+    await s.runTo(70); // the hour is over: one alarm with the two that waited
+    assert.strictEqual(dead().length, 2);
+    assert.match(dead()[1].message, /2 dead letters: .*UID 15.*UID 16/);
+    noCanary(JSON.stringify(s.sent));
   });
 
   it('UIDVALIDITY changed: one alarm per cursor that saw it, nothing replayed', async () => {
