@@ -197,6 +197,25 @@ describe('body reading: failures', () => {
   /** Fails the test instead of hanging when a guard is gone */
   const within = <T>(p: Promise<T>, ms = 3000) => Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('readBody hung')), ms))]);
 
+  it('a parser error (over 1000 MIME parts) rejects the read and never ends the process', async () => {
+    let raw = 'From: a@b.example\r\nTo: sales@acme.example\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=bb\r\n\r\n';
+    for (let i = 0; i < 1500; i++) raw += '--bb\r\nContent-Type: text/plain\r\n\r\n' + ('A'.repeat(76) + '\r\n').repeat(40);
+    raw += '--bb--\r\n';
+    const file = path.join(tmpDir(), 'm.eml');
+    fs.writeFileSync(file, raw);
+    // Without a listener for the parser's second error, node would end the whole process here
+    const uncaught: unknown[] = [];
+    const onUncaught = (e: unknown) => uncaught.push(e);
+    process.on('uncaughtException', onUncaught);
+    try {
+      await assert.rejects(readBody(fs.createReadStream(file, { highWaterMark: 64 * 1024 }), null, DEFAULT_LIMITS), /child nodes/);
+      await new Promise((r) => setTimeout(r, 200));
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+    assert.deepStrictEqual(uncaught.map(String), []);
+  });
+
   it('a stalled source is stopped at the overall time limit: BodyTimeout, the source and the attachment streams destroyed', async () => {
     const dir = tmpDir();
     const raw = rawMail({ attachment: { name: 'a.bin', content: Buffer.alloc(200_000, 1) } });

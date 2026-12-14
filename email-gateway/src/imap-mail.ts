@@ -172,14 +172,18 @@ export async function readBody(source: Readable, stageDir: string | null, limits
         }
         data.release();
       }
-    })());
+    // A failed cleanup must not be an unhandled rejection (it would end the process): the read fails with it
+    })().catch((err) => { writeError ??= err; }));
   });
 
   let timer: NodeJS.Timeout | undefined;
   let fail!: (err: Error) => void;
   // Listeners go on before the first await: a stream that fails while the staging folder is made must not be missed
   const done = new Promise<void>((resolve, reject) => {
+    let stopped = false;
     fail = (err: Error) => {
+      if (stopped) return;
+      stopped = true;
       source.unpipe(parser);
       source.destroy();
       parser.destroy(err);
@@ -187,8 +191,9 @@ export async function readBody(source: Readable, stageDir: string | null, limits
       reject(err);
     };
     parser.once('end', resolve);
-    parser.once('error', fail);
-    source.once('error', fail);
+    // `on`, never `once`: destroying the parser emits its error again, and an 'error' with no listener ends the process
+    parser.on('error', fail);
+    source.on('error', fail);
     // Closed without its end (destroyed by the mail library): never taken for a whole message
     source.once('close', () => { if (!source.readableEnded) fail(source.errored ?? new Error('message stream closed before its end')); });
     if (timeoutMs > 0) timer = setTimeout(() => fail(new BodyTimeout(`message body not read within ${Math.round(timeoutMs / 1000)} s`)), timeoutMs);
