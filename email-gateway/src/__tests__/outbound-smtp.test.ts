@@ -600,6 +600,15 @@ describe('Mandrill outbound', () => {
     assert.ok(!fs.existsSync(file));
   });
 
+  it('a Mandrill error answer is reduced to its status and error name (it can echo the message)', async () => {
+    mandrillReply = async () => new Response(JSON.stringify({ status: 'error', name: 'ValidationError', message: `bad recipient ${OUTSIDE}, subject ${SUBJECT}` }), { status: 500 });
+    request({ from: 'billing@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /Mandrill API error 500 \(ValidationError\)/);
+    assert.ok(!lastConfirmation().message.includes(OUTSIDE));
+    assert.ok(!logs.join('\n').includes(OUTSIDE), 'the outside address is not logged');
+  });
+
   it('the AI Maestro email index decides who owns an address, by name or by full address', async () => {
     request({ from: 'desk@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-desk@acme.aimaestro.local');
     request({ from: 'ops@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-ops@acme.aimaestro.local');
@@ -791,6 +800,15 @@ describe('SMTP transport', () => {
     await assert.rejects(sendViaSmtp({ host: '127.0.0.1', port }, { user: 'u', pass: PASS }, mail), (e: Error) => {
       assert.ok(!e.message.includes(PASS));
       assert.match(e.message, /login \*\*\* refused/);
+      return true;
+    });
+  });
+
+  it('takes the password out before the error line is cut (a password across the cut leaks no start)', async () => {
+    setTransportFactoryForTests(() => { throw new Error(`${'x'.repeat(285)} ${PASS} refused`); });
+    const mail = buildMail({ alias: 'sales@acme.example', to: 'buyer@example.com', subject: 's', body: 'b' }, '<t@acme.example>');
+    await assert.rejects(sendViaSmtp({ host: '127.0.0.1', port }, { user: 'u', pass: PASS }, mail), (e: Error) => {
+      assert.ok(!e.message.includes(PASS.slice(0, 4)), e.message.slice(-40));
       return true;
     });
   });

@@ -27,7 +27,7 @@ const keyFile = path.join(tmpDir('email-key-'), 'amp-signing.pem');
 fs.writeFileSync(keyFile, crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
 function files(routing: string, creds: string, mode?: string) {
   fs.writeFileSync(path.join(dir, 'routing.yaml'), routing);
-  fs.writeFileSync(path.join(dir, 'credentials.yaml'), creds);
+  fs.writeFileSync(path.join(dir, 'credentials.yaml'), creds, { mode: 0o600 });
   if (mode === undefined) delete process.env.MAIL_IMAP_MODE; else process.env.MAIL_IMAP_MODE = mode;
 }
 beforeEach(() => {
@@ -246,3 +246,28 @@ describe('AMP_MAESTRO_URL transport', () => {
     await assert.rejects(loadConfig(), /outside the local network/);
   });
 });
+
+describe('loadConfig: secret files', () => {
+  it('a credentials file open to other users stops the start', async () => {
+    files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'shadow');
+    fs.chmodSync(path.join(dir, 'credentials.yaml'), 0o644);
+    await assert.rejects(loadConfig(), /open to other users \(mode 644\)/);
+  });
+
+  it('a YAML error in the credentials file names the line, never its text', async () => {
+    const warnings: string[] = [];
+    const onWarning = (w: Error) => warnings.push(`${w.name} ${w.message}`);
+    process.on('warning', onWarning);
+    files(ROUTING, 'mandrill:\n  api_key: !foo CANARY-SECRET-78\n  webhook_keys: { acme: k }\n', 'shadow');
+    await loadConfig().catch(() => {});
+    await new Promise((r) => setImmediate(r));
+    process.off('warning', onWarning);
+    assert.ok(!warnings.join('\n').includes('CANARY-SECRET-78'), 'no parser warning quotes the line');
+    files(ROUTING, 'mandrill:\n  api_key: "CANARY-SECRET-77\n  x: [\n', 'shadow');
+    const err = await loadConfig().then(() => null, (e: Error) => e);
+    assert.ok(err, 'refused');
+    assert.match(err!.message, /is not valid YAML/);
+    assert.ok(!err!.message.includes('CANARY-SECRET-77'), err!.message);
+  });
+});
+

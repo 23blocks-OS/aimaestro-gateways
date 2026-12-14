@@ -16,7 +16,7 @@ import { isDue } from './imap-schedule.js';
 import { StateStore, StateCorruptError, emptyCursor, readSeedFile, count } from './imap-state.js';
 import { deliverAlert, deliverInbound, type ReportAlert } from './deliver.js';
 import { resolveImapAgents, type RouteResult } from './router.js';
-import { errLine } from './log-hygiene.js';
+import { errLine, errLineWithout } from './log-hygiene.js';
 import { FailureTracker } from './failure-tracker.js';
 import type { InboundEmail } from './inbound-email.js';
 import type { MailboxState } from './imap-state.js';
@@ -240,8 +240,16 @@ export class ImapService {
       }
       const step = Math.min((bo?.step ?? -1) + 1, NETWORK_BACKOFF_MS.length - 1);
       const until = now.getTime() + NETWORK_BACKOFF_MS[step];
-      this.backoff.set(mb.name, { step, until, lastError: errLine(err) });
-      this.log(`[IMAP] ${mb.name}: poll failed (${errLine(err)}); next try in ${NETWORK_BACKOFF_MS[step] / 60_000} min`);
+      // The server's error text could echo the login: the password never reaches /health or the log
+      // The password is taken out of the raw text, before errLine cuts or reflows it; /health gets the code only
+      const pw = this.d.config.mailboxCredentials[mb.credential]?.password;
+      const e = err as { message?: unknown; code?: unknown; name?: unknown };
+      const line = errLineWithout(err, pw);
+      const word = (v: unknown) => (typeof v === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(v) ? v : null);
+      const kind = (err as object | null)?.constructor?.name;
+      const code = word(e?.code) ?? (e?.name !== 'Error' ? word(e?.name) : null) ?? (kind !== 'Error' ? word(kind) : null) ?? 'network-error';
+      this.backoff.set(mb.name, { step, until, lastError: code });
+      this.log(`[IMAP] ${mb.name}: poll failed (${line}); next try in ${NETWORK_BACKOFF_MS[step] / 60_000} min`);
     } finally {
       await client.close().catch(() => {});
     }

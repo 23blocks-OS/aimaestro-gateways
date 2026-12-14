@@ -20,7 +20,7 @@ import { fromMandrill } from './inbound-email.js';
 import { ImapService } from './imap-service.js';
 import { startOutboundPoller, outboundStatus, setSentListener } from './outbound.js';
 import { Timers, timersMode } from './timers.js';
-import { mailHealth, type HealthInput } from './health.js';
+import { healthBody, mailHealth, type HealthInput } from './health.js';
 import { FailureTracker } from './failure-tracker.js';
 import { Heartbeat, beatIfHealthy } from './heartbeat.js';
 import { HEARTBEAT_DEFAULTS } from './mail-config.js';
@@ -95,7 +95,8 @@ async function main(): Promise<void> {
     configLoaded = await loadConfig();
     secConfigLoaded = loadSecurityConfig();
   } catch (err) {
-    console.error('[FATAL] Failed to load config:', err);
+    // The message only: a stack or a parser error object could carry a line of the credentials file
+    console.error(`[FATAL] Failed to load config: ${(err as Error)?.message ?? String(err)}`);
     process.exit(1);
   }
 
@@ -148,22 +149,7 @@ async function main(): Promise<void> {
 
   // Health check
   app.get('/health', (req: Request, res: Response) => {
-    res.json({
-      status: 'ok',
-      service: 'email-gateway',
-      protocol: 'AMP',
-      tenants: Array.from(ALLOWED_TENANTS),
-      routes: Object.keys(config.routing.routes).length,
-      defaults: Object.keys(config.routing.defaults).length,
-      amp: {
-        agent: config.amp.agentAddress,
-        maestro: config.amp.maestroUrl,
-        tenant: config.amp.tenant,
-      },
-      imap: imapService ? imapService.health() : { mode: 'off' },
-      mail: mailHealth(healthInput()),
-      timestamp: new Date().toISOString(),
-    });
+    res.json(healthBody(config, imapService ? imapService.health() : { mode: 'off' }, mailHealth(healthInput())));
   });
 
   // Mandrill webhook validation

@@ -6,11 +6,19 @@
  * log useful: one line per transition, repeats counted instead of repeated,
  * and errors reduced to one short line instead of whole objects.
  *
- * This file is intentionally identical in slack-gateway and email-gateway
- * (each gateway ships on its own, so it cannot be imported across them).
+ * slack-gateway has a copy of the shared helpers (each gateway ships on its own, so it cannot be imported across
+ * them); errLineWithout is email-gateway's own.
  */
 
 const MAX_ERR_LINE = 300;
+
+/** errLine with a secret taken out of the raw text first, before the line is cut or its spaces folded */
+export function errLineWithout(err: unknown, secret: string | undefined): string {
+  if (!secret) return errLine(err);
+  const e = err as { message?: unknown; code?: unknown; data?: unknown } | null;
+  const message = typeof e === 'object' && e !== null ? e.message : err;
+  return errLine({ message: String(message ?? '').split(secret).join('***'), code: e?.code, data: e?.data }).split(secret).join('***');
+}
 
 /** Collapse any thrown value to a single line of at most 300 characters. No stack. */
 export function errLine(err: unknown): string {

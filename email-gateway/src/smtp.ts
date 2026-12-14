@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'crypto';
 import nodemailer from 'nodemailer';
 import type SMTPTransport from 'nodemailer/lib/smtp-transport/index.js';
 import type { MailboxCredential } from './mail-config.js';
-import { errLine } from './log-hygiene.js';
+import { errLineWithout } from './log-hygiene.js';
 
 export type SmtpMode = 'off' | 'shadow' | 'live';
 
@@ -133,7 +133,7 @@ export async function sendViaSmtp(server: SmtpServer, cred: SmtpCredential, mail
     const info = await transport.sendMail(mail);
     return { rejected: ((info.rejected || []) as unknown[]).map(r => (typeof r === 'string' ? r : String((r as { address?: string })?.address))) };
   } catch (err) {
-    const reason = errLine(err).split(cred.pass).join('***');
+    const reason = errLineWithout(err, cred.pass);
     throw new SmtpSendError(reason, isTransient(err));
   } finally {
     transport?.close();

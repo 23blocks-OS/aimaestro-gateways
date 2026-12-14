@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ImapService } from '../imap-service.js';
-import { mailHealth, conditions, ticksBetween, type HealthInput } from '../health.js';
+import { healthBody, mailHealth, conditions, ticksBetween, type HealthInput } from '../health.js';
 import { FailureTracker } from '../failure-tracker.js';
 import { Heartbeat, beatIfHealthy } from '../heartbeat.js';
 import { rawMail } from './fake-imap.js';
@@ -306,3 +306,13 @@ describe('ticksBetween', () => {
     assert.strictEqual(ticksBetween(0, 10 * 3_600_000, { everyMs: 60_000, window: false }, 'UTC', null, 3), 3);
   });
 });
+
+describe('/health carries no identity (spec 3.13, section 6 point 14)', () => {
+  it('no AMP address, AI Maestro URL or tenant', () => {
+    const cfg = testConfig({});
+    cfg.amp = { ...cfg.amp, agentAddress: 'email-bot@acme.aimaestro.local', maestroUrl: 'http://10.9.8.7:23000', tenant: 'acme-tenant' };
+    const body = JSON.stringify(healthBody(cfg, { mode: 'off' }, {} as any));
+    for (const v of ['email-bot@acme.aimaestro.local', '10.9.8.7', 'acme-tenant']) assert.ok(!body.includes(v), v);
+  });
+});
+

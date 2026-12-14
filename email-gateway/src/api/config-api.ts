@@ -5,7 +5,7 @@
  */
 
 import { Router, Request, Response } from 'express';
-import { readFile, writeFile } from 'fs/promises';
+import { readFile, writeFile, chmod } from 'fs/promises';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { parse as yamlParse, parseDocument } from 'yaml';
@@ -232,8 +232,9 @@ async function updateEnvVariable(key: string, value: string): Promise<void> {
     } else {
       content += `\n${key}=${value}`;
     }
-    await writeFile(envPath, content, 'utf-8');
+    await chmod(envPath, 0o600); // before the new content is written into it
+    await writeFile(envPath, content, { encoding: 'utf-8', mode: 0o600 });
   } catch (err) {
-    console.error(`[CONFIG-API] Failed to update .env:`, err);
+    console.error(`[CONFIG-API] Failed to update .env: ${(err as NodeJS.ErrnoException).code || 'error'}`);
   }
 }
