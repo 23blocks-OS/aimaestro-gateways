@@ -160,3 +160,22 @@ describe('loadConfig: platform heartbeat settings', () => {
     assert.strictEqual(c.platformError, null);
   });
 });
+
+describe('loadConfig: ATTACHMENTS_PATH is never served', () => {
+  it('a path inside ui/dist (or ui/dist itself) is refused; one beside it is fine', async () => {
+    const { UI_DIST_PATH, servedBy } = await import('../config.js');
+    files(ROUTING, CREDS_MAILBOX, 'shadow');
+    for (const p of [UI_DIST_PATH, path.join(UI_DIST_PATH, 'files'), path.join(UI_DIST_PATH, 'a', '..', 'b')]) {
+      process.env.ATTACHMENTS_PATH = p;
+      await assert.rejects(loadConfig(), /inside the served UI folder/, p);
+    }
+    assert.strictEqual(servedBy(path.join(UI_DIST_PATH, '..', 'dist-attachments')), false);
+    assert.strictEqual(servedBy(path.join(UI_DIST_PATH, '..x')), true, 'a folder inside named "..x"');
+    const served = path.join(dir, 'dist');
+    fs.mkdirSync(served);
+    fs.symlinkSync(served, path.join(dir, 'link-to-dist'));
+    assert.strictEqual(servedBy(path.join(dir, 'link-to-dist', 'files'), served), true, 'a link to the served folder');
+    process.env.ATTACHMENTS_PATH = path.join(dir, 'attachments');
+    await loadConfig();
+  });
+});

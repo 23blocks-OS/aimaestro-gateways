@@ -705,10 +705,59 @@ const rows = [
   ['trust: dmarc needs header.from', 'imap-trust.ts',
     "if (auth.dmarc?.result === 'pass' && aligned(auth.dmarc.headerFrom, fromDomain)) return 'dmarc';", "if (auth.dmarc?.result === 'pass' && (!auth.dmarc.headerFrom || aligned(auth.dmarc.headerFrom, fromDomain))) return 'dmarc';",
     TRUST, 'no header.from vouches for nobody'],
+  ['attachments: folders 0700', 'deliver.ts',
+    'await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });', 'await fs.promises.mkdir(dir, { recursive: true });',
+    DELIVER, 'folders 0700 and files 0600'],
+  ['attachments: a copied staged file is 0600', 'deliver.ts',
+    'await fs.promises.chmod(candidate, 0o600);', '',
+    DELIVER, 'folders 0700 and files 0600'],
+  ['attachments: a written file is 0600', 'deliver.ts',
+    "{ mode: 0o600, flag: 'wx' });\n        }\n        filePath = candidate;", "{ flag: 'wx' });\n        }\n        filePath = candidate;",
+    DELIVER, 'folders 0700 and files 0600'],
+  ['attachments: the metadata file is 0600', 'deliver.ts',
+    "JSON.stringify(metadata, null, 2), { mode: 0o600, flag: 'wx' });", "JSON.stringify(metadata, null, 2), { flag: 'wx' });",
+    DELIVER, 'folders 0700 and files 0600'],
+  ['attachments: a cut name is never a hidden file', 'deliver.ts',
+    "safeSegment(safeSegment(String(att.name).replace(/@/g, '_'), 'attachment').slice(-120), 'attachment')", "safeSegment(String(att.name).replace(/@/g, '_'), 'attachment').slice(-120)",
+    DELIVER, 'never a hidden file'],
+  ['attachments: never the metadata file name', 'deliver.ts',
+    "new Set<string>(['_metadata.json'])", 'new Set<string>()',
+    DELIVER, 'never a hidden file'],
+  ['attachments: a long Message-ID is cut with a hash', 'deliver.ts',
+    'safeId.length <= 100 ?', 'true ?',
+    DELIVER, 'very long Message-ID'],
+  ['attachments: the folder is the agent name, not the display name', 'deliver.ts',
+    'target.agentName, msgId, inbox', 'target.displayName, msgId, inbox',
+    DELIVER, 'very long Message-ID'],
+  ['attachments: each delivery has its own folder', 'deliver.ts',
+    'const msgId = `${idPart}-${deliveryId.slice(0, 8)}`;', 'const msgId = idPart;',
+    DELIVER, 'same Message-ID never touches'],
+  ['attachments: an existing file or link is never replaced', 'deliver.ts',
+    "if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;", 'throw err;',
+    DELIVER, 'never replaced or followed'],
+  // A negative control on a case-sensitive disk only (CI, Linux): on macOS the exclusive create already refuses it
+  ['attachments: names compared in lower case', 'deliver.ts',
+    'if (used.has(safeName.toLowerCase())) continue;\n      used.add(safeName.toLowerCase());', 'if (used.has(safeName)) continue;\n      used.add(safeName);',
+    DELIVER, 'differ only in case get two names', 'linux'],
+  ['config: servedBy resolves links', 'config.ts',
+    'const r = relative(fold(realish(served)), fold(realish(p)));', 'const r = relative(fold(resolve(served)), fold(resolve(p)));',
+    '__tests__/config-load.test.ts', 'never served'],
+  ['config: servedBy: a folder named "..x" is inside', 'config.ts',
+    "(r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r))", "(!r.startsWith('..') && !isAbsolute(r))",
+    '__tests__/config-load.test.ts', 'never served'],
+  ['config: ATTACHMENTS_PATH inside ui/dist is refused', 'config.ts',
+    'if (servedBy(config.storage.attachmentsPath)) throw', 'if (false) throw',
+    '__tests__/config-load.test.ts', 'never served'],
 ];
 
 let failed = 0;
-for (const [guard, file, text, replacement, testFile, pattern] of rows) {
+let skipped = 0;
+for (const [guard, file, text, replacement, testFile, pattern, onlyOn] of rows) {
+  if (onlyOn && onlyOn !== process.platform) {
+    console.log(`skip  ${guard} (${onlyOn} only)`);
+    skipped++;
+    continue;
+  }
   const tmp = fs.mkdtempSync(path.join(root, '.guard-'));
   try {
     fs.cpSync(path.join(root, 'src'), path.join(tmp, 'src'), { recursive: true });
@@ -734,5 +783,5 @@ for (const [guard, file, text, replacement, testFile, pattern] of rows) {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
-console.log(`${rows.length - failed}/${rows.length} guards caught by their tests`);
+console.log(`${rows.length - skipped - failed}/${rows.length - skipped} guards caught by their tests${skipped ? ` (${skipped} skipped on ${process.platform})` : ''}`);
 process.exit(failed ? 1 : 0);

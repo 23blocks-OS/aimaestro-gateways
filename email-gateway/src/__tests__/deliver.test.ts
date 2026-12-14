@@ -82,7 +82,7 @@ describe('Mandrill path through the shared InboundEmail', () => {
     assert.deepStrictEqual(body, plusNew);
     // External content is wrapped; the attachment is on disk under inbox/
     assert.match(body.payload.context.email.textBody, /^<external-content source="email"/);
-    assert.match(savedPath, /acme-sales\/inbox\/2026-12-14\/m1@outside.example\/a.txt$/);
+    assert.match(savedPath, /acme-sales\/inbox\/2026-12-14\/m1@outside.example-[0-9a-f]{8}\/a.txt$/);
     assert.strictEqual(fs.readFileSync(savedPath, 'utf8'), 'hello');
   });
 
@@ -473,5 +473,89 @@ describe('the wrapper holds against the sender\'s text (spec 3.12)', () => {
   it('invisible characters a model reads (variation selectors, soft hyphen, fillers) are taken out of header text', async () => {
     await deliverInbound(imapMail({ subject: 'In\u{e0101}voice️ ­ㅤᅟ x' }), target, deps());
     assert.ok(!/[\u{e0100}-\u{e01ef}︀-️­ㅤᅟ]/u.test(last().subject), JSON.stringify(last().subject));
+  });
+});
+
+describe('saved attachments: modes, names, folders (spec 3.12)', () => {
+  it('folders 0700 and files 0600 (both transports), the metadata too', async () => {
+    const umask = process.umask(0o022); // the modes must come from the code, not from a strict umask
+    after(() => { process.umask(umask); });
+    const d = deps();
+    const imap = imapMail({ attachments: [{ name: 'a.pdf', type: 'application/pdf', size: 3, content: Buffer.from('%PD') }] });
+    // The IMAP path copies a staged file: a staged file with a wider mode must not keep it
+    const staged = path.join(tmpDir(), 'staged');
+    fs.writeFileSync(staged, '%PD', { mode: 0o644 });
+    fs.chmodSync(staged, 0o644);
+    const imapStaged = imapMail({ attachments: [{ name: 'b.pdf', type: 'application/pdf', size: 3, stagedPath: staged }] });
+    for (const email of [fromMandrill(mandrillMsg, 'acme', 'sales@acme.example', auth, security), imap, imapStaged]) {
+      await deliverInbound(email, target, d);
+      const file = last().payload.context.email.attachments[0].path as string;
+      assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600, file);
+      assert.strictEqual(fs.statSync(path.join(path.dirname(file), '_metadata.json')).mode & 0o777, 0o600);
+      for (let p = path.dirname(file); p !== d.config.storage.attachmentsPath; p = path.dirname(p)) {
+        assert.strictEqual(fs.statSync(p).mode & 0o777, 0o700, p);
+      }
+    }
+  });
+
+  it('a name cut to its last 120 characters is never a hidden file, and never the metadata file', async () => {
+    await deliverInbound(imapMail({ attachments: [
+      { name: `${'a'.repeat(50)}.${'b'.repeat(119)}`, type: 'text/plain', size: 1, content: Buffer.from('x') },
+      { name: '_metadata.json', type: 'text/plain', size: 1, content: Buffer.from('y') },
+    ] }), target, deps());
+    const names = (last().payload.context.email.attachments as Array<{ path: string }>).map((a) => path.basename(a.path));
+    assert.ok(!names[0].startsWith('.'), names[0]);
+    assert.notStrictEqual(names[1], '_metadata.json');
+    const meta = JSON.parse(fs.readFileSync(path.join(path.dirname(last().payload.context.email.attachments[0].path), '_metadata.json'), 'utf8'));
+    assert.strictEqual(meta.files.length, 2);
+  });
+
+  it('a very long Message-ID still saves (cut, with a hash), and the folder is the agent name', async () => {
+    const long = `<${'x'.repeat(400)}@evil.example>`;
+    const t = { ...target, displayName: 'Shared Name' };
+    await deliverInbound(imapMail({ messageId: long, attachments: [{ name: 'a.txt', type: 'text/plain', size: 1, content: Buffer.from('x') }] }), t, deps());
+    const p = last().payload.context.email.attachments[0].path as string;
+    assert.ok(path.basename(path.dirname(p)).length <= 109, p);
+    assert.match(p, /\/acme-sales\/(inbox|quarantine)\//);
+  });
+
+  it('another mail with the same Message-ID never touches the first one\'s files', async () => {
+    const att = (c: string) => [{ name: 'invoice.pdf', type: 'application/pdf', size: 3, content: Buffer.from(c) }];
+    const d = deps(); // one attachments folder for both
+    await deliverInbound(imapMail({ messageId: '<thread.1@acme.example>', attachments: att('%PD') }), target, d);
+    const first = last().payload.context.email.attachments[0].path as string;
+    await deliverInbound(imapMail({ messageId: '<thread.1@acme.example>', attachments: att('%PX') }), target, d);
+    const second = last().payload.context.email.attachments[0].path as string;
+    assert.notStrictEqual(path.dirname(second), path.dirname(first), 'its own folder');
+    assert.strictEqual(fs.readFileSync(first, 'utf8'), '%PD');
+  });
+
+  it('a file already at the path (or a link) is never replaced or followed; names differing in case get two files', async () => {
+    const { saveAttachments } = await import('../deliver.js');
+    const base = tmpDir();
+    const dir = path.join(base, 'acme-sales', 'inbox', '2026-12-14', 'm1');
+    fs.mkdirSync(dir, { recursive: true });
+    const outside = path.join(tmpDir(), 'outside.txt');
+    fs.writeFileSync(outside, 'KEEP');
+    fs.symlinkSync(outside, path.join(dir, 'a.pdf'));
+    const saved = await saveAttachments(base, 'acme-sales', 'm1', [
+      { name: 'a.pdf', type: 'application/pdf', size: 1, content: Buffer.from('1') },
+      { name: 'A.pdf', type: 'application/pdf', size: 1, content: Buffer.from('2') },
+      { name: '_METADATA.json', type: 'application/json', size: 1, content: Buffer.from('3') },
+    ], false, new Date('2026-12-14T15:00:00Z')).catch((e) => e);
+    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'KEEP');
+    assert.ok(Array.isArray(saved), String(saved));
+    const paths = (saved as Array<{ path: string }>).map((a) => a.path);
+    assert.strictEqual(new Set(paths.map((p) => p.toLowerCase())).size, 3, paths.join(' '));
+    assert.deepStrictEqual(paths.map((p) => fs.readFileSync(p, 'utf8')), ['1', '2', '3']);
+  });
+  it('names that differ only in case get two names (a case-insensitive disk holds one file)', async () => {
+    const { saveAttachments } = await import('../deliver.js');
+    const saved = await saveAttachments(tmpDir(), 'acme-sales', 'm2', [
+      { name: 'A.pdf', type: 'application/pdf', size: 1, content: Buffer.from('1') },
+      { name: 'a.pdf', type: 'application/pdf', size: 1, content: Buffer.from('2') },
+    ], false, new Date('2026-12-14T15:00:00Z'));
+    const names = saved.map((a) => path.basename(a.path).toLowerCase());
+    assert.strictEqual(new Set(names).size, 2, names.join(' '));
   });
 });

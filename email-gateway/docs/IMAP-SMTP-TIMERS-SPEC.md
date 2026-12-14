@@ -760,9 +760,10 @@ All inbound mail is untrusted content until 3.5 says otherwise, and even operato
   Content with no known signature (plain text, CSV, ...) keeps its declared type. Each such file is listed in the
   message with `quarantined: <reason>`, and the message counts them. The other files of the mail stay in `inbox/`.
   External mail with a flagged injection scan, and spam-folder mail, send every file to `quarantine/` as today.
-- **Attachment storage**: files are written with mode `0600` under
-  `ATTACHMENTS_PATH/<agent>/<inbox|quarantine>/<date>/<message>/`. Every segment, the agent segment too (it can come
-  from the email index or contain `@`), is cleaned by `safeSegment`. Nothing is ever
+- **Attachment storage**: files (and `_metadata.json`) are written with mode `0600`, folders `0700`, under
+  `ATTACHMENTS_PATH/<agent name>/<inbox|quarantine>/<date>/<message>/`. Every segment, the agent segment too (it can
+  contain `@`), is cleaned by `safeSegment`; a name is cut to its last 120 characters and never starts with a dot
+  or takes the name `_metadata.json`; a Message-ID over 100 characters is cut and keeps a hash. Nothing is ever
   opened, run or previewed by the gateway. `ATTACHMENTS_PATH` must not be inside `ui/dist` (the gateway serves that
   folder); the loader refuses that.
 - **Outbound header injection**: the request checks in 3.7.

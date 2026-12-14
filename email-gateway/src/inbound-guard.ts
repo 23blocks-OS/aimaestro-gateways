@@ -85,7 +85,7 @@ export class InboundDedupStore {
   private save(): void {
     this.prune();
     try {
-      fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+      fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
       const tmp = `${this.filePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.done)), { mode: 0o600 });
       fs.renameSync(tmp, this.filePath);

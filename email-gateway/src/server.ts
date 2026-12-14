@@ -12,8 +12,7 @@ import { errLine, clip } from './log-hygiene.js';
 import express, { Request, Response, NextFunction } from 'express';
 import crypto, { timingSafeEqual } from 'crypto';
 import path from 'path';
-import { fileURLToPath } from 'url';
-import { loadConfig } from './config.js';
+import { loadConfig, UI_DIST_PATH } from './config.js';
 import { resolveBindAddress, formatHttpUrl, exposureWarning, refusesToStart } from './bind-address.js';
 import { resolveAgents } from './router.js';
 import { deliverInbound, deliverMandrillEvent } from './deliver.js';
@@ -34,8 +33,6 @@ import { createActivityRouter } from './api/activity-api.js';
 import { createStatsRouter } from './api/stats-api.js';
 import type { GatewayConfig } from './types.js';
 
-const __filename_local = fileURLToPath(import.meta.url);
-const __dirname_local = path.dirname(__filename_local);
 
 function authMiddleware(adminToken: string) {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -289,7 +286,7 @@ async function main(): Promise<void> {
   });
 
   // Static file serving (UI)
-  const uiDistPath = path.resolve(__dirname_local, '..', 'ui', 'dist');
+  const uiDistPath = UI_DIST_PATH;
   app.use(express.static(uiDistPath));
 
   app.get('*', (req: Request, res: Response) => {

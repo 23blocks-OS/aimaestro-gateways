@@ -3,6 +3,24 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: attachment storage modes and names)
+
+### email-gateway 0.2.9
+
+- Saved attachments (both transports): folders `0700`, files and `_metadata.json` `0600` (Mandrill files and the
+  metadata were `0644`, folders `0755`; an IMAP file copied from staging now gets `0600` itself).
+- The loader refuses an `ATTACHMENTS_PATH` inside the served `ui/dist` folder (the spec said so; nothing checked).
+- A name cut to its last 120 characters can no longer start with a dot, and an attachment named `_metadata.json` no
+  longer overwrites (or is overwritten by) the metadata. A Message-ID over 100 characters is cut and keeps a hash
+  (a long one failed the save with ENAMETOOLONG). The folder is the agent name, not its display name (two agents
+  with one display name shared a folder).
+- Each delivery saves into its own folder (`<message>-<8 hex of the delivery id>`), and no file is ever replaced or
+  followed through a link (exclusive create); names that differ only in case get two files. Another mail with the
+  same Message-ID (anyone in the thread has it) can no longer overwrite the files an agent was already given.
+- `servedBy` resolves links, ignores case on macOS and Windows, and treats a folder named `..x` inside `ui/dist` as
+  inside. The `ATTACHMENTS_PATH` folder the dedupe store makes is `0700`.
+- **Upgrade note:** files saved before this version keep their modes. Run `chmod -R go-rwx "$ATTACHMENTS_PATH"` once.
+
 ## 2026-12-14 (email: sender trust)
 
 ### email-gateway 0.2.8
