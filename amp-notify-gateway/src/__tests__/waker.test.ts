@@ -6,12 +6,16 @@ import { sleep } from './fake-provider.js';
 const KAI = 'kai@acme.amp.example.com';
 const LEE = 'lee@acme.amp.example.com';
 
-function setup(intervalMs = 100, answer: () => Response = () => new Response('{"success":true}', { status: 200 })) {
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+/** A running agent on its host: the fetch is scheduled */
+const running = (url: string) => (url.endsWith('/amp/fetch') ? json(202, { scheduled: true }) : json(200, { success: true }));
+
+function setup(intervalMs = 100, answer: (url: string) => Response = running) {
   const calls: Array<{ url: string; init: RequestInit; at: number }> = [];
   const lines: string[] = [];
   const fakeFetch = (async (url: string, init: RequestInit) => {
     calls.push({ url, init, at: Date.now() });
-    return answer();
+    return answer(url);
   }) as unknown as typeof fetch;
   const agents = new Map<string, WakeTarget>([
     [KAI, { host: 'http://maestro.example.com:23000', agentId: 'agent/1' }],
@@ -23,12 +27,13 @@ function setup(intervalMs = 100, answer: () => Response = () => new Response('{"
 }
 
 describe('waker', () => {
-  test('POSTs an empty body to /api/agents/{id}/wake', async () => {
-    const { waker, calls } = setup();
+  test('a running agent: POSTs an empty body to /api/agents/{id}/amp/fetch, and no wake', async () => {
+    const { waker, calls, lines } = setup();
     waker.request('KAI@acme.amp.example.com');
     await sleep(10);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, 'http://maestro.example.com:23000/api/agents/agent%2F1/wake');
+    assert.equal(calls[0].url, 'http://maestro.example.com:23000/api/agents/agent%2F1/amp/fetch');
+    assert.ok(lines.some((l) => l.includes('mail fetch scheduled')));
     assert.equal(calls[0].init.method, 'POST');
     assert.equal(calls[0].init.body, '{}');
     assert.equal((calls[0].init.headers as Record<string, string>).Authorization, undefined);
@@ -39,7 +44,7 @@ describe('waker', () => {
     const { waker, calls } = setup();
     waker.request(LEE);
     await sleep(10);
-    assert.equal(calls[0].url, 'http://maestro.example.com:23000/api/agents/agent-2/wake');
+    assert.equal(calls[0].url, 'http://maestro.example.com:23000/api/agents/agent-2/amp/fetch');
     assert.equal((calls[0].init.headers as Record<string, string>).Authorization, 'Bearer tok-example');
     waker.stop();
   });
@@ -88,15 +93,32 @@ describe('waker', () => {
     const missing = setup(50, () => new Response('{}', { status: 404 }));
     missing.waker.request(KAI);
     await sleep(150);
-    assert.equal(missing.calls.length, 1);
+    assert.equal(missing.calls.length, 1, 'unknown agent: no wake, no retry');
     missing.waker.stop();
   });
 
-  test('logs an already running agent as a no-op', async () => {
-    const { waker, lines } = setup(100, () => new Response('{"success":true,"woken":true,"alreadyRunning":true}', { status: 200 }));
+  test('a remote agent: 400 from /amp/fetch, then /wake', async () => {
+    const { waker, calls, lines } = setup(100, (url) => (url.endsWith('/amp/fetch')
+      ? json(400, { error: 'A remote agent pulls its own mail on its machine' })
+      : json(200, { success: true, woken: true, alreadyRunning: true })));
     waker.request(KAI);
     await sleep(20);
+    assert.deepEqual(calls.map((c) => c.url.split('/').slice(6).join('/')), ['amp/fetch', 'wake']);
     assert.ok(lines.some((l) => l.includes('already running, nothing to do')));
+    await sleep(150);
+    assert.equal(calls.length, 2, 'a 400 is not retried');
+    waker.stop();
+  });
+
+  test('scheduled:false: wakes too, and logs the pull being off once per agent per hour', async () => {
+    const { waker, calls, lines } = setup(20, (url) => (url.endsWith('/amp/fetch') ? json(202, { scheduled: false }) : json(200, { success: true, woken: true })));
+    waker.request(KAI);
+    await sleep(40);
+    waker.request(KAI);
+    await sleep(20);
+    assert.deepEqual(calls.map((c) => c.url.split('/').slice(6).join('/')), ['amp/fetch', 'wake', 'amp/fetch', 'wake']);
+    assert.equal(lines.filter((l) => l.includes('host pull is off for this agent (AIM_EXTERNAL_PULL / profile switch)')).length, 1);
+    assert.equal(lines.filter((l) => l.endsWith(': woken')).length, 2);
     waker.stop();
   });
 });

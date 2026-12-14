@@ -71,7 +71,10 @@ describe('gateway process', () => {
       req.on('data', (d) => (body += d));
       req.on('end', () => {
         wakes.push({ url: req.url, auth: req.headers.authorization, body });
-        res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"success":true,"woken":true}');
+        // kai runs here: the fetch is scheduled; lee is a remote (VM) agent: 400, then the gateway wakes it
+        if (req.url === '/api/agents/agent-kai/amp/fetch') res.writeHead(202, { 'Content-Type': 'application/json' }).end('{"scheduled":true}');
+        else if (req.url === '/api/agents/agent-lee/amp/fetch') res.writeHead(400, { 'Content-Type': 'application/json' }).end('{"error":"A remote agent pulls its own mail on its machine"}');
+        else res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"success":true,"woken":true}');
       });
     });
     await new Promise<void>((r) => maestro.listen(0, '127.0.0.1', r));
@@ -87,10 +90,11 @@ describe('gateway process', () => {
       conn.send({ type: 'notify.connected', data: { tenant: 'acme', key_id: 'nk_1' } });
       conn.send({ type: 'pending.summary', data: { tenant: 'acme', truncated: false, agents: [{ address: 'kai@acme.amp.example.com', count: 1, oldest_queued_at: '2026-12-14T00:00:01Z' }] } });
       conn.send({ type: 'message.queued', data: { to: 'lee@acme.amp.example.com', message_id: 'msg_1', queued_at: '2026-12-14T00:00:09Z', count: 1 } });
-      await until(() => wakes.length === 2);
+      await until(() => wakes.length === 3);
       wakes.sort((a, b) => String(a.url).localeCompare(String(b.url)));
       assert.deepEqual(wakes, [
-        { url: '/api/agents/agent-kai/wake', auth: 'Bearer tok-example', body: '{}' },
+        { url: '/api/agents/agent-kai/amp/fetch', auth: 'Bearer tok-example', body: '{}' },
+        { url: '/api/agents/agent-lee/amp/fetch', auth: undefined, body: '{}' },
         { url: '/api/agents/agent-lee/wake', auth: undefined, body: '{}' },
       ]);
 
