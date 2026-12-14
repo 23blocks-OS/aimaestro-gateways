@@ -8,6 +8,8 @@ import nodemailer from 'nodemailer';
 import { SMTPServer } from 'smtp-server';
 import { scanInbox, checkReply, isAgent, hideAddresses, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
 import { setTransportFactoryForTests, sendViaSmtp, smtpMode, transportOptions, buildMail, SmtpSendError, isTransient } from '../smtp.js';
+import { parse as parseYaml } from 'yaml';
+import { parseRouting } from '../mail-config.js';
 import type { GatewayConfig } from '../types.js';
 
 // Neutral fixtures: company Acme, tenant "acme". Canary strings (spec 5.1) are searched for in the logs.
@@ -40,35 +42,51 @@ const realConsole = { log: console.log, warn: console.warn, error: console.error
 
 const inboxDir = path.join(tmp, 'agent', 'messages', 'inbox');
 const stateDir = path.join(tmp, 'state');
-const routingFile = path.join(tmp, 'routing.yaml');
-const credentialsFile = path.join(tmp, 'credentials.yaml');
-
 const config = {
   amp: { apiKey: 'k', agentAddress: 'email-bot@acme.aimaestro.local', maestroUrl: 'http://maestro.test', defaultAgent: '', tenant: 'acme', inboxDir },
   mandrill: { apiKey: 'md-test', webhookKeys: {} },
-  routing: { routes: { 'billing@acme.example': { agent: 'acme-finance' } }, defaults: { acme: { agent: 'acme-desk' } } },
   outbound: { pollIntervalMs: 30000 },
+  stateDir,
 } as unknown as GatewayConfig;
 
-function writeRouting(): void {
-  fs.writeFileSync(routingFile, `
+/** The routing file goes through the real schema (mail-config.ts), as at start. */
+function loadRouting(): void {
+  config.routing = parseRouting(parseYaml(`
 routes:
-  "billing@acme.example": { agent: acme-finance }
+  "billing@acme-mail.example": { agent: acme-finance }
+  "jobs@acme.example": { agent: acme-finance }
+  "sales@acme.example": { agent: acme-sales }
+defaults:
+  acme: { agent: acme-desk }
 imap:
+  timezone: America/New_York
+  schedules: { every-5m: { every: 5m } }
   mailboxes:
     acme-desk:
       tenant: acme
-      smtp: { host: 127.0.0.1, port: ${port} }
+      host: imap.acme.example
+      authserv_id: mx.acme.example
       credential: acme-desk-login
+      smtp: { host: 127.0.0.1, port: ${port} }
+      groups:
+        all: { schedule: every-5m, default: true, aliases: [sales@acme.example, notlive@acme.example, rolled-back@acme.example] }
       live_aliases:
         - { alias: Sales@Acme.Example, from_uid: 100 }
         - { alias: rolled-back@acme.example, from_uid: 100, until_uid: 200 }
     other-desk:
       tenant: acme
-      smtp: { host: 127.0.0.1, port: ${port} }
+      host: imap.acme.example
+      authserv_id: mx.acme.example
       credential: other-desk-login
+      smtp: { host: 127.0.0.1, port: ${port} }
+      groups: { all: { schedule: every-5m, default: true, aliases: [nocred@acme.example] } }
       live_aliases: [{ alias: nocred@acme.example, from_uid: 1 }]
-    imap-only: { tenant: acme }
+    imap-only:
+      tenant: acme
+      host: imap.acme.example
+      authserv_id: mx.acme.example
+      credential: acme-desk-login
+      groups: { all: { schedule: every-5m, default: true } }
   outbound:
     send_as:
       "sales@acme.example": { mailbox: acme-desk, agents: [acme-sales] }
@@ -76,7 +94,7 @@ imap:
       "rolled-back@acme.example": { mailbox: acme-desk, agents: [acme-sales] }
       "nocred@acme.example": { mailbox: other-desk, agents: [acme-sales] }
       "nosmtp@acme.example": { mailbox: imap-only, agents: [acme-sales] }
-`);
+`));
 }
 
 let n = 0;
@@ -133,10 +151,7 @@ before(async () => {
   await new Promise<void>(r => smtp.listen(0, '127.0.0.1', () => r()));
   port = (smtp.server.address() as { port: number }).port;
 
-  process.env.ROUTING_FILE = routingFile;
-  process.env.CREDENTIALS_FILE = credentialsFile;
-  process.env.STATE_DIR = stateDir;
-  writeRouting();
+  loadRouting();
 
   globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
     const u = String(url);
@@ -144,8 +159,8 @@ before(async () => {
     if (u.includes('mandrillapp.com')) { mandrill.push(JSON.parse(String(init?.body))); return mandrillReply(); }
     if (u.includes('/api/agents/email-index')) {
       return new Response(JSON.stringify({
-        'desk@acme.example': { agentId: 'a1', agentName: 'acme-desk', displayName: 'Desk', primary: true },
-        'ops@acme.example': { agentId: 'a2', agentName: 'ops', address: 'acme-ops@acme.aimaestro.local', displayName: 'Ops', primary: true },
+        'desk@acme-mail.example': { agentId: 'a1', agentName: 'acme-desk', displayName: 'Desk', primary: true },
+        'ops@acme-mail.example': { agentId: 'a2', agentName: 'ops', address: 'acme-ops@acme.aimaestro.local', displayName: 'Ops', primary: true },
       }));
     }
     throw new Error(`unexpected fetch ${u}`);
@@ -167,7 +182,7 @@ after(async () => {
 beforeEach(() => {
   fs.rmSync(stateDir, { recursive: true, force: true });
   fs.rmSync(inboxDir, { recursive: true, force: true });
-  fs.writeFileSync(credentialsFile, `mandrill: { api_key: md-test }\nmailboxes:\n  acme-desk-login: { username: desk@acme.example, app_password: ${PASS} }\n`);
+  config.mailboxCredentials = { 'acme-desk-login': { username: 'desk@acme.example', password: PASS } };
   process.env.MAIL_SMTP_MODE = 'live';
   setTransportFactoryForTests(o => nodemailer.createTransport({ ...o, tls: { ...o.tls, ca: cert } }));
   connections = 0; received = []; rcptErrors = []; routed = []; mandrill = []; logs = [];
@@ -289,18 +304,8 @@ describe('SMTP send-as, live', () => {
     assert.strictEqual(ids[0], ids[1]);
   });
 
-  it('a broken credentials file fails the send and its text (with the password) goes nowhere', async () => {
-    fs.writeFileSync(credentialsFile, `mailboxes:\n  acme-desk-login: { username: desk@acme.example, app_password: ${PASS} ] }\n`);
-    request(sales());
-    await scanInbox(config);
-    assert.match(lastConfirmation().message, /credentials file is unreadable/);
-    assert.ok(!JSON.stringify(routed).includes(PASS));
-    assert.strictEqual(connections, 0);
-    assertCleanLogs();
-  });
-
   it('a refused login fails at once and the password is in no log or answer', async () => {
-    fs.writeFileSync(credentialsFile, `mailboxes:\n  acme-desk-login: { username: desk@acme.example, app_password: wrong-${PASS} }\n`);
+    config.mailboxCredentials = { 'acme-desk-login': { username: 'desk@acme.example', password: `wrong-${PASS}` } };
     request(sales());
     await scanInbox(config);
     assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/);
@@ -319,11 +324,25 @@ describe('SMTP send-as, live', () => {
     assert.strictEqual(mandrill.length, 0);
   });
 
-  it('a mailbox without smtp cannot send', async () => {
+  it('a send_as through a mailbox without smtp is left out of the configuration, so it cannot send', async () => {
+    assert.match(config.routing.imap?.sendAsErrors['nosmtp@acme.example'] || '', /imap-only has no smtp/);
     request(sales({ from: 'nosmtp@acme.example' }));
     await scanInbox(config);
-    assert.match(lastConfirmation().message, /mailbox imap-only is not configured for SMTP/);
+    assert.match(lastConfirmation().message, /not a send-as alias: nosmtp@acme\.example/);
     assert.strictEqual(connections, 0);
+  });
+
+  it('an imap section refused as a whole stops SMTP too', async () => {
+    const saved = config.routing;
+    config.routing = parseRouting(parseYaml('imap: { timezone: Not/AZone, outbound: { send_as: {} } }'));
+    try {
+      request(sales());
+      await scanInbox(config);
+    } finally {
+      config.routing = saved;
+    }
+    assert.strictEqual(connections, 0);
+    assert.match(lastConfirmation().message, /not allowed to send as sales@acme\.example/);
   });
 
   it('a mailbox with no credential fails the send, not the gateway', async () => {
@@ -375,7 +394,7 @@ describe('SMTP modes', () => {
 
 describe('Mandrill outbound', () => {
   it('sends from an address routed to the requesting agent', async () => {
-    request({ from: 'billing@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
+    request({ from: 'billing@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
     await scanInbox(config);
     assert.strictEqual(mandrill.length, 1);
     assert.match(lastConfirmation().subject, /^\[EMAIL-SENT\]/);
@@ -383,7 +402,7 @@ describe('Mandrill outbound', () => {
   });
 
   it('refuses an address routed to another agent, or only covered by the tenant default', async () => {
-    for (const from of ['billing@acme.example', 'anything@acme.example']) {
+    for (const from of ['billing@acme-mail.example', 'anything@acme-mail.example']) {
       request({ from, to: OUTSIDE, subject: SUBJECT, body: BODY });
       await scanInbox(config);
       assert.match(lastConfirmation().message, new RegExp(`not allowed to send as ${from}`));
@@ -391,9 +410,16 @@ describe('Mandrill outbound', () => {
     assert.strictEqual(mandrill.length, 0);
   });
 
+  it('a company address that is not a send_as alias is refused, even when it routes to the agent', async () => {
+    request({ from: 'jobs@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /not a send-as alias/);
+    assert.strictEqual(mandrill.length, 0);
+  });
+
   it('without Mandrill, a from that is not a send-as alias is refused', async () => {
     const noMandrill = { ...config, mandrill: { apiKey: '', webhookKeys: {} } } as GatewayConfig;
-    request({ from: 'billing@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
+    request({ from: 'billing@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
     await scanInbox(noMandrill);
     assert.match(lastConfirmation().message, /Mandrill is not configured/);
     assert.strictEqual(mandrill.length, 0);
@@ -401,33 +427,26 @@ describe('Mandrill outbound', () => {
 
   it('a send that throws answers [EMAIL-FAILED] and removes the request', async () => {
     mandrillReply = async () => { throw new Error('connect ECONNREFUSED'); };
-    const file = request({ from: 'billing@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
+    const file = request({ from: 'billing@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
     await scanInbox(config);
     assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/);
     assert.match(lastConfirmation().message, /ECONNREFUSED/);
     assert.ok(!fs.existsSync(file));
   });
 
-  it('a routes key written in mixed case still gives its agent the address', async () => {
-    const mixed = { ...config, routing: { ...config.routing, routes: { 'Billing@Acme.Example': { agent: 'acme-finance' } } } } as GatewayConfig;
-    request({ from: 'billing@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
-    await scanInbox(mixed);
-    assert.strictEqual(mandrill.length, 1);
-  });
-
   it('the AI Maestro email index decides who owns an address, by name or by full address', async () => {
-    request({ from: 'desk@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-desk@acme.aimaestro.local');
-    request({ from: 'ops@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-ops@acme.aimaestro.local');
+    request({ from: 'desk@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-desk@acme.aimaestro.local');
+    request({ from: 'ops@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-ops@acme.aimaestro.local');
     await scanInbox(config);
     assert.strictEqual(mandrill.length, 2);
-    request({ from: 'desk@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
+    request({ from: 'desk@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
     await scanInbox(config);
     assert.strictEqual(mandrill.length, 2);
-    assert.match(lastConfirmation().message, /not allowed to send as desk@acme\.example/);
+    assert.match(lastConfirmation().message, /not allowed to send as desk@acme-mail\.example/);
   });
 
   it('an incomplete request answers [EMAIL-FAILED] instead of vanishing', async () => {
-    request({ from: 'billing@acme.example', to: 'buyer@example.com' }, 'acme-finance@acme.aimaestro.local');
+    request({ from: 'billing@acme-mail.example', to: 'buyer@example.com' }, 'acme-finance@acme.aimaestro.local');
     await scanInbox(config);
     assert.match(lastConfirmation().message, /incomplete emailReply/);
   });
@@ -447,7 +466,7 @@ describe('request checks, both transports', () => {
   for (const [field, extra] of cases) {
     it(`refuses a line break in ${field}, on SMTP and on Mandrill`, async () => {
       request(sales(extra));
-      request({ from: 'billing@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY, ...extra }, 'acme-finance@acme.aimaestro.local');
+      request({ from: 'billing@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY, ...extra }, 'acme-finance@acme.aimaestro.local');
       await scanInbox(config);
       assert.strictEqual(routed.length, 2);
       for (const r of routed) assert.match(r.payload.message, /line break or control character/);
@@ -466,6 +485,9 @@ describe('request checks, both transports', () => {
     assert.strictEqual(checkReply({ ...ok, bcc: 'a@example.com,,' }), 'invalid bcc address');
     assert.strictEqual(checkReply({ ...ok, to: ['buyer@example.com'] as unknown as string }), 'to is not text');
     assert.strictEqual(checkReply({ ...ok, attachments: [{ name: 'a', type: 't' }] as never }), 'attachment needs name, type and content');
+    for (const extra of [{ path: '/etc/passwd' }, { href: 'http://x.example/' }, { raw: 'x' }]) {
+      assert.strictEqual(checkReply({ ...ok, attachments: [{ name: 'a', type: 't', content: 'AAAA', ...extra }] as never }), 'attachment may have only name, type and content');
+    }
     const L = OUTBOUND_LIMITS;
     assert.strictEqual(checkReply({ ...ok, body: 'x'.repeat(L.maxOutboundBytes) }), null);
     assert.strictEqual(checkReply({ ...ok, body: 'x'.repeat(L.maxOutboundBytes + 1) }), 'message larger than 20 MB');
@@ -485,12 +507,58 @@ describe('request checks, both transports', () => {
     assert.strictEqual(connections, 0);
   });
 
-  it('isAgent: bare names match only local AMP addresses of the tenant', () => {
+  it('isAgent: an agent name matches only its full AMP address', () => {
     assert.ok(isAgent('acme-sales@acme.aimaestro.local', 'acme-sales', 'acme'));
-    assert.ok(isAgent('acme-sales@local', 'acme-sales', 'acme'));
+    assert.ok(!isAgent('acme-sales@local', 'acme-sales', 'acme'));
+    assert.ok(isAgent('Acme-Sales@ACME.aimaestro.local', 'acme-sales', 'acme'));
     assert.ok(!isAgent('acme-sales@other.aimaestro.local', 'acme-sales', 'acme'));
     assert.ok(!isAgent('acme-sales-2@acme.aimaestro.local', 'acme-sales', 'acme'));
-    assert.ok(isAgent('ops@acme.aimaestro.local', 'ops@acme.aimaestro.local', 'acme'));
+  });
+});
+
+describe('send-as configuration (mail-config.ts)', () => {
+  const base = (mailbox: string, outbound: string) => parseRouting(parseYaml(`
+defaults: { acme: { agent: acme-desk } }
+imap:
+  schedules: { s: { every: 5m } }
+  mailboxes:
+    m:
+      tenant: acme
+      host: imap.acme.example
+      authserv_id: mx.acme.example
+      credential: c
+      groups: { all: { schedule: s, default: true, aliases: [sales@acme.example] } }
+${mailbox}
+  outbound:
+${outbound}
+`)).imap!;
+
+  it('reads smtp, live_aliases and send_as', () => {
+    const imap = base('      smtp: { host: smtp.acme.example }\n      live_aliases: [{ alias: sales@acme.example, from_uid: 7 }]',
+      '    send_as: { "Sales@Acme.Example": { mailbox: m, agents: [acme-sales] } }');
+    assert.deepStrictEqual(imap.mailboxes[0].smtp, { host: 'smtp.acme.example', port: 465 });
+    assert.deepStrictEqual(imap.mailboxes[0].liveAliases, [{ alias: 'sales@acme.example', fromUid: 7, untilUid: null }]);
+    assert.deepStrictEqual(imap.sendAs, { 'sales@acme.example': { mailbox: 'm', agents: ['acme-sales'] } });
+  });
+
+  it('leaves out a send_as with an unknown mailbox or no agents, and keeps the rest', () => {
+    const imap = base('      smtp: { host: smtp.acme.example }',
+      '    send_as:\n      "a@acme.example": { mailbox: nope, agents: [x] }\n      "b@acme.example": { mailbox: m, agents: [] }\n      "c@acme.example": { mailbox: m, agents: [x] }');
+    assert.deepStrictEqual(Object.keys(imap.sendAs), ['c@acme.example']);
+    assert.match(imap.sendAsErrors['a@acme.example'], /"nope" is not a valid mailbox/);
+    assert.match(imap.sendAsErrors['b@acme.example'], /at least one agent/);
+  });
+
+  it('stops the mailbox for a bad smtp or live_aliases entry', () => {
+    for (const [extra, why] of [
+      ['      smtp: { host: h, tls: false }', /smtp: unknown key "tls"/],
+      ['      live_aliases: [{ alias: other@acme.example, from_uid: 1 }]', /in no group of this mailbox/],
+      ['      live_aliases: [{ alias: sales@acme.example, from_uid: 9, until_uid: 3 }]', /until_uid must be a whole number not below from_uid/],
+    ] as const) {
+      const imap = base(extra, '    send_as: {}');
+      assert.strictEqual(imap.mailboxes.length, 0);
+      assert.match(imap.mailboxErrors.m, why);
+    }
   });
 });
 

@@ -1,17 +1,14 @@
 /**
  * SMTP send-as transport (spec IMAP-SMTP-TIMERS-SPEC.md, 3.7).
  *
- * The gateway logs in to the company mailbox and sends with `From:` set to one of its aliases. Which aliases
- * exist, and which agents may use each, comes from `imap.outbound.send_as` in routing.yaml; the mailbox login
- * comes from `mailboxes.<name>` in the credentials file. Neither is cached: both are read when a request is
- * handled, so a routing reload or a rotated app password takes effect at the next poll.
+ * The gateway logs in to the company mailbox and sends with `From:` set to one of its aliases. Which aliases exist,
+ * and which agents may use each, is `imap.outbound.send_as` in routing.yaml, validated by mail-config.ts.
  */
 
 import { createHash, randomUUID } from 'crypto';
-import { readFileSync } from 'fs';
 import nodemailer from 'nodemailer';
 import type SMTPTransport from 'nodemailer/lib/smtp-transport/index.js';
-import { parse as parseYaml } from 'yaml';
+import type { MailboxCredential } from './mail-config.js';
 import { errLine } from './log-hygiene.js';
 
 export type SmtpMode = 'off' | 'shadow' | 'live';
@@ -23,74 +20,9 @@ export function smtpMode(value = process.env.MAIL_SMTP_MODE): SmtpMode {
   return 'off';
 }
 
-export interface SendAsEntry {
-  mailbox: string;
-  agents: string[];
-}
-
 export interface SmtpServer {
   host: string;
   port: number;
-}
-
-export interface SmtpMailbox {
-  /** null: the mailbox has no `smtp`, so nothing can be sent through it */
-  smtp: SmtpServer | null;
-  /** key under `mailboxes:` in the credentials file */
-  credential: string | null;
-  /** aliases (lower case) live on the gateway: in `live_aliases` and not rolled back (no `until_uid`) */
-  liveAliases: Set<string>;
-}
-
-export interface SmtpSettings {
-  /** alias (lower case) -> entry */
-  sendAs: Record<string, SendAsEntry>;
-  mailboxes: Record<string, SmtpMailbox>;
-}
-
-function readYaml(file: string): any {
-  try {
-    return parseYaml(readFileSync(file, 'utf-8'));
-  } catch (err: any) {
-    if (err?.code === 'ENOENT') return null;
-    throw err;
-  }
-}
-
-/**
- * The send-as part of routing.yaml (spec 3.9): `imap.outbound.send_as`, and per mailbox `smtp`, `credential` and
- * `live_aliases`. Full validation of the file is `validateMailConfig`'s job; this reads only what sending needs.
- */
-export function smtpSettingsFrom(routing: any): SmtpSettings {
-  const sendAs: Record<string, SendAsEntry> = {};
-  const mailboxes: Record<string, SmtpMailbox> = {};
-  for (const [alias, raw] of Object.entries(routing?.imap?.outbound?.send_as || {})) {
-    const e = raw as any;
-    if (typeof e?.mailbox !== 'string' || !Array.isArray(e?.agents)) {
-      throw new Error(`imap.outbound.send_as."${alias}": needs mailbox and agents`);
-    }
-    sendAs[alias.toLowerCase()] = {
-      mailbox: e.mailbox,
-      agents: e.agents.filter((a: unknown) => typeof a === 'string').map((a: string) => a.toLowerCase()),
-    };
-  }
-  for (const [name, raw] of Object.entries(routing?.imap?.mailboxes || {})) {
-    const m = raw as any;
-    const live = (Array.isArray(m?.live_aliases) ? m.live_aliases : [])
-      .filter((l: any) => typeof l?.alias === 'string' && l.until_uid == null)
-      .map((l: any) => l.alias.toLowerCase());
-    mailboxes[name] = {
-      // Implicit TLS: a STARTTLS port (587) by mistake fails as a TLS error, which is permanent (isTransient).
-      smtp: typeof m?.smtp?.host === 'string' && Number.isInteger(m?.smtp?.port) ? { host: m.smtp.host, port: m.smtp.port } : null,
-      credential: typeof m?.credential === 'string' ? m.credential : null,
-      liveAliases: new Set(live),
-    };
-  }
-  return { sendAs, mailboxes };
-}
-
-export function loadSmtpSettings(routingFile: string): SmtpSettings {
-  return smtpSettingsFrom(readYaml(routingFile));
 }
 
 export interface SmtpCredential {
@@ -99,20 +31,12 @@ export interface SmtpCredential {
 }
 
 /**
- * The one place the transport gets its login. App password today; XOAUTH2 (F001) replaces only this function.
+ * The one place the transport gets its login: the mailbox's credential, read from the credentials file at start
+ * (config.ts). App password today; XOAUTH2 (F001) replaces only this function.
  */
-export function smtpCredential(credentialsFile: string, credential: string): SmtpCredential | null {
-  let m: any;
-  try {
-    m = readYaml(credentialsFile)?.mailboxes?.[credential];
-  } catch {
-    // A YAML error quotes the bad line, which can hold a password: a fixed message only.
-    throw new Error('credentials file unreadable');
-  }
-  if (typeof m?.username !== 'string' || typeof m?.app_password !== 'string' || !m.username || !m.app_password) {
-    return null;
-  }
-  return { user: m.username, pass: m.app_password };
+export function smtpCredential(credentials: Record<string, MailboxCredential>, credential: string): SmtpCredential | null {
+  const c = credentials[credential];
+  return c ? { user: c.username, pass: c.password } : null;
 }
 
 /** Implicit TLS on 465 with the certificate checked. Never log the result: it holds the password. */

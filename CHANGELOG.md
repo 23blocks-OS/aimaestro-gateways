@@ -10,12 +10,12 @@ gateway versions they changed.
 - SMTP as a second outbound transport beside Mandrill (spec `email-gateway/docs/IMAP-SMTP-TIMERS-SPEC.md` 3.7),
   behind `MAIL_SMTP_MODE=off|shadow|live` (default `off`). A `from` listed in `imap.outbound.send_as` in
   `routing.yaml` is sent through that mailbox's `smtp` host with `From:` set to the alias, in `live` mode only while
-  the alias is in the mailbox's `live_aliases`. The login is the mailbox's `credential` key under `mailboxes:` in the
-  credentials file.
+  the alias is in the mailbox's `live_aliases`. The login is the mailbox's credential, read at start. `mail-config.ts`
+  now validates `smtp`, `live_aliases` and `outbound.send_as`.
 - **Breaking for Mandrill users:** send-as check for both transports. A send-as alias only for the agents in its
-  `agents`; any other `from` only when it routes to the requesting agent (email index, then `routes`, keys matched
-  case-insensitively). A `from` covered only by a tenant default, or not routed at all, is now refused with
-  `[EMAIL-FAILED]`. Before, `from` was not checked.
+  `agents`; any other `from` only when it routes to the requesting agent (email index, then `routes`). A `from` covered only by a tenant default, or not routed at all, is now refused with
+  `[EMAIL-FAILED]`, and so is a `from` on a configured alias's domain that is not in `send_as`. Agents are compared
+  by full AMP address. Before, `from` was not checked.
 - Every request is checked before either transport: no line break or control character in a header field,
   plain addresses, at most 50 recipients, at most 20 attachments of 20 MB, 20 MB in all. Without Mandrill configured,
   a `from` that is not a send-as alias is refused.

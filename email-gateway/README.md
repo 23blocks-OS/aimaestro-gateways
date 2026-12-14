@@ -30,10 +30,11 @@ Agent → AI Maestro message → Gateway (polls inbox) → Mandrill API or SMTP 
 2. Gateway polls inbox every 30s, picks up email requests
 3. Checks the request: no line break or control character in any header field (`from`, `fromName`, `to`, `cc`,
    `bcc`, `subject`, `inReplyTo`, attachment name and type), plain addresses (`to` is one address, `cc` and `bcc`
-   comma lists), at most 50 recipients, at most 20 attachments of at most 20 MB each, at most 20 MB in all (body,
+   comma lists), attachments with only `name`, `type` and `content`, at most 50 recipients, at most 20 attachments of at most 20 MB each, at most 20 MB in all (body,
    HTML and attachments, counted at their base64 size)
 4. Checks that the requesting agent (the AMP envelope `from`) may send as `from`:
-   - a `from` listed in `imap.outbound.send_as` (below): the agent must be in that alias's `agents`;
+   - a `from` listed in `imap.outbound.send_as` (below): the agent must be in that alias's `agents`; a `from` on a
+     configured alias's domain that is not listed is refused;
    - any other `from`: the address must route to that agent (AI Maestro email index, then `routes` in
      `routing.yaml`). A tenant default does not give send rights.
 5. Sends by SMTP when `from` is a send-as alias and `MAIL_SMTP_MODE=live`; otherwise via Mandrill `messages/send`
@@ -46,13 +47,13 @@ Agent → AI Maestro message → Gateway (polls inbox) → Mandrill API or SMTP 
 Spec: `docs/IMAP-SMTP-TIMERS-SPEC.md` section 3.7. Off unless `MAIL_SMTP_MODE` is `shadow` or `live`.
 
 ```yaml
-# routing.yaml
+# routing.yaml (the rest of the mailbox as in the IMAP section)
 imap:
   mailboxes:
     acme-desk:
-      smtp: { host: smtp.gmail.com, port: 465 }   # required for send-as through this mailbox
       credential: acme-desk                       # a key under mailboxes: in the credentials file
-      live_aliases:                               # in live mode, only these aliases send
+      smtp: { host: smtp.gmail.com, port: 465 }   # required for send-as through this mailbox; implicit TLS
+      live_aliases:                               # in live mode, only these aliases send; each must be in a group
         - { alias: sales@acme.example, from_uid: 48390 }
   outbound:
     send_as:
@@ -68,10 +69,15 @@ mailboxes:
     app_password: "..."
 ```
 
+- Checked by `mail-config.ts` at start and on reload: a `send_as` entry whose mailbox is unknown or invalid, has no
+  `smtp`, or has no agents is left out with one `[CONFIG]` line (that alias cannot send by SMTP); a bad `smtp` or
+  `live_aliases` entry stops its mailbox. The app password is read once at start, with the other mailbox credentials.
 - In `live` mode an alias sends only while it is in its mailbox's `live_aliases` without `until_uid`; otherwise the
   agent gets `[EMAIL-FAILED]` "alias not live on the gateway".
-- An agent in `agents` is a bare AMP name (it matches `name@<tenant>.aimaestro.local` and `name@local`) or a full
-  AMP address.
+- An agent in `agents` is an AMP agent name, compared as the full AMP address `name@<tenant>.aimaestro.local` with
+  the request's envelope `from`.
+- A `from` on the domain of any configured alias that is not in `send_as` is refused ("not a send-as alias"), so
+  Mandrill cannot be used to send as a company address nobody gave out.
 - The gateway logs in as the mailbox user with implicit TLS (certificate checked) and sets `From:` to the alias.
   The alias must be set up as send-as for that user (Gmail rewrites `From` otherwise). `Message-ID` is made on the
   alias's domain; `In-Reply-To` and `References` come from `inReplyTo`.
@@ -305,7 +311,7 @@ file at mode `0600`; it is never served by `/api/config`.
 |------|---------|
 | `src/server.ts` | Express server, webhook handlers, attachment saving, forwarding |
 | `src/outbound.ts` | Outbound poller, request and send-as checks, Mandrill send API, SMTP retries |
-| `src/smtp.ts` | SMTP send-as transport (nodemailer), `send_as` settings, mailbox credential |
+| `src/smtp.ts` | SMTP send-as transport (nodemailer), mailbox credential, error sorting |
 | `src/config.ts` | Config loading from env + YAML files |
 | `src/router.ts` | Email → agent routing (AI Maestro index + local fallback) |
 | `src/content-security.ts` | Trust model, content wrapping, injection detection |

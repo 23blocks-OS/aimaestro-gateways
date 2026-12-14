@@ -65,6 +65,10 @@ export interface MailboxConfig {
   /** Extra agents told about a bounce or a complaint on this mailbox, besides the owner */
   alerts: { bounce: string[]; complaint: string[] };
   limits: MailLimits;
+  /** SMTP host for send-as through this mailbox (implicit TLS); null: no send-as through it */
+  smtp: { host: string; port: number } | null;
+  /** Cut-over (spec section 8): aliases live on the gateway from a UID; an `untilUid` means rolled back */
+  liveAliases: { alias: string; fromUid: number; untilUid: number | null }[];
 }
 
 export interface MailLimits {
@@ -94,6 +98,10 @@ export interface ImapConfig {
   hold: string[];
   /** Set when the imap section as a whole is invalid: no mailbox starts */
   error: string | null;
+  /** `outbound.send_as`: alias (lower case) -> the mailbox it is sent through and the agents that may send as it */
+  sendAs: Record<string, { mailbox: string; agents: string[] }>;
+  /** send_as alias -> why it is left out */
+  sendAsErrors: Record<string, string>;
 }
 
 export interface RoutingConfig {
@@ -255,7 +263,7 @@ function parseMailbox(
   if (!NAME.test(name)) throw new ConfigError(`${where}: the name may hold letters, digits, "_" and "-" only`);
   if (!isObj(raw)) throw new ConfigError(`${where}: must be a map`);
   knownKeys(raw, ['tenant', 'host', 'port', 'credential', 'authserv_id', 'folder', 'spam', 'groups', 'default_agent', 'operator_senders', 'alerts',
-    'max_fetch_bytes', 'max_header_bytes', 'max_attachment_bytes', 'max_attachments', 'max_body_chars', 'max_send_retries'], where);
+    'smtp', 'live_aliases', 'max_fetch_bytes', 'max_header_bytes', 'max_attachment_bytes', 'max_attachments', 'max_body_chars', 'max_send_retries'], where);
   const str = (k: string, required = true): string => {
     const v = raw[k];
     if (v === undefined && !required) return '';
@@ -332,15 +340,38 @@ function parseMailbox(
     maxSendRetries: positiveInt(raw.max_send_retries, DEFAULT_LIMITS.maxSendRetries, `${where}.max_send_retries`),
   };
 
+  let smtp: MailboxConfig['smtp'] = null;
+  if (raw.smtp !== undefined) {
+    if (!isObj(raw.smtp)) throw new ConfigError(`${where}.smtp must be { host, port }`);
+    knownKeys(raw.smtp, ['host', 'port'], `${where}.smtp`);
+    if (typeof raw.smtp.host !== 'string' || !raw.smtp.host.trim()) throw new ConfigError(`${where}.smtp.host is required`);
+    smtp = { host: raw.smtp.host.trim(), port: positiveInt(raw.smtp.port, 465, `${where}.smtp.port`) };
+  }
+
+  if (raw.live_aliases !== undefined && !Array.isArray(raw.live_aliases)) throw new ConfigError(`${where}.live_aliases must be a list`);
+  const liveAliases = ((raw.live_aliases ?? []) as unknown[]).map((l, i) => {
+    const lw = `${where}.live_aliases[${i}]`;
+    if (!isObj(l)) throw new ConfigError(`${lw}: must be { alias, from_uid, until_uid? }`);
+    knownKeys(l, ['alias', 'from_uid', 'until_uid'], lw);
+    const alias = String(l.alias ?? '').trim().toLowerCase();
+    if (alias !== 'default' && !ADDRESS.test(alias)) throw new ConfigError(`${lw}.alias: "${String(l.alias)}" is not an email address or default`);
+    if (alias !== 'default' && !seen.has(alias)) throw new ConfigError(`${lw}.alias: ${alias} is in no group of this mailbox`);
+    if (!Number.isInteger(l.from_uid) || l.from_uid < 0) throw new ConfigError(`${lw}.from_uid must be a whole number`);
+    if (l.until_uid !== undefined && (!Number.isInteger(l.until_uid) || l.until_uid < l.from_uid)) {
+      throw new ConfigError(`${lw}.until_uid must be a whole number not below from_uid`);
+    }
+    return { alias, fromUid: l.from_uid as number, untilUid: (l.until_uid as number | undefined) ?? null };
+  });
+
   return {
     name, tenant, host, port, credential, authservId, folder,
     spam: { folder: spamFolder, mode, schedule: { everyMs: spamEvery, window: false } },
-    groups, operatorSenders, defaultAgent, alerts, limits,
+    groups, operatorSenders, defaultAgent, alerts, limits, smtp, liveAliases,
   };
 }
 
 function parseImap(raw: unknown, routes: Record<string, RouteEntry>, defaults: Record<string, DefaultEntry>): ImapConfig {
-  const out: ImapConfig = { timezone: 'UTC', businessHours: null, schedules: {}, mailboxes: [], mailboxErrors: {}, hold: [], error: null };
+  const out: ImapConfig = { timezone: 'UTC', businessHours: null, schedules: {}, mailboxes: [], mailboxErrors: {}, hold: [], error: null, sendAs: {}, sendAsErrors: {} };
   try {
     if (!isObj(raw)) throw new ConfigError('imap must be a map');
     // outbound and timers belong to the SMTP and timer parts (spec 3.6, 3.7), validated there
@@ -369,7 +400,42 @@ function parseImap(raw: unknown, routes: Record<string, RouteEntry>, defaults: R
       out.mailboxErrors[name] = err.message;
     }
   }
+  parseSendAs(raw.outbound, out);
   return out;
+}
+
+/**
+ * `imap.outbound.send_as` (spec 3.7, 3.9). A bad entry is left out (that alias cannot send by SMTP); the others
+ * stand. An `outbound` that is not a map refuses the imap section.
+ */
+function parseSendAs(raw: unknown, out: ImapConfig): void {
+  if (raw === undefined) return;
+  if (!isObj(raw)) { out.error = 'imap.outbound must be a map'; return; }
+  try {
+    knownKeys(raw, ['send_as'], 'imap.outbound');
+  } catch (err) {
+    out.error = (err as Error).message;
+    return;
+  }
+  if (raw.send_as !== undefined && !isObj(raw.send_as)) { out.error = 'imap.outbound.send_as must be a map'; return; }
+  for (const [key, e] of Object.entries(raw.send_as ?? {})) {
+    const alias = key.trim().toLowerCase();
+    const where = `imap.outbound.send_as."${key}"`;
+    try {
+      if (!ADDRESS.test(alias)) throw new ConfigError(`${where}: not an email address`);
+      if (!isObj(e)) throw new ConfigError(`${where}: must be { mailbox, agents }`);
+      knownKeys(e, ['mailbox', 'agents'], where);
+      const mb = out.mailboxes.find((m) => m.name === e.mailbox);
+      if (!mb) throw new ConfigError(`${where}.mailbox: "${String(e.mailbox)}" is not a valid mailbox`);
+      if (!mb.smtp) throw new ConfigError(`${where}.mailbox: ${mb.name} has no smtp`);
+      const agents = agentList(e.agents, `${where}.agents`);
+      if (agents.length === 0) throw new ConfigError(`${where}.agents: at least one agent`);
+      out.sendAs[alias] = { mailbox: mb.name, agents: agents.map((a) => a.toLowerCase()) };
+    } catch (err) {
+      if (!(err instanceof ConfigError)) throw err;
+      out.sendAsErrors[alias] = err.message;
+    }
+  }
 }
 
 /**

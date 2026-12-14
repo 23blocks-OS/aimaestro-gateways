@@ -34,11 +34,9 @@ import * as path from 'path';
 import type { GatewayConfig, AMPMessage, AMPRouteRequest } from './types.js';
 import { logEvent } from './api/activity-log.js';
 import { fetchRoute, signRoute } from './amp-sign.js';
-import { fetchEmailIndex } from './router.js';
-import { getCredentialsFilePath, getRoutingFilePath } from './config.js';
+import { buildAddress, fetchEmailIndex } from './router.js';
 import {
-  buildMail, loadSmtpSettings, newMessageId, sendViaSmtp, smtpCredential, smtpMode,
-  type SmtpCredential, type SmtpSendError, type SmtpSettings,
+  buildMail, newMessageId, sendViaSmtp, smtpCredential, smtpMode, type SmtpSendError,
 } from './smtp.js';
 
 /**
@@ -249,6 +247,7 @@ export function checkReply(reply: EmailReplyPayload): string | null {
       if (typeof a?.name !== 'string' || typeof a?.type !== 'string' || typeof a?.content !== 'string') {
         return 'attachment needs name, type and content';
       }
+      if (Object.keys(a).some(k => k !== 'name' && k !== 'type' && k !== 'content')) return 'attachment may have only name, type and content';
       if (CONTROL.test(a.name) || CONTROL.test(a.type)) return 'line break or control character in attachment name or type';
       const bytes = Buffer.byteLength(a.content);
       if (bytes > OUTBOUND_LIMITS.maxAttachmentBytes) return `attachment larger than ${mb(OUTBOUND_LIMITS.maxAttachmentBytes)}`;
@@ -259,15 +258,9 @@ export function checkReply(reply: EmailReplyPayload): string | null {
   return null;
 }
 
-/** Is the AMP sender this agent? A bare name matches name@local or name@<tenant>.aimaestro.local only. */
+/** Is the AMP sender this agent? Compared as full AMP addresses (spec 3.7), never by name or local part. */
 export function isAgent(sender: string, agent: string, tenant: string): boolean {
-  const s = sender.toLowerCase();
-  const a = agent.toLowerCase();
-  if (a.includes('@')) return s === a;
-  const at = s.lastIndexOf('@');
-  if (at < 0) return false;
-  const domain = s.slice(at + 1);
-  return s.slice(0, at) === a && (domain === 'local' || domain === `${tenant.toLowerCase()}.aimaestro.local`);
+  return sender.toLowerCase() === buildAddress(agent, tenant).toLowerCase();
 }
 
 /**
@@ -282,10 +275,18 @@ async function ownsAddress(config: GatewayConfig, sender: string, address: strin
         || (!!entry.address && sender.toLowerCase() === entry.address.toLowerCase());
     }
   } catch { /* index unavailable: routing.yaml, as inbound routing does */ }
-  // routing.yaml keys keep the case they were written in; inbound routing looks them up lower-cased too.
-  const key = Object.keys(config.routing.routes).find(k => k.toLowerCase() === address);
-  const route = key ? config.routing.routes[key] : undefined;
+  const route = config.routing.routes[address]; // keys are lower case (mail-config.ts)
   return !!route && isAgent(sender, route.agent, config.amp.tenant);
+}
+
+/** Domains of every configured alias: a from there must be a send_as alias (spec 3.7), Mandrill or not. */
+function companyDomains(config: GatewayConfig): Set<string> {
+  const imap = config.routing.imap;
+  const aliases = [
+    ...Object.keys(imap?.sendAs || {}), ...Object.keys(imap?.sendAsErrors || {}),
+    ...(imap?.mailboxes || []).flatMap(m => m.groups.flatMap(g => g.aliases)),
+  ];
+  return new Set(aliases.map(domainOf));
 }
 
 /** Every address in the text becomes `<address at domain>`. */
@@ -297,14 +298,10 @@ function domainOf(address: string): string {
   return address.slice(address.lastIndexOf('@') + 1).toLowerCase();
 }
 
-function stateDir(): string {
-  return path.resolve(process.env.STATE_DIR || './data');
-}
-
 /** One line per send, either transport (spec 3.8). No subject, no body, recipient domain only. */
-function appendLedger(entry: { alias: string; recipientDomain: string; transport: 'smtp' | 'mandrill'; status: 'sent' | 'partial' | 'failed'; ampMessageId?: string }): void {
+function appendLedger(config: GatewayConfig, entry: { alias: string; recipientDomain: string; transport: 'smtp' | 'mandrill'; status: 'sent' | 'partial' | 'failed'; ampMessageId?: string }): void {
   try {
-    const dir = stateDir();
+    const dir = path.resolve(config.stateDir);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.appendFileSync(path.join(dir, 'sent-ledger.jsonl'), JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 });
   } catch (err) {
@@ -347,14 +344,13 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
 
   const alias = reply.from.toLowerCase();
   const rcpt = domainOf(reply.to);
-  let settings: SmtpSettings;
-  try {
-    settings = loadSmtpSettings(getRoutingFilePath());
-  } catch (err) {
-    console.error(`[OUTBOUND] send_as configuration unreadable: ${errLine(err)}`);
-    return fail('gateway send-as configuration is invalid');
+  // An imap section refused as a whole (imap.error) stops SMTP too (spec 3.9): its send_as is empty then.
+  const sendAs = config.routing.imap?.sendAs[alias];
+  if (!sendAs && companyDomains(config).has(domainOf(alias))) {
+    console.warn(`[OUTBOUND] AUDIT send-as refused: agent ${sender} as a company address not in send_as (${domainOf(alias)})`);
+    logEvent('security', `Send-as refused: ${sender}, company address not in send_as`, { error: 'not a send-as alias' });
+    return fail(`not a send-as alias: ${alias}`);
   }
-  const sendAs = settings.sendAs[alias];
   const allowed = sendAs
     ? sendAs.agents.some(a => isAgent(sender, a, config.amp.tenant))
     : await ownsAddress(config, sender, alias);
@@ -371,7 +367,7 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
     return sendMandrill(config, msg, reply, sender, alias, rcpt, fail);
   }
 
-  const mailbox = settings.mailboxes[sendAs.mailbox];
+  const mailbox = config.routing.imap?.mailboxes.find(m => m.name === sendAs.mailbox);
   if (!mailbox?.smtp) {
     console.error(`[OUTBOUND] smtp alias=${alias} mailbox ${sendAs.mailbox} has no smtp under imap.mailboxes`);
     return fail(`mailbox ${sendAs.mailbox} is not configured for SMTP`);
@@ -379,19 +375,13 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   const server = mailbox.smtp;
   const messageId = attempt.messageId || newMessageId(alias, msg.envelope?.id);
   const mail = buildMail({ ...reply, alias: reply.from }, messageId);
-  let cred: SmtpCredential | null = null;
-  try {
-    cred = mailbox.credential ? smtpCredential(getCredentialsFilePath(), mailbox.credential) : null;
-  } catch (err) {
-    console.error(`[OUTBOUND] smtp alias=${alias} ${errLine(err)}`);
-    return fail('gateway credentials file is unreadable');
-  }
+  const cred = smtpCredential(config.mailboxCredentials, mailbox.credential);
 
   if (mode === 'shadow') {
     console.log(`[OUTBOUND] shadow smtp alias=${alias} mailbox=${sendAs.mailbox} rcpt=${rcpt} attachments=${mail.attachments.length} credential=${cred ? 'present' : 'missing'} result=not-sent`);
     return fail('gateway in shadow mode');
   }
-  if (!mailbox.liveAliases.has(alias)) {
+  if (!mailbox.liveAliases.some(l => l.alias === alias && l.untilUid === null)) {
     console.warn(`[OUTBOUND] AUDIT smtp alias=${alias} not in live_aliases: refused`);
     return fail('alias not live on the gateway');
   }
@@ -412,13 +402,13 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
       return { retryMessageId: messageId };
     }
     console.error(`[OUTBOUND] smtp alias=${alias} rcpt=${rcpt} result=failed reason=${logReason}`);
-    appendLedger({ alias, recipientDomain: rcpt, transport: 'smtp', status: 'failed', ampMessageId: msg.envelope?.id });
+    appendLedger(config, { alias, recipientDomain: rcpt, transport: 'smtp', status: 'failed', ampMessageId: msg.envelope?.id });
     logEvent('error', `Email send failed (smtp): ${alias} -> ${rcpt}`, { from: alias, to: rcpt, error: logReason });
     return fail(e.message);
   }
   const status = rejected.length ? 'partial' : 'sent';
   console.log(`[OUTBOUND] smtp alias=${alias} rcpt=${rcpt} result=${status}${rejected.length ? ` refused=${rejected.length}` : ''}`);
-  appendLedger({ alias, recipientDomain: rcpt, transport: 'smtp', status, ampMessageId: msg.envelope?.id });
+  appendLedger(config, { alias, recipientDomain: rcpt, transport: 'smtp', status, ampMessageId: msg.envelope?.id });
   logEvent('outbound', `Email sent (smtp): ${alias} -> ${rcpt}`, { from: alias, to: rcpt, ampMessageId: msg.envelope?.id, deliveryStatus: status });
   // Not retried: the accepted recipients already have it.
   await sendConfirmation(config, sender, `[EMAIL-SENT] ${subject}`,
@@ -442,14 +432,14 @@ async function sendMandrill(
     if (!result) throw new Error('Mandrill returned no result');
   } catch (err) {
     console.error(`[OUTBOUND] mandrill alias=${alias} rcpt=${rcpt} result=error reason=${errLine(err)}`);
-    appendLedger({ alias, recipientDomain: rcpt, transport: 'mandrill', status: 'failed', ampMessageId: msg.envelope?.id });
+    appendLedger(config, { alias, recipientDomain: rcpt, transport: 'mandrill', status: 'failed', ampMessageId: msg.envelope?.id });
     logEvent('error', `Email send error (mandrill): ${alias} -> ${rcpt}`, { from: alias, to: rcpt, error: errLine(err) });
     return fail(`send error: ${errLine(err)}`);
   }
 
   if (result.status === 'sent' || result.status === 'queued') {
     console.log(`[OUTBOUND] mandrill alias=${alias} rcpt=${rcpt} result=${result.status} id=${result._id || 'no-id'}`);
-    appendLedger({ alias, recipientDomain: rcpt, transport: 'mandrill', status: 'sent', ampMessageId: msg.envelope?.id });
+    appendLedger(config, { alias, recipientDomain: rcpt, transport: 'mandrill', status: 'sent', ampMessageId: msg.envelope?.id });
     logEvent('outbound', `Email sent (mandrill): ${alias} -> ${rcpt}`, { from: alias, to: rcpt, ampMessageId: msg.envelope?.id, deliveryStatus: result.status });
     await sendConfirmation(config, sender, `[EMAIL-SENT] ${reply.subject}`,
       `Email sent to ${reply.to}\nSubject: ${reply.subject}\nStatus: ${result.status}\nMandrill ID: ${result._id || 'n/a'}`);
@@ -457,7 +447,7 @@ async function sendMandrill(
   }
 
   console.error(`[OUTBOUND] mandrill alias=${alias} rcpt=${rcpt} result=${result.status} reason=${result.reject_reason || 'unknown'}`);
-  appendLedger({ alias, recipientDomain: rcpt, transport: 'mandrill', status: 'failed', ampMessageId: msg.envelope?.id });
+  appendLedger(config, { alias, recipientDomain: rcpt, transport: 'mandrill', status: 'failed', ampMessageId: msg.envelope?.id });
   logEvent('error', `Email rejected by Mandrill: ${alias} -> ${rcpt}`, { from: alias, to: rcpt, error: `${result.status}: ${result.reject_reason}` });
   return fail(`${result.status}: ${result.reject_reason || 'unknown'}`);
 }
@@ -505,13 +495,13 @@ interface RetryRecord {
   msg: AMPMessage;
 }
 
-function retryDir(): string {
-  return path.join(stateDir(), 'outbound-retry');
+function retryDir(config: GatewayConfig): string {
+  return path.join(path.resolve(config.stateDir), 'outbound-retry');
 }
 
 /** Queue the next attempt. Written to a temp file, then renamed, mode 0600: it holds the request body. */
-function writeRetry(name: string, record: RetryRecord): void {
-  const dir = retryDir();
+function writeRetry(config: GatewayConfig, name: string, record: RetryRecord): void {
+  const dir = retryDir(config);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const target = path.join(dir, name);
   fs.writeFileSync(`${target}.tmp`, JSON.stringify(record), { mode: 0o600 });
@@ -533,7 +523,7 @@ async function handleAndQueue(config: GatewayConfig, msg: AMPMessage, name: stri
     const out = await handleEmailReply(config, msg, { attempt, messageId });
     if (!out.retryMessageId) return false;
     reason = 'temporary error and the retry could not be queued';
-    writeRetry(name, { attempt: attempt + 1, nextAt: now + RETRY_DELAYS_MS[attempt - 1], messageId: out.retryMessageId, msg });
+    writeRetry(config, name, { attempt: attempt + 1, nextAt: now + RETRY_DELAYS_MS[attempt - 1], messageId: out.retryMessageId, msg });
     return true;
   } catch (err) {
     console.error(`[OUTBOUND] Error handling ${name}: ${errLine(err)}`);
@@ -548,12 +538,12 @@ async function handleAndQueue(config: GatewayConfig, msg: AMPMessage, name: stri
 async function processRetries(config: GatewayConfig, now: number): Promise<void> {
   let files: string[];
   try {
-    files = fs.readdirSync(retryDir()).filter(f => f.endsWith('.json'));
+    files = fs.readdirSync(retryDir(config)).filter(f => f.endsWith('.json'));
   } catch {
     return;
   }
   for (const file of files) {
-    const filePath = path.join(retryDir(), file);
+    const filePath = path.join(retryDir(config), file);
     let record: RetryRecord;
     try {
       record = JSON.parse(fs.readFileSync(filePath, 'utf-8'));

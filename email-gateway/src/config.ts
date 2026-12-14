@@ -103,7 +103,8 @@ export async function loadConfig(): Promise<GatewayConfig> {
   }
 
   // Load credentials
-  const credentialsPath = getCredentialsFilePath();
+  const credentialsPath = process.env.CREDENTIALS_FILE
+    || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
   const credentials = loadYamlFile(credentialsPath);
 
   // Load routing: one schema (mail-config.ts); a file-scope error refuses to start
@@ -174,10 +175,6 @@ export async function loadConfig(): Promise<GatewayConfig> {
   return config;
 }
 
-export function getCredentialsFilePath(): string {
-  return process.env.CREDENTIALS_FILE || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
-}
-
 export function getRoutingFilePath(): string {
   return process.env.ROUTING_FILE || resolve(__dirname_local, '..', 'routing.yaml');
 }
@@ -215,5 +212,8 @@ export function logImapConfigErrors(routing: RoutingConfig): void {
   if (routing.imap.error) console.error(`[CONFIG] IMAP refused: ${routing.imap.error}`);
   for (const [name, why] of Object.entries(routing.imap.mailboxErrors)) {
     console.error(`[CONFIG] Mailbox ${name} will not start: ${why}`);
+  }
+  for (const [alias, why] of Object.entries(routing.imap.sendAsErrors)) {
+    console.error(`[CONFIG] Send-as ${alias} left out: ${why}`);
   }
 }
