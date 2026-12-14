@@ -36,6 +36,8 @@ export interface ServiceDeps {
   makeClient?: (mb: MailboxConfig, cred: MailboxCredential) => MailboxClient;
   deliver?: (email: InboundEmail, target: RouteResult) => Promise<unknown>;
   alert?: (a: ReportAlert, target: RouteResult) => Promise<unknown>;
+  /** After each delivery AI Maestro took (the urgent watchdog records it, spec 3.6); must not throw */
+  onDelivered?: (email: InboundEmail, target: RouteResult, result: unknown) => void;
   now?: () => Date;
   log?: (line: string) => void;
   tickMs?: number;
@@ -248,7 +250,13 @@ export class ImapService {
   /** One delivery to AI Maestro; tracks since when deliveries fail (spec 3.13 healthy rule 5). */
   private async deliver(email: InboundEmail, target: RouteResult): Promise<unknown> {
     const send = this.d.deliver ?? ((e, t) => deliverInbound(e, t, { config: this.d.config, securityConfig: this.d.securityConfig() }));
-    return this.delivery.track(() => this.now().getTime(), () => send(email, target));
+    const r = await this.delivery.track(() => this.now().getTime(), () => send(email, target));
+    try {
+      this.d.onDelivered?.(email, target, r);
+    } catch (err) {
+      this.log(`[IMAP] after-delivery hook failed: ${errLine(err)}`);
+    }
+    return r;
   }
 
   /** What monitoring reads (health.ts): every valid mailbox with its state; nothing is copied or changed. */

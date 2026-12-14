@@ -2,6 +2,10 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import { Readable } from 'node:stream';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import { parseHeaders, matchAliases, readBody, BodyTimeout } from '../imap-mail.js';
@@ -117,6 +121,38 @@ describe('body reading', () => {
     }
     // About 25 MB of stream buffers whatever the size (measured: 23 MB at 15 MB, 24 MB at 240 MB)
     assert.ok(peak < 50 * 1024 * 1024, `peak retained memory ${Math.round(peak / 1024 / 1024)} MB for a 120 MB attachment`);
+  });
+});
+
+describe('memory ceiling (spec 3.14, 5.2 case 24)', () => {
+  it('a 24 MB message with a 15 MB attachment is read with --max-old-space-size=192; the file matches; resident memory stays under 256 MB', () => {
+    const dir = tmpDir();
+    // Written in pieces: the test never holds the message whole either
+    const file = path.join(dir, 'big.eml');
+    const fd = fs.openSync(file, 'w');
+    fs.writeSync(fd, ['From: buyer@outside.example', 'To: sales@acme.example', 'Subject: big', 'Message-ID: <big@outside.example>', 'MIME-Version: 1.0',
+      'Content-Type: multipart/mixed; boundary="b1"', '', '--b1', 'Content-Type: text/plain; charset=utf-8', '', ''].join('\r\n'));
+    const line = 'x'.repeat(76) + '\r\n';
+    fs.writeSync(fd, line.repeat(Math.floor((4 * 1024 * 1024) / line.length)));
+    fs.writeSync(fd, ['--b1', 'Content-Type: application/octet-stream; name="big.bin"', 'Content-Disposition: attachment; filename="big.bin"',
+      'Content-Transfer-Encoding: base64', '', ''].join('\r\n'));
+    const want = createHash('sha256');
+    const piece = 57 * 18_000; // whole base64 lines per piece
+    for (let left = 15 * 1024 * 1024; left > 0; left -= piece) {
+      const bytes = randomBytes(Math.min(piece, left));
+      want.update(bytes);
+      fs.writeSync(fd, bytes.toString('base64').replace(/.{76}/g, '$&\r\n').replace(/\r\n$/, '') + '\r\n');
+    }
+    fs.writeSync(fd, '--b1--\r\n');
+    fs.closeSync(fd);
+    const size = fs.statSync(file).size;
+    assert.ok(size > 23 * 1024 * 1024 && size < 25 * 1024 * 1024, `message ${size} bytes`);
+    const child = path.join(path.dirname(fileURLToPath(import.meta.url)), 'memory-child.ts');
+    const out = execFileSync(process.execPath, ['--max-old-space-size=192', '--import', 'tsx', child, file, dir], { encoding: 'utf8', maxBuffer: 1 << 20 });
+    const r = JSON.parse(out.trim().split('\n').at(-1)!);
+    assert.strictEqual(r.size, 15 * 1024 * 1024);
+    assert.strictEqual(r.got, want.digest('hex'), 'the attachment on disk matches byte for byte');
+    assert.ok(r.peakRss < 256 * 1024 * 1024, `peak resident memory ${Math.round(r.peakRss / 1024 / 1024)} MB`);
   });
 });
 

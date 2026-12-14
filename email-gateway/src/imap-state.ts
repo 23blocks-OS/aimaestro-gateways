@@ -44,7 +44,7 @@ export interface HeldRecord {
 }
 
 export interface SpoofRecord { folder: string; uid: number; messageIdHash: string; alias: string; senderDomain: string; reason: string; at: string }
-export interface DeadLetter { folder: string; uid: number; messageIdHash: string; reason: string; at: string }
+export interface DeadLetter { folder: string; uid: number; messageIdHash: string; reason: string; at: string; group?: string }
 
 export interface MailboxState {
   /** host the cursors belong to: another host resets them (first-run rule) */
@@ -55,7 +55,7 @@ export interface MailboxState {
   held: HeldRecord[];
   spoofed: SpoofRecord[];
   deadLetters: DeadLetter[];
-  /** "YYYY-MM-DD" -> counter name -> n (for the postmaster digest) */
+  /** "YYYY-MM-DDTHH" (UTC hour) -> counter name -> n (for the postmaster digest's last 24 hours) */
   counters: Record<string, Record<string, number>>;
   /** live_aliases entries (folder|alias|from_uid|uidvalidity) taken, and refused because their cursor had passed from_uid */
   liveAccepted: string[];
@@ -75,7 +75,8 @@ export const DELIVERED_TTL_MS = 30 * 24 * 3600 * 1000;
 export const DELIVERED_MAX = 5000;
 /** Dead letters kept per mailbox (spoofed records: max_spoofed_records, trimmed where they are added) */
 const RECORDS_MAX = 1000;
-const COUNTER_DAYS = 8;
+/** Hourly counter buckets kept: 8 days */
+const COUNTER_BUCKETS = 8 * 24;
 
 export class StateCorruptError extends Error {}
 
@@ -182,12 +183,12 @@ export function prune(mb: MailboxState, nowMs: number): void {
   mb.delivered = Object.fromEntries(entries);
   mb.deadLetters = mb.deadLetters.slice(-RECORDS_MAX);
   const days = Object.keys(mb.counters).sort();
-  for (const d of days.slice(0, Math.max(0, days.length - COUNTER_DAYS))) delete mb.counters[d];
+  for (const d of days.slice(0, Math.max(0, days.length - COUNTER_BUCKETS))) delete mb.counters[d];
 }
 
 export function count(mb: MailboxState, now: Date, key: string, n = 1): void {
-  const day = now.toISOString().slice(0, 10);
-  const c = (mb.counters[day] ??= {});
+  const hour = now.toISOString().slice(0, 13);
+  const c = (mb.counters[hour] ??= {});
   c[key] = (c[key] ?? 0) + n;
 }
 

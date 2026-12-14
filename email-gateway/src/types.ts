@@ -66,7 +66,8 @@ export interface GatewayConfig {
     apiKey: string;
     agentAddress: string;
     maestroUrl: string;
-    defaultAgent: string;
+    /** AMP_DEFAULT_AGENT, shown only (start log, /api/config); null when unset */
+    defaultAgent: string | null;
     tenant: string;
     inboxDir: string;
   };

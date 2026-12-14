@@ -19,7 +19,8 @@ import { resolveAgents } from './router.js';
 import { deliverInbound, deliverMandrillEvent } from './deliver.js';
 import { fromMandrill } from './inbound-email.js';
 import { ImapService } from './imap-service.js';
-import { startOutboundPoller, outboundStatus } from './outbound.js';
+import { startOutboundPoller, outboundStatus, setSentListener } from './outbound.js';
+import { Timers, timersMode } from './timers.js';
 import { mailHealth, type HealthInput } from './health.js';
 import { FailureTracker } from './failure-tracker.js';
 import { Heartbeat, beatIfHealthy } from './heartbeat.js';
@@ -110,7 +111,13 @@ async function main(): Promise<void> {
     config: configLoaded,
     securityConfig: () => securityConfig,
     seedFile: process.env.IMAP_SEED_FILE,
+    onDelivered: (email, target, result) => timers?.recordDelivery(email, target, result),
   });
+  // Timers and alarms (spec 3.6, 3.13): live if either mail transport is live, shadow if either is shadow
+  const tMode = timersMode(config.imapMode, smtpMode());
+  timers = new Timers({ config, mode: tMode, health: healthInput });
+  if (tMode === 'off' && config.routing.timers) console.warn('[TIMERS] imap.timers is set but MAIL_IMAP_MODE and MAIL_SMTP_MODE are off: no watchdog, alarm, digest or report runs');
+  setSentListener((agent, inReplyTo) => timers?.onSent(agent, inReplyTo));
 
   const ALLOWED_TENANTS = new Set(Object.keys(config.mandrill.webhookKeys));
 
@@ -248,7 +255,11 @@ async function main(): Promise<void> {
         if (targets.length > 0) {
           const email = fromMandrill(msg, tenant, toEmail, authResult, securityConfig);
           const r = await deliverMandrillEvent(typeof event._id === 'string' ? event._id : '', email, targets, inboundDedup,
-            (route) => mandrillDelivery.track(Date.now, () => deliverInbound(email, route, { config, securityConfig })));
+            async (route) => {
+              const out = await mandrillDelivery.track(Date.now, () => deliverInbound(email, route, { config, securityConfig }));
+              timers?.recordDelivery(email, route, out);
+              return out;
+            });
           duplicates += r.duplicates;
           if (r.delivered > 0 && r.failed === 0) routed++;
         } else {
@@ -319,7 +330,7 @@ async function main(): Promise<void> {
     console.log(`Bind: ${formatHttpUrl(bindAddress, config.port)}`);
     console.log(`Protocol: AMP`);
     console.log(`Agent: ${config.amp.agentAddress}`);
-    console.log(`Default agent: ${config.amp.defaultAgent}`);
+    console.log(`Default agent: ${config.amp.defaultAgent ?? '(none: routing.yaml defaults decide)'}`);
     console.log(`Tenant: ${config.amp.tenant}`);
     console.log(`Maestro: ${config.amp.maestroUrl}`);
     console.log(`Inbox: ${config.amp.inboxDir}`);
@@ -360,6 +371,10 @@ async function main(): Promise<void> {
   if (heartbeat) console.log(`[HEARTBEAT] Every ${(config.routing.heartbeat?.everyMs ?? HEARTBEAT_DEFAULTS.everyMs) / 60_000} min while healthy`);
   const monitorTick = () => {
     if (heartbeat) void beatIfHealthy(heartbeat, healthInput()).catch((err) => console.error(`[HEARTBEAT] ${errLine(err)}`));
+    if (timers) {
+      timers.noteHeartbeat(heartbeat?.last ?? null);
+      void timers.tick();
+    }
   };
   const monitorTimer = setInterval(monitorTick, MONITOR_TICK_MS);
   monitorTimer.unref?.();
@@ -390,6 +405,7 @@ let config: GatewayConfig;
 let securityConfig: SecurityConfig;
 let inboundDedup: InboundDedupStore;
 let imapService: ImapService | null = null;
+let timers: Timers | null = null;
 /** Mandrill deliveries to AI Maestro failing (health rule 5) */
 const mandrillDelivery = new FailureTracker();
 let heartbeatRef: Heartbeat | null = null;

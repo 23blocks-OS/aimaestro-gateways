@@ -1,8 +1,10 @@
 module.exports = {
   apps: [{
     name: 'email-gateway',
-    script: 'npx',
-    args: 'tsx src/server.ts',
+    // Memory ceiling of spec 3.14: 256 MB resident, a 192 MB heap
+    script: 'src/server.ts',
+    interpreter: 'node',
+    node_args: '--max-old-space-size=192 --import tsx',
     cwd: __dirname,
     env: {
       NODE_ENV: 'production',

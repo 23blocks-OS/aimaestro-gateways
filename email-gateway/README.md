@@ -227,6 +227,47 @@ imap:
 A bad `imap.timers` or `imap.heartbeat` value refuses the `imap` section (IMAP and SMTP stop; the process and the
 Mandrill path keep running, and `/health` shows the path). `/api/config` shows `platform.error` (never the token).
 
+### Timers and alarms
+
+Spec: 3.6 and 3.13. Each fire is one AMP message (payload type `notification`) to an internal agent; timer code has no
+mail transport (a test checks that `timers.ts` never imports `outbound.ts` or `smtp.ts`). No subject, body or outside
+address goes into any of them: names, counts, domains, UIDs and ids only. Times are local to `imap.timezone`.
+
+```yaml
+imap:
+  timezone: America/New_York
+  timers:
+    watchdog: { ack_within: 15m, escalate_to: [acme-desk, acme-ops], poll_stale_after: 3, cursor_stuck_after: 3 }
+    postmaster_digest: { at: "07:30", to: acme-postmaster }
+    sent_report: { day: mon, at: "08:00", to: acme-ops }
+```
+
+- **Urgent watchdog**: mail to an `urgent` alias (not a copy) that AI Maestro took waits for an answer. A reply sent
+  through the gateway (SMTP or Mandrill) by that agent or an `escalate_to` agent, with `In-Reply-To` set to the
+  mail's Message-ID, clears it. After `ack_within` the gateway escalates once to every `escalate_to` agent: alias,
+  agent, sender domain, arrival time, delivery id. Unanswered mail is dropped after 7 days and counted.
+- **Alarms** to every `escalate_to` agent, once per outage and once more when it recovers: polling failed, cursor
+  stuck, mailbox stopped, state error, configuration error, outbound stalled (the same conditions as `/health`), a
+  held list that is full; and once per event: a dead letter, a UIDVALIDITY change. With no `escalate_to` they are
+  logged only.
+- **Postmaster digest**, daily at `at`: the last 24 hours per mailbox, group and alias (delivered, operator and
+  external, copies, spoofed, spam folder, not live, bounces, complaints), dead letters, retries, held mail, sender
+  and spam-folder sender domains, authserv-ids seen, sends per alias and transport, open urgent alerts, alarms.
+- **Sent report**, weekly on `day` at `at`: per alias, sent and failed per transport and the top 10 recipient
+  domains, from `sent-ledger.jsonl`.
+- A slot missed while the gateway was down fires once at the next start; the first start with a timer configured does
+  not fire a slot that already passed.
+- Modes: live if `MAIL_IMAP_MODE` or `MAIL_SMTP_MODE` is live; shadow (log "would send", send nothing,
+  `STATE_DIR/shadow/timers.json`) if either is shadow; off otherwise. Messages AI Maestro does not take wait in
+  `timers.json` and are retried every 30 seconds; one older than 24 hours is dropped with a log line.
+- `sent-ledger.jsonl` is pruned to 35 days at start and once a day, in every mode.
+
+### Memory
+
+The ceiling is 256 MB resident with a 192 MB heap (spec 3.14): `npm start`, `ecosystem.config.cjs` and the Dockerfile
+run node with `--max-old-space-size=192`. A test reads a 24 MB message with a 15 MB attachment under that limit in a
+child process and checks the file and the resident memory.
+
 ### Duplicate Prevention
 
 - Messages are marked as read immediately before processing (not after)
@@ -505,6 +546,8 @@ file at mode `0600`; it is never served by `/api/config`.
 | `src/imap-schedule.ts` | Wall-clock schedules, business hours, DST |
 | `src/health.ts` | The `/health` `mail` object, the healthy rule, alarm conditions |
 | `src/heartbeat.ts` | Platform heartbeat sender (only while healthy) |
+| `src/timers.ts` | Urgent watchdog, alarms, postmaster digest, weekly sent report, sent-ledger pruning |
+| `src/amp-notify.ts` | One signed AMP notification to an internal agent |
 | `src/router.ts` | Email → agent routing (AI Maestro index + local fallback) |
 | `src/content-security.ts` | Trust model, content wrapping, injection detection |
 | `src/inbound-guard.ts` | Spam signals and drop, duplicate Mandrill retry store |
