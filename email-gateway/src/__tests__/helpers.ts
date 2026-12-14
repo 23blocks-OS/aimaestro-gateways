@@ -33,6 +33,7 @@ export function testConfig(routing: unknown, over: Partial<GatewayConfig> = {}):
     outbound: { pollIntervalMs: 30000 },
     storage: { attachmentsPath: tmpDir('email-att-') },
     adminToken: '',
+    settingsReadOnly: false,
     emailBaseDomain: 'example.com',
     spamDropScore: null,
     ...over,

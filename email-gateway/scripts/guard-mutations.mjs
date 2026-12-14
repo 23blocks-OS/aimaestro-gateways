@@ -748,6 +748,12 @@ const rows = [
   ['config: ATTACHMENTS_PATH inside ui/dist is refused', 'config.ts',
     'if (servedBy(config.storage.attachmentsPath)) throw', 'if (false) throw',
     '__tests__/config-load.test.ts', 'never served'],
+  ['SETTINGS_READ_ONLY: writes answer 409', 'api/config-api.ts',
+    "if (req.method !== 'GET' && req.method !== 'HEAD' && getConfig().settingsReadOnly) {", 'if (false) {',
+    '__tests__/config-api.test.ts', 'answer 409 and change nothing'],
+  ['SETTINGS_READ_ONLY: a value other than true or false is refused', 'config.ts',
+    'throw new Error(`SETTINGS_READ_ONLY must be true or false', 'return false; throw new Error(`SETTINGS_READ_ONLY must be true or false',
+    '__tests__/config-api.test.ts', 'true or false only'],
 ];
 
 let failed = 0;

@@ -25,6 +25,15 @@ export function createConfigRouter(
 ): Router {
   const router = Router();
 
+  // The front desk's settings come from the host settings file at every boot: a runtime change would be lost and is
+  // never reviewed, so every write answers 409 before anything is read or changed (spec 3.9, SETTINGS_READ_ONLY)
+  router.use((req: Request, res: Response, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD' && getConfig().settingsReadOnly) {
+      return res.status(409).json({ error: 'settings are read-only on this host (SETTINGS_READ_ONLY)' });
+    }
+    next();
+  });
+
   router.get('/', (req: Request, res: Response) => {
     const config = getConfig();
     res.json({
@@ -48,6 +57,7 @@ export function createConfigRouter(
       outbound: {
         pollIntervalMs: config.outbound.pollIntervalMs,
       },
+      settingsReadOnly: config.settingsReadOnly,
       // The heartbeat target's state; never the token
       platform: { configured: !!config.platform, error: config.platformError ?? null },
     });

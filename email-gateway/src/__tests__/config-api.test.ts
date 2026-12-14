@@ -79,3 +79,42 @@ describe('PATCH /api/config/routing', () => {
     assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
   });
 });
+
+describe('SETTINGS_READ_ONLY (spec test 33)', () => {
+  it('both PATCH routes answer 409 and change nothing, even with the admin token', async () => {
+    const roFile = path.join(tmpDir(), 'routing.yaml');
+    fs.writeFileSync(roFile, original);
+    const config = { ...testConfig(yamlParse(original)), settingsReadOnly: true };
+    let securityChanged = false;
+    const app = express();
+    app.use(express.json());
+    app.use('/api/config', createConfigRouter(() => config, () => ({ operatorEmails: [] }), () => { securityChanged = true; }, 'admin'));
+    const srv = await new Promise<Server>((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/api/config`;
+    const saved = process.env.ROUTING_FILE;
+    process.env.ROUTING_FILE = roFile;
+    try {
+      const send = (p: string, body: unknown) => fetch(`${base}${p}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin' }, body: JSON.stringify(body) });
+      const r1 = await send('/routing', { routes: { 'evil@acme.example': { agent: 'acme-evil' } } });
+      const r2 = await send('/security', { operatorEmails: ['boss@evil.example'] });
+      assert.strictEqual(r1.status, 409);
+      assert.strictEqual(r2.status, 409);
+      assert.strictEqual(fs.readFileSync(roFile, 'utf8'), original);
+      assert.strictEqual(securityChanged, false);
+      assert.strictEqual(((await (await fetch(base)).json()) as any).settingsReadOnly, true);
+      assert.strictEqual((await fetch(`${base}/routing`)).status, 200, 'reading still works');
+    } finally {
+      process.env.ROUTING_FILE = saved;
+      srv.close();
+    }
+  });
+
+  it('SETTINGS_READ_ONLY takes true or false only', async () => {
+    const { parseReadOnly } = await import('../config.js');
+    assert.strictEqual(parseReadOnly('true'), true);
+    assert.strictEqual(parseReadOnly(' TRUE '), true);
+    assert.strictEqual(parseReadOnly(undefined), false);
+    assert.strictEqual(parseReadOnly('false'), false);
+    for (const bad of ['yes', '1', 'on']) assert.throws(() => parseReadOnly(bad), /must be true or false/);
+  });
+});
