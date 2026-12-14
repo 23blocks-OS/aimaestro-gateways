@@ -11,22 +11,21 @@
 import { errLine, clip } from './log-hygiene.js';
 import express, { Request, Response, NextFunction } from 'express';
 import crypto, { timingSafeEqual } from 'crypto';
-import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { loadConfig } from './config.js';
 import { resolveBindAddress, formatHttpUrl, exposureWarning, refusesToStart } from './bind-address.js';
-import { resolveRoute } from './router.js';
+import { resolveAgents } from './router.js';
+import { deliverInbound, deliverMandrillEvent } from './deliver.js';
+import { fromMandrill } from './inbound-email.js';
 import { startOutboundPoller } from './outbound.js';
-import { loadSecurityConfig, sanitizeEmail, type SecurityConfig, type EmailAuthResult } from './content-security.js';
+import { loadSecurityConfig, type SecurityConfig, type EmailAuthResult } from './content-security.js';
 import { logEvent } from './api/activity-log.js';
-import { safeSegment } from './safe-path.js';
 import { spamSignals, shouldDropSpam, InboundDedupStore } from './inbound-guard.js';
 import { createConfigRouter } from './api/config-api.js';
 import { createActivityRouter } from './api/activity-api.js';
 import { createStatsRouter } from './api/stats-api.js';
-import type { GatewayConfig, AMPRouteRequest, AMPRouteResponse } from './types.js';
-import { fetchRoute, signRoute } from './amp-sign.js';
+import type { GatewayConfig } from './types.js';
 
 const __filename_local = fileURLToPath(import.meta.url);
 const __dirname_local = path.dirname(__filename_local);
@@ -70,186 +69,6 @@ function verifyMandrillSignature(
   const expectedBuf = Buffer.from(expectedSignature);
   if (sigBuf.length !== expectedBuf.length) return false;
   return timingSafeEqual(sigBuf, expectedBuf);
-}
-
-interface SavedAttachment {
-  name: string;
-  type: string;
-  size: number;
-  path: string;
-}
-
-async function saveAttachments(
-  agentName: string,
-  msgId: string,
-  attachments: Record<string, any>,
-  quarantine: boolean,
-): Promise<SavedAttachment[]> {
-  const basePath = config.storage.attachmentsPath;
-  const date = new Date().toISOString().slice(0, 10);
-  const folder = quarantine ? 'quarantine' : 'inbox';
-  const dir = path.join(basePath, agentName, folder, date, msgId);
-
-  await fs.promises.mkdir(dir, { recursive: true });
-
-  const saved: SavedAttachment[] = [];
-
-  for (const [key, att] of Object.entries(attachments)) {
-    const name = att.name || key;
-    const safeName = safeSegment(String(name).replace(/@/g, '_'), 'attachment');
-    const filePath = path.join(dir, safeName);
-
-    const content = att.base64
-      ? Buffer.from(att.content, 'base64')
-      : Buffer.from(att.content);
-
-    await fs.promises.writeFile(filePath, content);
-
-    saved.push({
-      name: att.name || key,
-      type: att.type || 'application/octet-stream',
-      size: content.length,
-      path: filePath,
-    });
-
-    console.log(`  Attachment saved: ${safeName} (${content.length} bytes) -> ${folder}/`);
-  }
-
-  const metadata = {
-    savedAt: new Date().toISOString(),
-    agent: agentName,
-    folder,
-    files: saved.map(s => ({ name: s.name, type: s.type, size: s.size })),
-  };
-  await fs.promises.writeFile(path.join(dir, '_metadata.json'), JSON.stringify(metadata, null, 2));
-
-  return saved;
-}
-
-/**
- * Forward an inbound email to an AI Maestro agent via AMP route.
- */
-async function forwardToAgent(
-  tenant: string,
-  toEmail: string,
-  agentAddress: string,
-  displayName: string,
-  msg: any,
-  authResult?: EmailAuthResult
-): Promise<void> {
-  const attachments = msg.attachments || {};
-  const attachmentCount = Object.keys(attachments).length;
-
-  const sanitized = sanitizeEmail(msg, securityConfig, authResult);
-  const hasSecurityFlags = sanitized.flags.length > 0;
-
-  if (hasSecurityFlags) {
-    console.log(`  [SECURITY] ${sanitized.flags.length} injection pattern(s) flagged (trust: ${sanitized.trust.level})`);
-    for (const flag of sanitized.flags) {
-      console.log(`    - ${flag.category}: "${clip(flag.match, 80)}"`);
-    }
-    logEvent('security', `Injection patterns flagged in email from ${msg.from_email}`, {
-      from: msg.from_email,
-      to: toEmail,
-      subject: msg.subject,
-      tenant,
-      securityFlags: sanitized.flags.map((f: any) => `${f.category}: ${f.match}`),
-    });
-  } else if (sanitized.trust.level !== 'operator') {
-    console.log(`  [SECURITY] Content wrapped (trust: ${sanitized.trust.level})`);
-  }
-
-  // Save attachments
-  let savedAttachments: SavedAttachment[] = [];
-  if (attachmentCount > 0) {
-    const msgId = safeSegment(String(msg.headers?.['Message-Id'] || `${Date.now()}`).replace(/[<>]/g, ''), `${Date.now()}`);
-    const quarantine = hasSecurityFlags;
-    try {
-      savedAttachments = await saveAttachments(displayName, msgId, attachments, quarantine);
-      console.log(`  Saved ${savedAttachments.length} attachment(s) to ${quarantine ? 'quarantine' : 'inbox'}`);
-    } catch (err) {
-      console.error(`  Failed to save attachments: ${errLine(err)}`);
-      logEvent('error', `Failed to save attachments for ${msg.from_email}`, { error: (err as Error).message });
-    }
-  }
-
-  // Build AMP route request
-  const ampRequest: AMPRouteRequest = {
-    to: agentAddress,
-    subject: `[EMAIL] From: ${msg.from_name || msg.from_email} - ${msg.subject}`,
-    priority: 'normal',
-    payload: {
-      type: 'notification',
-      message: `New email from ${msg.from_name || ''} <${msg.from_email}>\nTo: ${toEmail}\nSubject: ${msg.subject}`,
-      context: {
-        channel: {
-          type: 'email',
-          sender: msg.from_email,
-          sender_name: msg.from_name || null,
-          recipient: toEmail,
-          bridge_agent: config.amp.agentAddress,
-          received_at: new Date().toISOString(),
-        },
-        email: {
-          from: msg.from_email,
-          fromName: msg.from_name || null,
-          to: toEmail,
-          subject: sanitized.subject,
-          textBody: sanitized.textBody,
-          htmlBody: sanitized.htmlBody,
-          tenant,
-          hasAttachments: attachmentCount > 0,
-          attachmentCount,
-          attachments: savedAttachments.length > 0 ? savedAttachments.map(a => ({
-            name: a.name,
-            type: a.type,
-            size: a.size,
-            path: a.path,
-          })) : undefined,
-          messageId: msg.headers?.['Message-Id'] || null,
-          inReplyTo: msg.headers?.['In-Reply-To'] || null,
-        },
-        security: {
-          trust: sanitized.trust.level,
-          trustReason: sanitized.trust.reason,
-          source: 'email',
-          scanned: true,
-          injection_flags: hasSecurityFlags ? sanitized.flags.map((f: any) => f.category) : [],
-          scanned_at: new Date().toISOString(),
-          ...spamSignals(msg, authResult ?? {}),
-        },
-      },
-    },
-  };
-
-  const response = await fetchRoute(`${config.amp.maestroUrl}/api/v1/route`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${config.amp.apiKey}`,
-    },
-    body: JSON.stringify(signRoute(ampRequest, config.amp)),
-    signal: AbortSignal.timeout(10000),
-  });
-
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`AMP route failed (${response.status}): ${body}`);
-  }
-
-  const result = await response.json() as AMPRouteResponse;
-  if (config.debug) {
-    console.log(`  AMP message ID: ${result.id || 'unknown'}`);
-  }
-
-  logEvent('inbound', `Email routed via AMP: ${msg.from_email} -> ${displayName}`, {
-    from: msg.from_email,
-    to: toEmail,
-    subject: msg.subject,
-    tenant,
-    ampMessageId: result.id,
-    deliveryStatus: result.status,
-  });
 }
 
 function extractTenant(hostname: string): string {
@@ -409,32 +228,14 @@ async function main(): Promise<void> {
           continue;
         }
 
-        const route = await resolveRoute(toEmail, tenant, config);
+        const targets = await resolveAgents(toEmail, msg.from_email || '', tenant, config);
 
-        if (route) {
-          // Mandrill retries a webhook not answered in time; skip an event already forwarded or in flight.
-          const eventId = typeof event._id === 'string' ? event._id : '';
-          if (eventId && !inboundDedup.claim(eventId)) {
-            console.log(`  Duplicate Mandrill event ${clip(eventId, 40)} skipped`);
-            duplicates++;
-            continue;
-          }
-          try {
-            await forwardToAgent(tenant, toEmail, route.agentAddress, route.displayName, msg, authResult);
-            if (eventId) inboundDedup.markDone(eventId);
-            console.log(`  Forwarded to ${route.agentAddress} (${route.matchType}) via AMP`);
-            routed++;
-          } catch (err) {
-            if (eventId) inboundDedup.release(eventId);
-            console.error(`  Failed to forward via AMP: ${errLine(err)}`);
-            logEvent('error', `Failed to forward email from ${msg.from_email}`, {
-              from: msg.from_email,
-              to: toEmail,
-              subject: msg.subject,
-              tenant,
-              error: (err as Error).message,
-            });
-          }
+        if (targets.length > 0) {
+          const email = fromMandrill(msg, tenant, toEmail, authResult, securityConfig);
+          const r = await deliverMandrillEvent(typeof event._id === 'string' ? event._id : '', email, targets, inboundDedup,
+            (route) => deliverInbound(email, route, { config, securityConfig }));
+          duplicates += r.duplicates;
+          if (r.delivered > 0 && r.failed === 0) routed++;
         } else {
           console.log(`  No route found for ${toEmail}`);
           unroutable++;

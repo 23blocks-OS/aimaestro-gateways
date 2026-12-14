@@ -8,7 +8,8 @@ import { Router, Request, Response } from 'express';
 import { readFile, writeFile } from 'fs/promises';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { stringify as yamlStringify } from 'yaml';
+import { stringify as yamlStringify, parse as yamlParse } from 'yaml';
+import { ConfigError, parseRouting } from '../mail-config.js';
 import type { GatewayConfig } from '../types.js';
 import { reloadRouting, getRoutingFilePath } from '../config.js';
 import type { SecurityConfig } from '../content-security.js';
@@ -64,9 +65,11 @@ export function createConfigRouter(
       emailIndexStatus.lastError = err.message || 'Connection failed';
     }
 
+    // The file's own form (agent or agents, from_rules, ...), so the UI writes back what it read
+    const raw = await readRoutingFile().catch(() => ({} as Record<string, any>));
     res.json({
-      routes: config.routing.routes,
-      defaults: config.routing.defaults,
+      routes: raw.routes ?? {},
+      defaults: raw.defaults ?? {},
       emailIndex: emailIndexStatus,
     });
   });
@@ -79,18 +82,29 @@ export function createConfigRouter(
     const config = getConfig();
     const { routes, defaults } = req.body;
 
-    const newRoutes = routes !== undefined ? routes : config.routing.routes;
-    const newDefaults = defaults !== undefined ? defaults : config.routing.defaults;
-
-    const routingData: Record<string, unknown> = {};
-    if (Object.keys(newRoutes).length > 0) {
-      routingData.routes = newRoutes;
-    }
-    if (Object.keys(newDefaults).length > 0) {
-      routingData.defaults = newDefaults;
-    }
-
+    // Only routes and defaults change; every other section of the file (imap, ...) is kept
     const routingPath = getRoutingFilePath();
+    let routingData: Record<string, any>;
+    try {
+      routingData = await readRoutingFile();
+    } catch {
+      return res.status(500).json({ error: 'routing file unreadable' });
+    }
+    if (routes !== undefined) routingData.routes = routes;
+    if (defaults !== undefined) routingData.defaults = defaults;
+    for (const k of ['routes', 'defaults']) {
+      const v = routingData[k];
+      if (v && typeof v === 'object' && Object.keys(v).length === 0) delete routingData[k];
+    }
+
+    // Refuse what the loader would refuse, before the file is written
+    try {
+      parseRouting(routingData);
+    } catch (err) {
+      if (err instanceof ConfigError) return res.status(400).json({ error: err.message });
+      throw err;
+    }
+
     const yamlContent = yamlStringify(routingData, { indent: 2 });
     await writeFile(routingPath, yamlContent, 'utf-8');
 
@@ -98,8 +112,8 @@ export function createConfigRouter(
 
     res.json({
       ok: true,
-      routes: config.routing.routes,
-      defaults: config.routing.defaults,
+      routes: routingData.routes ?? {},
+      defaults: routingData.defaults ?? {},
     });
   });
 
@@ -165,6 +179,15 @@ export function createConfigRouter(
   });
 
   return router;
+}
+
+async function readRoutingFile(): Promise<Record<string, any>> {
+  try {
+    return (yamlParse(await readFile(getRoutingFilePath(), 'utf-8')) as Record<string, any>) ?? {};
+  } catch (err: any) {
+    if (err.code === 'ENOENT') return {};
+    throw err;
+  }
 }
 
 let cachedMandrillReachable: boolean | null = null;

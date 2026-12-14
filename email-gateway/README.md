@@ -95,11 +95,76 @@ Attachments are saved to the file server, isolated per agent:
 
 ## Email Routing
 
-Three-tier lookup for inbound email → agent resolution (see `src/router.ts`):
+Lookup for inbound email → agent resolution (see `src/router.ts`, `resolveAgents`):
 
-1. **AI Maestro email index** (`GET /api/agents/email-index`): Centralized identity — agents register their email addresses in their profile
-2. **Local routing.yaml**: Fallback for exact address matches and tenant defaults
-3. **Unroutable**: No match found, logged and dropped
+1. **Sender rule**: the alias's route has a `from_rules` entry matching the sender (exact address, or `@domain`
+   for exactly that domain). The sender only picks the route; it never gives trust.
+2. **Copies**: the route lists `agents: [a, b]`; each agent gets its own delivery.
+3. **AI Maestro email index** (`GET /api/agents/email-index`): centralized identity.
+4. **Local routing.yaml**: exact address match (case-insensitive, never a substring), then the tenant default.
+5. **Unroutable**: no match found, logged and dropped.
+
+Agents are addressed `<agent>@<tenant>.aimaestro.local` on the company's AI Maestro. The gateway is an AMP agent
+there itself and signs with its own key only.
+
+### routing.yaml schema
+
+One schema for every company (`src/mail-config.ts`); a second company is a second file, not code.
+
+```yaml
+routes:
+  "sales@acme.example":    { agent: acme-sales }
+  "quotes@acme.example":   { agent: acme-sales }          # several aliases to one agent
+  "support@acme.example":  { agent: acme-support, urgent: true }
+  "security@acme.example": { agents: [acme-security, acme-counsel] }   # a copy to each
+  "dev@acme.example":
+    agent: acme-dev
+    from_rules:                                            # this sender goes to another agent
+      - { from: noreply@ci.example, agent: acme-ci }
+      - { from: "@builds.example", agents: [acme-ci, acme-ops] }
+
+defaults:
+  acme: { agent: acme-desk }
+
+imap:                                    # read by the IMAP transport (MAIL_IMAP_MODE)
+  timezone: America/New_York             # IANA name
+  business_hours: { days: [mon, tue, wed, thu, fri], start: "08:00", end: "18:00" }
+  schedules:
+    fast-24x7:     { every: 5m }
+    slow-24x7:     { every: 30m }
+    fast-business: { every: 5m, window: business_hours }
+  hold: [acme-away]                      # these agents get nothing; their mail stays in the mailbox
+  mailboxes:
+    acme-desk:
+      tenant: acme
+      host: imap.example.com
+      port: 993                          # default
+      credential: acme-desk              # key in the credentials file, never a password here
+      authserv_id: mx.example.com        # whose Authentication-Results to trust
+      folder: INBOX                      # default
+      spam: { folder: auto, mode: count, every: 30m }   # ignore | count | deliver
+      default_agent: acme-desk           # optional: unmatched mail (else the tenant default)
+      operator_senders: ["@acme.example"]               # optional, added to OPERATOR_EMAILS
+      alerts:                            # extra agents told about a bounce or complaint
+        bounce: [acme-ops]
+        complaint: [acme-ops, acme-counsel]
+      # optional caps: max_fetch_bytes (25 MB), max_header_bytes (256 KB), max_attachment_bytes (25 MB),
+      # max_attachments (50), max_body_chars (1,000,000), max_send_retries (5)
+      groups:
+        urgent: { schedule: fast-24x7, aliases: [support@acme.example] }
+        sales:  { schedule: fast-business, aliases: [sales@acme.example, quotes@acme.example] }
+        rest:   { schedule: slow-24x7, default: true, aliases: [] }
+```
+
+What is refused, and how much stops:
+
+| Error | Scope |
+|---|---|
+| A key named `password`, `app_password`, `secret` or `token` anywhere in the file; a malformed route or default | The file: the gateway does not start (a reload or a `PATCH /api/config/routing` keeps the routing in use and answers 400) |
+| Bad `timezone`, `business_hours`, schedule or `hold` | The `imap` section: no mailbox starts; Mandrill keeps working |
+| Inside one mailbox: a missing field, an alias in two groups, not exactly one `default: true` group, an unknown schedule, an alias with no route and no tenant default, unmatched mail with nowhere to go, a missing credential | That mailbox only, with one clear log line |
+
+`PATCH /api/config/routing` (the UI) changes only `routes` and `defaults` and keeps every other section of the file.
 
 ## Outbound Message Format
 
@@ -162,7 +227,14 @@ mandrill:
     tenant1: "key1"
     tenant2: "key2"
     # one per tenant - used for Mandrill signature verification
+mailboxes:                 # IMAP mailbox credentials, by the mailbox's `credential` name
+  acme-desk:
+    username: desk@acme.example
+    app_password: "..."
 ```
+
+The `mandrill` section is required unless `routing.yaml` has an `imap` section (a company on IMAP alone). Keep the
+file at mode `0600`; it is never served by `/api/config`.
 
 ## Source Files
 
