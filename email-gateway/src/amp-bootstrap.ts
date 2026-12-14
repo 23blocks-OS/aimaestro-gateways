@@ -98,7 +98,7 @@ function updateIndex(agentName: string, agentId: string): void {
   fs.writeFileSync(indexPath, JSON.stringify(index, null, 2));
 }
 
-function persistToEnv(envFile: string, apiKey: string, address: string, tenant: string, inboxDir: string): void {
+export function persistToEnv(envFile: string, apiKey: string, address: string, tenant: string, inboxDir: string): void {
   const vars: Record<string, string> = {
     AMP_API_KEY: apiKey,
     AMP_AGENT_ADDRESS: address,
@@ -117,7 +117,9 @@ function persistToEnv(envFile: string, apiKey: string, address: string, tenant: 
     }
   }
 
-  fs.writeFileSync(envFile, content.trimStart());
+  // .env holds the AMP API key: owner only, also when the file was there before
+  if (fs.existsSync(envFile)) fs.chmodSync(envFile, 0o600); // before the key is written into it
+  fs.writeFileSync(envFile, content.trimStart(), { mode: 0o600 });
   console.log(`[BOOTSTRAP] Config persisted to ${envFile}`);
 }
 

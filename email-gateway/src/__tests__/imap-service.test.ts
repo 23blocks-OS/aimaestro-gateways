@@ -68,9 +68,22 @@ describe('IMAP service: schedules, state and backoff', () => {
     assert.strictEqual(again.health().mailboxes['acme-desk'].loginPausedUntil, undefined);
   });
 
+  it('an IMAP error that echoes the password is scrubbed in the log and /health', async () => {
+    const box = new FakeMailbox({ INBOX: { uidValidity: 7, messages: [] } });
+    const secret = 'S3cret-app-pw';
+    box.connectError = new Error(`${'x'.repeat(260)} LOGIN desk@acme.example ${secret} failed`); // the password across errLine's cut
+    const clock = { now: new Date('2026-12-14T15:00:00Z') };
+    const { svc, logs } = service(cfgFor(acmeRouting(), { mailboxCredentials: { 'acme-desk': { username: 'desk@acme.example', password: secret } } }), box, clock);
+    await svc.tick();
+    assert.ok(!logs.join('\n').includes(secret));
+    assert.ok(!JSON.stringify(svc.health()).includes(secret));
+    assert.ok(!logs.join('\n').includes(secret.slice(0, 4)), 'not even its start');
+    assert.strictEqual(svc.health().mailboxes['acme-desk'].lastError, 'network-error');
+  });
+
   it('network errors back off 1, 2, 5, 10 minutes', async () => {
     const box = new FakeMailbox({ INBOX: { uidValidity: 7, messages: [] } });
-    box.connectError = new Error('ECONNRESET');
+    box.connectError = Object.assign(new Error('read ECONNRESET imap.acme.example'), { code: 'ECONNRESET' });
     const clock = { now: new Date('2026-12-14T15:00:00Z') };
     const { svc } = service(cfgFor(), box, clock);
     const at = (min: number) => { clock.now = new Date(Date.parse('2026-12-14T15:00:00Z') + min * 60_000); };
@@ -86,7 +99,7 @@ describe('IMAP service: schedules, state and backoff', () => {
     assert.strictEqual(box.connects, 4);
     at(18); await svc.tick();
     assert.strictEqual(box.connects, 5);
-    assert.match(svc.health().mailboxes['acme-desk'].lastError!, /ECONNRESET/);
+    assert.strictEqual(svc.health().mailboxes['acme-desk'].lastError, 'ECONNRESET', 'the code only: no host in /health');
   });
 
   it('a corrupt state file and .bak: IMAP stopped, /health says why, never a first run', async () => {
@@ -269,7 +282,8 @@ describe('IMAP service with the real client against a fake IMAP server (TLS, loo
         assert.deepStrictEqual(st.cursors['INBOX#sales'].retries, {});
         assert.strictEqual(st.cursors['INBOX#sales'].lastUid, 0);
         assert.deepStrictEqual(st.deadLetters, []);
-        assert.match(t.svc.health().mailboxes['acme-desk'].lastError!, kind === 'dropMidFetch' ? /Connection not available|NoConnection/ : /not read within 2 s/);
+        assert.match(t.svc.health().mailboxes['acme-desk'].lastError!, kind === 'dropMidFetch' ? /^NoConnection$|^network-error$/ : /^BodyTimeout$/);
+        assert.ok(t.logs.some((l) => (kind === 'dropMidFetch' ? /Connection not available|NoConnection/ : /not read within 2 s/).test(l)), 'the full line is in the log');
       }
       assert.ok(!t.logs.some((l) => /could not be read or routed|DEAD-LETTER/.test(l)), t.logs.join('\n'));
       // The server is well again: the mail is delivered once

@@ -119,8 +119,9 @@ async function sendViaMandrill(
   });
 
   if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(`Mandrill API error ${response.status}: ${errorBody}`);
+    // Mandrill's error body can echo the message (recipients, subject): its error name only
+    const name = ((await response.json().catch(() => null)) as { name?: unknown } | null)?.name;
+    throw new Error(`Mandrill API error ${response.status}${typeof name === 'string' && /^[A-Za-z_]{1,40}$/.test(name) ? ` (${name})` : ''}`);
   }
 
   return response.json() as Promise<MandrillSendResult[]>;

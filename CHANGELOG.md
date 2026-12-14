@@ -3,6 +3,24 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (secret file modes, no secret in error text, a quieter /health)
+
+### email-gateway 0.2.14
+
+- Secrets stay secret (spec 3.9; security review points 8, 14 and 15):
+  - The credentials file and `AMP_SIGNING_KEY_FILE` must be mode `0600`: a file other users may read or change stops
+    the start (checked on the open file that is read). **Upgrade note:** run `chmod 600` on them, and on an existing
+    `.env`.
+  - YAML parser warnings are off: they quoted the source line too.
+  - A YAML error in the credentials file names the file and line only; the parser's message quoted the line, a secret.
+    The fatal start log prints the error message only.
+  - `.env` (it holds the AMP API key) is written `0600` by bootstrap and the settings API, also when it existed.
+  - An IMAP or SMTP error that echoes the mailbox password is scrubbed before the line is cut (the cut could keep the
+    start of a password); `/health` shows the IMAP error code only (a network error could name the configured host).
+  - A Mandrill error answer is reduced to its status and error name (it can echo recipients and subject).
+  - `/health` (no token) no longer shows the AMP address, the AI Maestro URL or the tenants; `/api/config` has them.
+  - Dependencies are pinned to exact versions (the lock file already had them).
+
 ## 2026-12-14 (AMP_MAESTRO_URL over https or inside the local network only)
 
 ### email-gateway 0.2.13

@@ -9,7 +9,7 @@
  * On first boot without AMP_API_KEY, triggers auto-registration.
  */
 
-import { readFileSync, existsSync, realpathSync } from 'fs';
+import { readFileSync, existsSync, realpathSync, statSync, fstatSync, openSync, closeSync } from 'fs';
 import { resolve, dirname, relative, isAbsolute, sep, basename, join } from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -36,10 +36,11 @@ for (const envPath of envCandidates) {
   }
 }
 
-function loadYamlFile(path: string): any {
+function loadYamlFile(path: string, secret = false): any {
+  let content: string;
+  let fd: number;
   try {
-    const content = readFileSync(path, 'utf-8');
-    return parseYaml(content);
+    fd = openSync(path, 'r');
   } catch (err: any) {
     if (err.code === 'ENOENT') {
       console.warn(`[CONFIG] File not found: ${path}`);
@@ -47,6 +48,28 @@ function loadYamlFile(path: string): any {
     }
     throw err;
   }
+  try {
+    // One open file for the mode check and the read: a file swapped between the two is never read unchecked
+    if (secret) requirePrivateMode(path, fd);
+    content = readFileSync(fd, 'utf-8');
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    // Warnings off too: the parser prints them with the source line quoted, a secret in the credentials file
+    return parseYaml(content, { logLevel: 'error' });
+  } catch (err: any) {
+    // The parser's message quotes the source line, which in the credentials file is a secret: the line number only
+    const line = err?.linePos?.[0]?.line;
+    throw new Error(`${path} is not valid YAML${line ? ` (line ${line})` : ''}`);
+  }
+}
+
+/** A secret file (spec 3.9: mode 0600) that others may read or change stops the start; the mode, never the content */
+export function requirePrivateMode(path: string, fd?: number): void {
+  if (process.platform === 'win32') return;
+  const mode = (fd === undefined ? statSync(path) : fstatSync(fd)).mode & 0o777;
+  if (mode & 0o077) throw new Error(`${path} is open to other users (mode ${mode.toString(8)}): run chmod 600 on it`);
 }
 
 /**
@@ -77,7 +100,9 @@ export async function loadConfig(): Promise<GatewayConfig> {
   // Load credentials
   const credentialsPath = process.env.CREDENTIALS_FILE
     || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
-  const credentials = loadYamlFile(credentialsPath);
+  const credentials = loadYamlFile(credentialsPath, true);
+  // A set key file that is missing fails here too (its path, never its content)
+  if (process.env.AMP_SIGNING_KEY_FILE) requirePrivateMode(process.env.AMP_SIGNING_KEY_FILE);
 
   // The gateway's own AMP key: AMP_API_KEY, else `amp.api_key` in the credentials file (spec 3.9); else bootstrap
   let ampApiKey = process.env.AMP_API_KEY || (typeof credentials?.amp?.api_key === 'string' ? credentials.amp.api_key : '');

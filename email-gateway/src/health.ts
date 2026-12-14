@@ -231,3 +231,18 @@ export function mailHealth(i: HealthInput, conds = conditions(i)): MailHealth {
     heartbeat: i.heartbeat,
   };
 }
+
+/** The /health answer. It has no token: counts and states only; addresses, the AI Maestro URL and tenants are in /api/config */
+export function healthBody(config: GatewayConfig, imap: unknown, mail: MailHealth, now = new Date()): Record<string, unknown> {
+  return {
+    status: 'ok',
+    service: 'email-gateway',
+    protocol: 'AMP',
+    routes: Object.keys(config.routing.routes).length,
+    defaults: Object.keys(config.routing.defaults).length,
+    imap,
+    mail,
+    timestamp: now.toISOString(),
+  };
+}
+
