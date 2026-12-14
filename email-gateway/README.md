@@ -27,7 +27,9 @@ Agent → AI Maestro message → Gateway (polls inbox) → Mandrill API or SMTP 
 ### Outbound Flow
 
 1. Agent sends AI Maestro message to `email-gateway` with `content.type: "emailReply"`
-2. Gateway polls inbox every 30s, picks up email requests
+2. Gateway polls every 30s for email requests: the local AMP inbox folder (`OUTBOUND_SOURCE=files`, the default,
+   for a gateway on the AI Maestro host), or AI Maestro's pending queue for the gateway's AMP identity
+   (`OUTBOUND_SOURCE=amp-pending`, for a gateway on its own machine; see below)
 3. Checks the request: no line break or control character in any header field (`from`, `fromName`, `to`, `cc`,
    `bcc`, `subject`, `inReplyTo`, attachment name and type), plain addresses (`to` is one address, `cc` and `bcc`
    comma lists), attachments with only `name`, `type` and `content`, at most 50 recipients, at most 20 attachments of at most 20 MB each, at most 20 MB in all (body,
@@ -90,6 +92,22 @@ mailboxes:
 - Logs name the alias, the recipient domain, the transport and the result, never the subject, the body or the
   password. Every send through either transport adds one line to `{STATE_DIR}/sent-ledger.jsonl` (time, alias,
   recipient domain, transport, status, AMP message id).
+
+### Outbound from the pending queue (`OUTBOUND_SOURCE=amp-pending`)
+
+A gateway on its own machine (a front desk VM) has no local AMP inbox. It reads its requests with the standard AMP
+pickup on the AI Maestro at `AMP_MAESTRO_URL`: `GET /api/v1/messages/pending?limit=10` with its own AMP key, then
+`POST /api/v1/messages/pending/ack` with the ids. The gateway must be registered on that AI Maestro as a remote agent,
+so messages routed to it wait in that queue.
+
+- An id is acknowledged only after its request was sent, queued for an SMTP retry, or answered with `[EMAIL-FAILED]`.
+- `{STATE_DIR}/outbound-processed.json` (mode 0600, previous copy in `.bak`, 7 days) records each id as `started`
+  before the send and `done` after. A request the queue hands out again (a crash before the ack, or a failed ack) is
+  acknowledged without a second send. One cut off mid-send is answered `[EMAIL-FAILED]` ("may or may not have gone
+  out") instead of being sent again blind. If the file and its `.bak` are both unreadable, the queue is not read
+  until the operator deletes them.
+- The key is `AMP_API_KEY`, else `amp.api_key` in the credentials file. It is never logged; a refused pull logs the
+  HTTP status only.
 
 ### Duplicate Prevention
 
@@ -276,6 +294,7 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `CREDENTIALS_FILE` | `./credentials.yaml` | Path to Mandrill API key + webhook keys |
 | `ROUTING_FILE` | `./routing.yaml` | Local routing fallback |
 | `OUTBOUND_POLL_INTERVAL_MS` | `30000` | How often to check for outbound requests |
+| `OUTBOUND_SOURCE` | `files` | `files` (local AMP inbox) or `amp-pending` (AI Maestro's pending queue); anything else turns outbound off with an error |
 | `MAIL_SMTP_MODE` | `off` | `off`, `shadow` or `live`: SMTP send-as for aliases under `imap.outbound.send_as` |
 | `STATE_DIR` | `./data` | Gateway state: SMTP retry queue (`outbound-retry/`) and the sent ledger (`sent-ledger.jsonl`) |
 | `OPERATOR_EMAILS` | (empty) | Comma-separated trusted sender emails |

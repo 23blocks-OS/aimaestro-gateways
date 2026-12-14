@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const OUT = '__tests__/outbound-smtp.test.ts';
+const PEND = '__tests__/outbound-pending.test.ts';
 const rows = [
   // [guard, file under src/, text, replacement, test file under src/, test name pattern]
   ['send-as: agent must be in the alias agents', 'outbound.ts',
@@ -116,6 +117,18 @@ const rows = [
   ['send_as needs a mailbox with smtp', 'mail-config.ts',
     'if (!mb.smtp) throw new ConfigError', 'if (false) throw new ConfigError',
     OUT, 'left out of the configuration'],
+  ['pending: a done id is acknowledged, not sent again', 'outbound.ts',
+    '} else if (!seen && isEmailReplyMessage(msg)) {', '} else if (isEmailReplyMessage(msg)) {',
+    PEND, 'crash before the ack'],
+  ['pending: cut off mid-send is answered, not resent', 'outbound.ts',
+    "if (seen?.state === 'started') {", 'if (false) {',
+    PEND, 'cut off mid-send'],
+  ['pending: acknowledged only after processing', 'outbound.ts',
+    'const seen = processed[id];', "await fetch(`${base}/ack`, { method: 'POST', headers, body: JSON.stringify({ ids: [id] }) }); const seen = processed[id];",
+    PEND, 'acknowledges it only after'],
+  ['pending: an unreadable ledger is not an empty one', 'outbound.ts',
+    '  throw new Error(`${path.basename(file)} and its .bak are unreadable', '  return {}; throw new Error(`${path.basename(file)} and its .bak are unreadable',
+    PEND, 'unreadable ledger'],
 ];
 
 let failed = 0;

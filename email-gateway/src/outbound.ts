@@ -29,6 +29,7 @@
  */
 
 import { errLine } from './log-hygiene.js';
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { GatewayConfig, AMPMessage, AMPRouteRequest } from './types.js';
@@ -621,16 +622,146 @@ export async function scanInbox(config: GatewayConfig, now = Date.now()): Promis
   }
 }
 
+export type OutboundSource = 'files' | 'amp-pending';
+
+/** OUTBOUND_SOURCE (spec 3.9): `files` (default, the local AMP inbox) or `amp-pending`; anything else is null. */
+export function outboundSource(value = process.env.OUTBOUND_SOURCE): OutboundSource | null {
+  const v = (value || 'files').trim().toLowerCase();
+  return v === 'files' || v === 'amp-pending' ? v : null;
+}
+
 /**
- * Start the outbound polling loop.
- * Scans the AMP filesystem inbox for email requests.
+ * The ids of pending-queue requests this gateway has taken (spec 3.7, front desk). `started` is written before the
+ * send and `done` after it was answered, both before the id is acknowledged. So a request the queue hands out again
+ * (the gateway crashed before the ack, or the ack failed) is acknowledged without a second send, and one that was
+ * cut off mid-send is answered with [EMAIL-FAILED] instead of being sent again blind.
+ */
+type Processed = Record<string, { state: 'started' | 'done'; at: number }>;
+
+const PROCESSED_KEEP_MS = 7 * 24 * 60 * 60_000;
+const PROCESSED_MAX = 5000;
+
+function processedFile(config: GatewayConfig): string {
+  return path.join(path.resolve(config.stateDir), 'outbound-processed.json');
+}
+
+/** Unreadable is not "empty": an empty ledger would send every request still in the queue again. */
+export function loadProcessed(config: GatewayConfig): Processed {
+  const file = processedFile(config);
+  for (const candidate of [file, `${file}.bak`]) {
+    try {
+      const data = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
+      if (data && typeof data === 'object' && !Array.isArray(data)) return data as Processed;
+    } catch (err: any) {
+      if (err?.code === 'ENOENT' && candidate === file && !fs.existsSync(`${file}.bak`)) return {};
+    }
+  }
+  throw new Error(`${path.basename(file)} and its .bak are unreadable; delete both to accept that queued requests may be sent again`);
+}
+
+function saveProcessed(config: GatewayConfig, processed: Processed, now: number): void {
+  const entries = Object.entries(processed)
+    .filter(([, v]) => now - v.at < PROCESSED_KEEP_MS)
+    .sort((a, b) => b[1].at - a[1].at)
+    .slice(0, PROCESSED_MAX);
+  const file = processedFile(config);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(Object.fromEntries(entries)), { mode: 0o600 });
+  if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak`);
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+const PENDING_LIMIT = 10;
+const PENDING_ROUNDS = 10;
+
+/**
+ * Read outbound requests from AI Maestro's pending queue for the gateway's own AMP identity (standard AMP pickup:
+ * GET /api/v1/messages/pending, POST /api/v1/messages/pending/ack). Each id is acknowledged only after its request
+ * was sent, queued for a retry, or answered with [EMAIL-FAILED].
+ */
+export async function scanPending(config: GatewayConfig, now = Date.now()): Promise<void> {
+  await processRetries(config, now);
+
+  let processed: Processed;
+  try {
+    processed = loadProcessed(config);
+  } catch (err) {
+    console.error(`[OUTBOUND] Pending queue not read: ${errLine(err)}`);
+    return;
+  }
+  const base = `${config.amp.maestroUrl.replace(/\/+$/, '')}/api/v1/messages/pending`;
+  const headers = { Authorization: `Bearer ${config.amp.apiKey}`, Accept: 'application/json' };
+
+  for (let round = 0; round < PENDING_ROUNDS; round++) {
+    let data: { messages?: unknown[]; remaining?: number };
+    try {
+      const res = await fetch(`${base}?limit=${PENDING_LIMIT}`, { headers, redirect: 'error', signal: AbortSignal.timeout(15_000) });
+      if (!res.ok) {
+        // The status only: never the URL's query or a header.
+        console.error(`[OUTBOUND] Pending queue: HTTP ${res.status}`);
+        return;
+      }
+      data = await res.json() as typeof data;
+    } catch (err) {
+      console.error(`[OUTBOUND] Pending queue unreachable: ${(err as Error)?.name === 'TimeoutError' ? 'timed out' : 'network error'}`);
+      return;
+    }
+    const messages = Array.isArray(data?.messages) ? data.messages : [];
+    const ids: string[] = [];
+    for (const raw of messages) {
+      const m = raw as { id?: unknown; envelope?: AMPMessage['envelope']; payload?: AMPMessage['payload'] };
+      const id = typeof m?.id === 'string' && m.id ? m.id : m?.envelope?.id;
+      if (typeof id !== 'string' || !id || id.length > 256) continue;
+      const msg = { envelope: m.envelope, payload: m.payload } as AMPMessage;
+      const seen = processed[id];
+      if (seen?.state === 'started') {
+        console.error(`[OUTBOUND] Request ${id} was cut off mid-send by a restart: answered, not sent again`);
+        if (msg.envelope?.from) {
+          await sendConfirmation(config, msg.envelope.from, `[EMAIL-FAILED] ${failSubject(msg)}`,
+            'Failed to send email\nReason: the gateway restarted while sending it, so it may or may not have gone out. Check the Sent folder before sending it again');
+        }
+      } else if (!seen && isEmailReplyMessage(msg)) {
+        processed[id] = { state: 'started', at: now };
+        saveProcessed(config, processed, now);
+        const name = `pending-${createHash('sha256').update(id).digest('hex').slice(0, 32)}.json`;
+        await handleAndQueue(config, msg, name, 1, undefined, now);
+      }
+      processed[id] = { state: 'done', at: now };
+      saveProcessed(config, processed, now);
+      ids.push(id);
+    }
+    if (ids.length) {
+      try {
+        const res = await fetch(`${base}/ack`, {
+          method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids }), redirect: 'error', signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        // The ledger says done: the next poll acknowledges them without sending again.
+        console.error(`[OUTBOUND] Pending ack failed: ${errLine(err)}`);
+        return;
+      }
+    }
+    if (!data.remaining || ids.length === 0) break;
+  }
+}
+
+/**
+ * Start the outbound polling loop: the AMP filesystem inbox, or AI Maestro's pending queue (OUTBOUND_SOURCE).
  */
 export function startOutboundPoller(config: GatewayConfig): () => void {
   let pollTimeoutId: NodeJS.Timeout | null = null;
+  const source = outboundSource();
+  if (!source) {
+    console.error(`[OUTBOUND] OUTBOUND_SOURCE="${process.env.OUTBOUND_SOURCE}" is not files or amp-pending: outbound is off`);
+    return () => {};
+  }
+  const scan = source === 'amp-pending' ? scanPending : scanInbox;
 
   const poll = async () => {
     try {
-      await scanInbox(config);
+      await scan(config);
     } catch (err) {
       console.error('[OUTBOUND] Poll error:', (err as Error).message);
     }
@@ -639,7 +770,7 @@ export function startOutboundPoller(config: GatewayConfig): () => void {
 
   // Initial poll after short delay
   pollTimeoutId = setTimeout(poll, 5000);
-  console.log(`[OUTBOUND] Starting filesystem poller (interval: ${config.outbound.pollIntervalMs}ms)`);
+  console.log(`[OUTBOUND] Starting ${source === 'amp-pending' ? 'AMP pending-queue' : 'filesystem'} poller (interval: ${config.outbound.pollIntervalMs}ms)`);
 
   return () => {
     if (pollTimeoutId) {
