@@ -310,8 +310,9 @@ Ported from the bridge's `trust.ts`, with the same rules for the classes kept he
 
 The same "authenticated" result decides whether a sender rule applies (3.4).
 
-The Mandrill path keeps its own check (SPF pass and DKIM valid, from Mandrill's fields) in this change; making the two
-the same is open question 6.
+The Mandrill path needs SPF pass, DKIM valid and DMARC pass (0.2.15, open question 6); Mandrill's webhook carries no
+DMARC result today, so no Mandrill sender is an operator and no sender rule applies to Mandrill mail. Mandrill routes on
+`msg.email`, the address it received the mail at, not the first `To` the sender wrote.
 
 ### 3.6 Timers
 
@@ -1170,6 +1171,9 @@ Each one is for the operator to decide. Each has a recommendation.
    alignment; the IMAP path uses the aligned rule. Move Mandrill to the aligned rule too? **Recommended:** yes, in its
    own small change after this one. Unaligned SPF and DKIM can pass for a look-alike domain, and one rule is easier to
    review.
+   **Done in 0.2.15:** operator trust and from rules on Mandrill need a DMARC pass as well (Mandrill's webhook carries
+   no alignment of its own); a Mandrill webhook with no key is refused; Mandrill logs carry no subject, flagged text or
+   outside address; a send-as alias is never sent through Mandrill.
 7. **Digest content.** Counts and domains only, or also sanitized subjects of spoofed or dead-lettered mail?
    **Recommended:** counts and domains only. A spoofed subject is attacker text sent to an agent; the postmaster can
    read the mail in the mailbox if needed.

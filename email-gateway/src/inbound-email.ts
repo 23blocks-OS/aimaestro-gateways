@@ -81,7 +81,17 @@ export function plainMessageId(raw: string | null | undefined): string | null {
   return raw && /^<[\x21-\x3b\x3d\x3f-\x7e]{1,250}@[\x21-\x3b\x3d\x3f-\x7e]{1,250}>$/.test(raw.trim()) ? raw.trim() : null;
 }
 
-/** The Mandrill webhook's `msg` as an InboundEmail. Trust keeps the Mandrill rule (SPF pass and DKIM valid). */
+/** The address Mandrill received the mail at (ours), not the first To the sender wrote (it can be anyone's) */
+export function mandrillRecipient(msg: any): string {
+  return String((typeof msg?.email === 'string' && msg.email) || msg?.to?.[0]?.[0] || '');
+}
+
+/** Mandrill's SPF and DKIM pass for whatever domain sent; only DMARC ties them to the From address */
+export function mandrillSenderAuthenticated(a: EmailAuthResult): boolean {
+  return a.spf === 'pass' && a.dkim?.valid === true && a.dmarc === 'pass';
+}
+
+/** The Mandrill webhook's `msg` as an InboundEmail. Operator trust needs SPF, DKIM and DMARC pass (resolveTrust). */
 export function fromMandrill(msg: any, tenant: string, alias: string, authResult: EmailAuthResult, security: SecurityConfig): InboundEmail {
   const from = plainAddress(msg.from_email);
   const trust = resolveTrust(from, security, authResult);

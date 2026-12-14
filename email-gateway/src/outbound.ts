@@ -401,7 +401,9 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   }
 
   const mode = smtpMode();
-  if (!sendAs || mode === 'off') {
+  // A send-as alias is a company mailbox: it goes out by its own SMTP or not at all, never through Mandrill (spec 3.7)
+  if (sendAs && mode === 'off') return fail(`SMTP is off on this gateway, so ${alias} cannot send; it is never sent through Mandrill`);
+  if (!sendAs) {
     if (!config.mandrill?.apiKey) return fail('Mandrill is not configured on this gateway');
     return sendMandrill(config, msg, reply, sender, alias, rcpt, fail);
   }

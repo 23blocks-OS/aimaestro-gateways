@@ -58,10 +58,11 @@ export function resolveTrust(
 
   if (securityConfig.operatorEmails.includes(email)) {
     // Require email authentication for operator trust
-    if (!authResult || authResult.spf !== 'pass' || !authResult.dkim?.valid) {
+    // SPF and DKIM pass for whatever domain did the sending; only DMARC ties them to the From address
+    if (!authResult || authResult.spf !== 'pass' || !authResult.dkim?.valid || authResult.dmarc !== 'pass') {
       return {
         level: 'external',
-        reason: `sender ${email} matches operator whitelist but failed authentication (SPF: ${authResult?.spf || 'none'}, DKIM: ${authResult?.dkim?.valid ?? 'none'})`
+        reason: `sender ${email} matches operator whitelist but failed authentication (SPF: ${authResult?.spf || 'none'}, DKIM: ${authResult?.dkim?.valid ?? 'none'}, DMARC: ${authResult?.dmarc || 'none'})`
       };
     }
     return { level: 'operator', reason: `sender ${email} is in operator whitelist with valid authentication` };

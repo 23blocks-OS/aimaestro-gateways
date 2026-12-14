@@ -86,3 +86,18 @@ describe('InboundDedupStore', () => {
     assert.strictEqual(store.claim('evt-1'), true);
   });
 });
+
+describe('Mandrill webhook check (no unchecked post)', () => {
+  it('an empty or missing key, a missing or wrong signature: refused; the right one: ok', async () => {
+    const { checkWebhook } = await import('../inbound-guard.js');
+    const crypto = await import('node:crypto');
+    const url = 'https://email.acme.example.com/inbound';
+    const params = { mandrill_events: '[]' };
+    const sig = crypto.createHmac('sha1', 'k1').update(url + 'mandrill_events[]').digest('base64');
+    assert.strictEqual(checkWebhook('', url, params, sig), 'no webhook key');
+    assert.strictEqual(checkWebhook(undefined, url, params, sig), 'no webhook key');
+    assert.strictEqual(checkWebhook('k1', url, params, undefined), 'no signature');
+    assert.strictEqual(checkWebhook('k1', url, params, 'AAAA'), 'bad signature');
+    assert.strictEqual(checkWebhook('k1', url, params, sig), 'ok');
+  });
+});

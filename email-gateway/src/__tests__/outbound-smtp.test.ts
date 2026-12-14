@@ -521,14 +521,14 @@ describe('SMTP modes', () => {
     assert.match(lastConfirmation().message, /not allowed to send as/);
   });
 
-  it('off (the default) sends a send-as alias through Mandrill as before', async () => {
+  it('off (the default): a send-as alias is refused, never sent through Mandrill (spec 3.7, point 10)', async () => {
     delete process.env.MAIL_SMTP_MODE;
     request(sales());
     await scanInbox(config);
     assert.strictEqual(connections, 0);
-    assert.strictEqual(mandrill.length, 1);
-    assert.strictEqual(mandrill[0].message.from_email, 'sales@acme.example');
-    assert.match(lastConfirmation().subject, /^\[EMAIL-SENT\]/);
+    assert.strictEqual(mandrill.length, 0);
+    assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/);
+    assert.match(lastConfirmation().message, /never sent through Mandrill/);
   });
 
   it('parses MAIL_SMTP_MODE, anything unknown is off', () => {

@@ -111,9 +111,8 @@ export async function saveAttachments(
   return saved;
 }
 
-/** What the activity log may hold: Mandrill keeps today's fields; IMAP never logs a subject or an outside address. */
+/** What the activity log may hold, on both transports: never a subject or an outside address (the sender's domain only). */
 function logFields(email: InboundEmail): Record<string, unknown> {
-  if (email.transport === 'mandrill') return { from: email.from, to: email.alias, subject: cleanHeaderText(email.subject), tenant: email.tenant };
   return { from: domainOf(email.from), to: email.alias, tenant: email.tenant, mailbox: email.mailbox, uid: email.uid };
 }
 
@@ -237,11 +236,11 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
     console.log(`  [SECURITY] ${sanitized.flags.length} injection pattern(s) flagged (trust: ${sanitized.trust.level})`);
     for (const flag of sanitized.flags) {
       // IMAP logs carry no mail text: the category only
-      console.log(imap ? `    - ${flag.category}` : `    - ${flag.category}: "${clip(flag.match, 80)}"`);
+      console.log(`    - ${flag.category}`);
     }
-    logEvent('security', imap ? `Injection patterns flagged in email from ${domainOf(email.from)}` : `Injection patterns flagged in email from ${email.from}`, {
+    logEvent('security', `Injection patterns flagged in email from ${domainOf(email.from)}`, {
       ...logFields(email),
-      securityFlags: sanitized.flags.map((f) => (imap ? f.category : `${f.category}: ${f.match}`)),
+      securityFlags: sanitized.flags.map((f) => f.category),
     });
   } else if (sanitized.trust.level !== 'operator') {
     console.log(`  [SECURITY] Content wrapped (trust: ${sanitized.trust.level})`);
@@ -273,7 +272,7 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
       }
     } catch (err) {
       console.error(`  Failed to save attachments: ${errLine(err)}`);
-      logEvent('error', imap ? `Failed to save attachments (${email.mailbox} UID ${email.uid})` : `Failed to save attachments for ${email.from}`, { error: (err as Error).message });
+      logEvent('error', imap ? `Failed to save attachments (${email.mailbox} UID ${email.uid})` : `Failed to save attachments (from ${domainOf(email.from)})`, { error: (err as Error).message });
     }
   }
 
@@ -309,9 +308,7 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
     console.log(`  AMP message ID: ${result.id || 'unknown'}`);
   }
 
-  logEvent('inbound', imap
-    ? `Email routed via AMP: ${domainOf(email.from)} -> ${target.displayName}`
-    : `Email routed via AMP: ${email.from} -> ${target.displayName}`, {
+  logEvent('inbound', `Email routed via AMP: ${domainOf(email.from)} -> ${target.displayName}`, {
     ...logFields(email),
     ampMessageId: result.id,
     deliveryStatus: result.status,
@@ -420,12 +417,9 @@ export async function deliverMandrillEvent(
       if (key) dedup.release(key);
       out.failed++;
       console.error(`  Failed to forward via AMP: ${errLine(err)}`);
-      logEvent('error', `Failed to forward email from ${email.from}`, {
-        from: email.from,
-        to: email.alias,
-        subject: email.subject,
-        tenant: email.tenant,
-        error: (err as Error).message,
+      logEvent('error', `Failed to forward email from ${domainOf(email.from)}`, {
+        ...logFields(email),
+        error: errLine(err),
       });
     }
   }
