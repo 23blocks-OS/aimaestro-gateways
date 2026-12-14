@@ -72,8 +72,13 @@ function resolveInboxDir(agentAddress: string): string {
 export async function loadConfig(): Promise<GatewayConfig> {
   const maestroUrl = process.env.AMP_MAESTRO_URL || process.env.AIMAESTRO_URL || 'http://127.0.0.1:23000';
 
-  // Auto-bootstrap if no AMP_API_KEY
-  let ampApiKey = process.env.AMP_API_KEY || '';
+  // Load credentials
+  const credentialsPath = process.env.CREDENTIALS_FILE
+    || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
+  const credentials = loadYamlFile(credentialsPath);
+
+  // The gateway's own AMP key: AMP_API_KEY, else `amp.api_key` in the credentials file (spec 3.9); else bootstrap
+  let ampApiKey = process.env.AMP_API_KEY || (typeof credentials?.amp?.api_key === 'string' ? credentials.amp.api_key : '');
   let ampAgentAddress = process.env.AMP_AGENT_ADDRESS || '';
   let ampTenant = process.env.AMP_TENANT || '';
   let ampInboxDir = process.env.AMP_INBOX_DIR || '';
@@ -97,15 +102,16 @@ export async function loadConfig(): Promise<GatewayConfig> {
     ampInboxDir = result.inboxDir;
   }
 
+  // A key from the credentials file comes without the identity bootstrap writes to .env. Without AMP_TENANT every
+  // agent address would be built as <name>@.aimaestro.local and every send-as check would fail: refuse to start.
+  if (!process.env.AMP_API_KEY && !ampTenant) {
+    throw new Error('amp.api_key is in the credentials file but AMP_TENANT is not set: set the gateway\'s AMP identity (AMP_TENANT, AMP_AGENT_ADDRESS) in .env');
+  }
+
   // Resolve inbox dir if not set
   if (!ampInboxDir && ampAgentAddress) {
     ampInboxDir = resolveInboxDir(ampAgentAddress);
   }
-
-  // Load credentials
-  const credentialsPath = process.env.CREDENTIALS_FILE
-    || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
-  const credentials = loadYamlFile(credentialsPath);
 
   // Load routing: one schema (mail-config.ts); a file-scope error refuses to start
   const routing = loadRouting();

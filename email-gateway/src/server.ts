@@ -19,6 +19,7 @@ import { resolveAgents } from './router.js';
 import { deliverInbound, deliverMandrillEvent } from './deliver.js';
 import { fromMandrill } from './inbound-email.js';
 import { startOutboundPoller } from './outbound.js';
+import { smtpMode } from './smtp.js';
 import { loadSecurityConfig, type SecurityConfig, type EmailAuthResult } from './content-security.js';
 import { logEvent } from './api/activity-log.js';
 import { spamSignals, shouldDropSpam, InboundDedupStore } from './inbound-guard.js';
@@ -329,10 +330,10 @@ async function main(): Promise<void> {
   });
 
   // Start outbound poller
-  // Without a Mandrill key a reply would fail and its request file would be deleted unanswered: do not take them
-  const stopPoller = config.mandrill.apiKey
+  // With neither Mandrill nor SMTP there is no way out: leave the requests waiting instead of failing every one
+  const stopPoller = config.mandrill.apiKey || smtpMode() !== 'off'
     ? startOutboundPoller(config)
-    : (console.warn('[OUTBOUND] No Mandrill key: outbound replies are not polled (they wait in the AMP inbox)'), () => {});
+    : (console.warn('[OUTBOUND] No Mandrill key and MAIL_SMTP_MODE=off: outbound replies are not polled (they wait in the AMP inbox)'), () => {});
 
   // Graceful shutdown
   const shutdown = async (signal: string) => {

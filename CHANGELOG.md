@@ -3,6 +3,21 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: outbound from the AMP pending queue)
+
+### email-gateway 0.1.12
+
+- `OUTBOUND_SOURCE=amp-pending` (spec 3.7, open question 11 settled): outbound requests are read from AI Maestro's
+  pending queue for the gateway's AMP identity with the standard AMP pickup (`GET /api/v1/messages/pending`,
+  `POST /api/v1/messages/pending/ack`), for a gateway that runs on its own machine. `files` (the local AMP inbox)
+  stays the default.
+- An id is acknowledged only after its request was sent, queued for a retry or answered. A ledger,
+  `{STATE_DIR}/outbound-processed.json`, makes a redelivered id (crash before the ack, failed ack) an ack without a
+  second send, and answers a request cut off mid-send with `[EMAIL-FAILED]` instead of sending it again.
+- The gateway's AMP key may come from `amp.api_key` in the credentials file (`AMP_API_KEY` still wins); then
+  `AMP_TENANT` is required at start.
+- The outbound poller now also starts when there is no Mandrill key but `MAIL_SMTP_MODE` is not `off`.
+
 ## 2026-12-14 (email: SMTP send-as outbound)
 
 ### email-gateway 0.1.11
