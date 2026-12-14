@@ -173,13 +173,14 @@ export async function readBody(source: Readable, stageDir: string | null, limits
   });
 
   const done = new Promise<void>((resolve, reject) => {
-    parser.once('end', resolve);
-    parser.once('error', reject);
-    source.once('error', (err) => {
+    const fail = (err: Error) => {
       parser.destroy(err);
       for (const e of open) { e.content.destroy(err); e.out?.destroy(); }
       reject(err);
-    });
+    };
+    parser.once('end', resolve);
+    parser.once('error', fail);
+    source.once('error', fail);
   });
   source.pipe(parser);
   try {

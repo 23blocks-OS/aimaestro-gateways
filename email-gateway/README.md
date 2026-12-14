@@ -35,7 +35,11 @@ security, attachment storage, signed `POST /api/v1/route`). Spec: `docs/IMAP-SMT
   line per mail and agent, state only under `STATE_DIR/shadow/`), `live`. In `live` an alias is delivered only for
   UIDs inside one of its mailbox's `live_aliases` entries (per folder; `alias: default` for mail that matched no
   alias); other mail is logged as in shadow and not delivered. The gateway does not rescan mail its cursor has
-  passed: a `live_aliases` entry added later whose `from_uid` is not above that cursor is refused with an alarm.
+  passed: a `live_aliases` entry whose `from_uid` is not above its cursor when the cursor first meets it is refused
+  with an alarm. This holds for a new cursor too (a new group, a seeded start); the one exception is a fresh
+  mailbox's first run started with `MAIL_ALLOW_FIRST_RUN=true`. Accepted entries are bound to the folder's
+  UIDVALIDITY: after a UIDVALIDITY change or a host change they are refused with an alarm, and the operator issues
+  a new entry with a `from_uid` above the new cursor.
   To cut an alias over, give a `from_uid` above the gateway's cursor and keep the old reader running until then.
 - **Read-only**: one TLS connection per poll (certificate checked), folders opened with EXAMINE, every fetch is
   `BODY.PEEK`. The gateway never sets a flag, moves, copies or deletes.

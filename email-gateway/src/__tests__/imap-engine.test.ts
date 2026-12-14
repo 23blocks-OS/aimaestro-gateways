@@ -54,7 +54,7 @@ describe('IMAP engine: cursors', () => {
     assert.match(h.logs.join('\n'), /UIDVALIDITY CHANGED \(7 -> 99\)/);
     assert.strictEqual(h.deliveries.length, 1);
     h.client.folders.INBOX.messages.push({ ...m(1), uid: 51 }, m(52));
-    await h.poll();
+    await h.poll(undefined, { liveOnly: false }); // live entries after a renumbering: tested in 'review fixes'
     assert.deepStrictEqual(h.to(), ['acme-sales<-1', 'acme-sales<-52']);
   });
 
@@ -116,7 +116,7 @@ describe('IMAP engine: cursors', () => {
 
   it('IMAP_SEED_FILE: a new cursor starts at the seed when UIDVALIDITY matches, else first run', async () => {
     const h = engineHarness(acmeRouting(), inbox([m(1), m(2), m(3)]));
-    await h.poll(undefined, { seed: () => ({ uidValidity: 7, lastUid: 1 }) });
+    await h.poll(undefined, { seed: () => ({ uidValidity: 7, lastUid: 1 }), liveOnly: false });
     assert.deepStrictEqual(h.to(), ['acme-sales<-2', 'acme-sales<-3']);
     const g = engineHarness(acmeRouting(), inbox([m(1), m(2), m(3)]));
     await g.poll(undefined, { seed: () => ({ uidValidity: 6, lastUid: 1 }) });
@@ -494,8 +494,8 @@ describe('IMAP engine: review fixes', () => {
     g.client.folders.INBOX.messages.push(m(3, { to: 'support@acme.example' }), m(4, { to: 'quotes@acme.example' }));
     await g.poll();
     assert.deepStrictEqual(g.to(), ['acme-sales<-4']);
-    assert.match(g.logs.join('\n'), /ALARM live_aliases support@acme.example in INBOX from_uid 1 is not above the cursor \(UID 2\)/);
-    assert.deepStrictEqual(g.st.liveRefused, ['INBOX|support@acme.example|1']);
+    assert.match(g.logs.join('\n'), /ALARM live_aliases support@acme.example in INBOX from_uid 1 refused: it is not above the cursor \(UID 2\)/);
+    assert.deepStrictEqual(g.st.liveRefused, ['INBOX|support@acme.example|1|7']);
   });
 
   it('IMAP_SEED_FILE seeds only the first start, never a cursor added later', async () => {
@@ -555,5 +555,78 @@ describe('IMAP engine: review fixes', () => {
     await lifted.poll();
     assert.deepStrictEqual(lifted.deliveries, []);
     assert.match(lifted.logs.join('\n'), /no longer in the mailbox/);
+  });
+});
+
+describe('IMAP engine: live_aliases never go live below a cursor (re-review cases)', () => {
+  const sales = (fromUid: number) => [{ alias: 'sales@acme.example', from_uid: fromUid }];
+  const alarms = (logs: string[]) => logs.filter((l) => l.includes('ALARM live_aliases'));
+
+  it('(a) a group cursor created after the mailbox has state judges its entries against the cursor', async () => {
+    const h = await afterFirstRun(acmeRouting({ live: [] }));
+    for (let u = 1; u <= 5; u++) h.client.folders.INBOX.messages.push(m(u, { to: 'support@acme.example' }));
+    await h.poll(); // support not live: logged only; its cursor passes 1-5
+    const r = acmeRouting({ live: [{ alias: 'support@acme.example', from_uid: 3 }] });
+    const groups = r.imap.mailboxes['acme-desk'].groups;
+    groups.helpdesk = groups.support;
+    delete groups.support;
+    const g = engineHarness(r, h.client.folders, { dir: h.dir });
+    g.client.folders.INBOX.messages.push(m(6, { to: 'support@acme.example' }));
+    await g.poll({ groups: ['helpdesk', 'sales', 'rest'], spam: false });
+    assert.deepStrictEqual(g.deliveries, []);
+    assert.match(alarms(g.logs).join('\n'), /support@acme.example in INBOX from_uid 3 refused: it is not above the cursor \(UID 6\)/);
+    assert.deepStrictEqual(g.st.liveRefused, ['INBOX|support@acme.example|3|7']);
+  });
+
+  it('(b) after a UIDVALIDITY change accepted entries do not carry over: refused with an alarm, a new entry goes live', async () => {
+    const h = await afterFirstRun(acmeRouting({ live: sales(1) }));
+    h.client.folders.INBOX.messages.push(m(1));
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1']);
+    h.client.folders.INBOX = { uidValidity: 8, messages: [] };
+    await h.poll();
+    h.client.folders.INBOX.messages.push(m(2));
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1']);
+    assert.match(alarms(h.logs).join('\n'), /sales@acme.example in INBOX from_uid 1 refused: the folder's UIDs were renumbered/);
+    // Negative control: the operator re-issues the entry above the new cursor
+    const g = engineHarness(acmeRouting({ live: sales(3) }), h.client.folders, { dir: h.dir });
+    g.client.folders.INBOX.messages.push(m(3));
+    await g.poll();
+    assert.deepStrictEqual(g.to(), ['acme-sales<-3']);
+  });
+
+  it('(c) after a host change accepted entries do not carry over: refused with an alarm, a new entry goes live', async () => {
+    const h = await afterFirstRun(acmeRouting({ live: sales(1) }));
+    h.client.folders.INBOX.messages.push(m(1));
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1']);
+    const moved = (live: unknown[]) => { const r = acmeRouting({ live }); r.imap.mailboxes['acme-desk'].host = 'imap2.example.com'; return r; };
+    const g = engineHarness(moved(sales(1)), h.client.folders, { dir: h.dir });
+    await g.poll();
+    g.client.folders.INBOX.messages.push(m(2));
+    await g.poll();
+    assert.deepStrictEqual(g.deliveries, []);
+    assert.match(alarms(g.logs).join('\n'), /sales@acme.example in INBOX from_uid 1 refused: the folder's UIDs were renumbered/);
+    const k = engineHarness(moved(sales(3)), h.client.folders, { dir: h.dir });
+    k.client.folders.INBOX.messages.push(m(3));
+    await k.poll();
+    assert.deepStrictEqual(k.to(), ['acme-sales<-3']);
+  });
+
+  it('(d) a seeded first start refuses an entry at or below the seed; above it goes live', async () => {
+    const mail = () => inbox([1, 2, 3, 4, 5].map((u) => m(u)));
+    const h = engineHarness(acmeRouting({ live: sales(3) }), mail());
+    await h.poll(undefined, { firstRunAllowed: false, seed: () => ({ uidValidity: 7, lastUid: 5 }) });
+    h.client.folders.INBOX.messages.push(m(6));
+    await h.poll();
+    assert.deepStrictEqual(h.deliveries, []);
+    assert.match(alarms(h.logs).join('\n'), /from_uid 3 refused: it is not above the cursor \(UID 5\)/);
+    const g = engineHarness(acmeRouting({ live: sales(6) }), mail());
+    await g.poll(undefined, { firstRunAllowed: false, seed: () => ({ uidValidity: 7, lastUid: 5 }) });
+    g.client.folders.INBOX.messages.push(m(6));
+    await g.poll();
+    assert.deepStrictEqual(g.to(), ['acme-sales<-6']);
+    assert.deepStrictEqual(alarms(g.logs), []);
   });
 });

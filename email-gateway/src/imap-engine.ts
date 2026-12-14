@@ -83,8 +83,9 @@ function mailKey(p: ParsedHeaders | null, mb: string, folder: string, uidValidit
 }
 
 /** What logs and records keep of a Message-ID: the sender wrote it, so only a short hash. */
-function liveKey(l: { folder: string; alias: string; fromUid: number }): string {
-  return `${l.folder}|${l.alias}|${l.fromUid}`;
+/** An entry's from_uid means something only in one UID numbering: the key carries the folder's UIDVALIDITY */
+function liveKey(l: { folder: string; alias: string; fromUid: number }, uidValidity: number): string {
+  return `${l.folder}|${l.alias}|${l.fromUid}|${uidValidity}`;
 }
 
 /** Held records kept per agent; more are not recorded (the mail stays in the mailbox), with an alarm */
@@ -105,6 +106,8 @@ export class MailboxPoll {
   private messageIds = new Map<number, string | null>();
   /** No cursor at all when the poll started (after a host reset): the first-run gate applies */
   private fresh = false;
+  /** The host changed in this poll: live_aliases entries refer to the old server's UIDs */
+  private hostChanged = false;
 
   constructor(private d: EngineDeps) {
     for (const g of d.mb.groups) for (const a of g.aliases) this.groupOf.set(a, g.name);
@@ -126,9 +129,12 @@ export class MailboxPoll {
   async run(due: Due, schedules: Record<string, Schedule>): Promise<void> {
     const { mb, st } = this.d;
     if (st.host !== mb.host) {
+      this.hostChanged = st.host !== null;
       if (st.host !== null) this.d.log(`${this.prefix()}: host changed (${st.host} -> ${mb.host}); cursors reset, first-run rule applies`);
       st.host = mb.host;
       st.cursors = {};
+      // Another server numbers its UIDs anew: no accepted live_aliases entry carries over
+      st.liveAccepted = [];
       this.d.save();
     }
     this.fresh = Object.keys(st.cursors).length === 0;
@@ -182,7 +188,8 @@ export class MailboxPoll {
         if (seed) this.d.log(`${this.prefix()}: ${key} IMAP_SEED_FILE UIDVALIDITY ${seed.uidValidity} does not match the folder's ${info.uidValidity}; first-run rule applies`);
         c = st.cursors[key] = { ...emptyCursor(), folder, uidValidity: info.uidValidity, lastUid: newest };
         this.d.log(`${this.prefix()}: ${key} first run, cursor set to UID ${newest}, nothing announced`);
-        this.acceptLive(folder, key, c, true);
+        // A fresh mailbox past the gate: the operator allowed the first-run skip (MAIL_ALLOW_FIRST_RUN), so its entries start here
+        this.acceptLive(folder, key, c, info.uidValidity, this.hostChanged, this.fresh);
         return finish(c);
       }
     }
@@ -192,10 +199,10 @@ export class MailboxPoll {
       this.d.log(`${this.prefix()}: ${key} UIDVALIDITY CHANGED (${c.uidValidity} -> ${info.uidValidity}): the folder was rebuilt. Cursor moved to UID ${newest}, no replay`);
       count(st, this.d.now(), 'uidvalidity-changed');
       Object.assign(c, { uidValidity: info.uidValidity, lastUid: newest, retries: {} });
-      this.acceptLive(folder, key, c, true);
+      this.acceptLive(folder, key, c, info.uidValidity, true);
       return finish(c);
     }
-    this.acceptLive(folder, key, c, !existed);
+    this.acceptLive(folder, key, c, info.uidValidity, false);
 
     const uids = await this.d.client.uidsAfter(c.lastUid, this.d.batchLimit ?? 200);
     const items = new Map((await this.d.client.fetchHeaders(uids, mb.limits.maxHeaderBytes)).map((i) => [i.uid, i]));
@@ -235,28 +242,31 @@ export class MailboxPoll {
   }
 
   /**
-   * live_aliases entries are taken once, when their cursor first meets them (spec section 8). An entry whose
-   * from_uid is at or below a cursor that already existed would need a rescan of mail the cursor passed; that is
-   * not built, so the entry is refused with an alarm instead of silently missing that mail. A new cursor (first
-   * run, UIDVALIDITY change) accepts every entry: there is no passed mail to miss.
+   * live_aliases entries are taken once, when their cursor first meets them (spec section 8), and only when their
+   * from_uid is above that cursor: mail the cursor already passed is never rescanned, so an entry at or below it is
+   * refused with an alarm instead of silently missing that mail. This holds for a new cursor too (a first run, a
+   * seed, a new group), except on a fresh mailbox's first run that the operator allowed. After a UIDVALIDITY change or a host change every entry of the folder is refused: its
+   * from_uid counts in the old numbering. The operator issues a new entry (a new from_uid) to go live again.
    */
-  private acceptLive(folder: string, key: string, c: CursorState, created: boolean): void {
+  private acceptLive(folder: string, key: string, c: CursorState, uidValidity: number, renumbered: boolean, firstRunSkipAllowed = false): void {
     const { st, mb } = this.d;
     const group = key === SPAM_CURSOR ? null : key.slice(folder.length + 1);
     for (const l of mb.liveAliases) {
       if (l.folder !== folder) continue;
       const g = l.alias === 'default' ? this.defaultGroup : (this.groupOf.get(l.alias) ?? this.defaultGroup);
       if (group !== null && g !== group) continue;
-      const k = liveKey(l);
+      const k = liveKey(l, uidValidity);
       if (st.liveAccepted.includes(k) || st.liveRefused.includes(k)) continue;
-      if (created || Math.max(l.fromUid, 1) > c.lastUid) {
+      if (!renumbered && (firstRunSkipAllowed || Math.max(l.fromUid, 1) > c.lastUid)) {
         st.liveAccepted.push(k);
-      } else {
-        st.liveRefused.push(k);
-        count(st, this.d.now(), 'live-alias-refused');
-        this.d.log(`${this.prefix()}: ALARM live_aliases ${l.alias} in ${folder} from_uid ${l.fromUid} is not above the cursor (UID ${c.lastUid}); ` +
-          'the gateway does not rescan passed mail, so this entry is refused. Use a from_uid above the cursor and keep the old reader running until then');
+        continue;
       }
+      st.liveRefused.push(k);
+      count(st, this.d.now(), 'live-alias-refused');
+      this.d.log(`${this.prefix()}: ALARM live_aliases ${l.alias} in ${folder} from_uid ${l.fromUid} refused: ` + (renumbered
+        ? 'the folder\'s UIDs were renumbered (UIDVALIDITY or host changed); issue a new entry with a from_uid above the cursor'
+        : `it is not above the cursor (UID ${c.lastUid}) and the gateway does not rescan passed mail. Use a from_uid above the cursor ` +
+          '(or IMAP_SEED_FILE at the old reader\'s last UID on a first start) and keep the old reader running until then'));
     }
     this.d.save();
   }
@@ -296,9 +306,9 @@ export class MailboxPoll {
   }
 
   /** Is this alias live on the gateway for this folder and UID? */
-  private isLive(alias: string, folder: string, uid: number): boolean {
+  private isLive(alias: string, folder: string, uid: number, uidValidity: number): boolean {
     return this.d.mb.liveAliases.some((l) => l.alias === alias && l.folder === folder && uid >= l.fromUid && (l.untilUid === null || uid < l.untilUid)
-      && this.d.st.liveAccepted.includes(liveKey(l)));
+      && this.d.st.liveAccepted.includes(liveKey(l, uidValidity)));
   }
 
   private local(agent: string, matchType: RouteResult['matchType']): RouteResult {
@@ -345,12 +355,12 @@ export class MailboxPoll {
     let list = t.list;
     if (this.d.liveOnly) {
       // Not live: one shadow-style line, nothing delivered, nothing recorded
-      for (const x of list.filter((y) => !this.isLive(y.live, folder, item.uid))) {
+      for (const x of list.filter((y) => !this.isLive(y.live, folder, item.uid, info.uidValidity))) {
         this.d.log(`${this.prefix()}: ${folder} group=${group} UID=${item.uid} alias=${x.live} agent=${x.route.agentName} rule=${x.route.matchType} ` +
           `trust=${cls.cls} sender-domain=${domainOf(p.from)} not live: logged, not delivered`);
         count(st, now, `not-live:${x.live}`);
       }
-      list = list.filter((y) => this.isLive(y.live, folder, item.uid));
+      list = list.filter((y) => this.isLive(y.live, folder, item.uid, info.uidValidity));
     }
     const pending = list.filter((x) => st.delivered[`${key}|${x.route.agentAddress}`] === undefined);
     const deliverNow = pending.filter((x) => !this.onHold(x.route));
