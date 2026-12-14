@@ -63,6 +63,9 @@ before it parses the body, and does not start with verification off.
 | Lark | App ID and app secret; the SDK fetches short-lived tenant tokens | Restart for the secret |
 | WhatsApp | Session files on disk after QR login | Re-login |
 
+On the front desk VM, secrets reach the gateway on a settings disk written at boot; rotation is "update the host
+file, restart the VM" (mail spec 3.9).
+
 Proposed: Google Workspace mail over OAuth (XOAUTH2 for IMAP and SMTP) in place of the app password; a
 credential reload signal or endpoint (behind `ADMIN_TOKEN`) so a rotated secret is used without a restart.
 
@@ -73,13 +76,16 @@ Today: each gateway registers with AI Maestro and keeps an AMP API key in its `.
 AI Maestro refuses the signature, the gateway retries **unsigned** (refused too only when
 `AMP_REQUIRE_SIGNATURES=1`). The default URL is plain HTTP on loopback.
 
-Proposed: keep the AMP key and the route signature; make the unsigned retry off by default on the front desk;
+Proposed: keep the AMP key and the route signature; make the unsigned retry off by default on the front desk (the
+mail spec already does this for mail routes in live mode, and turns auto-registration off there);
 add mutual TLS or a short-lived token in place of a long-lived key in `.env` when the gateway and AI Maestro are
 on different machines (the front desk case).
 
 ### 4. Gateway → control plane
 
-Today: nothing. No gateway talks to a control plane yet.
+Today: nothing. No gateway talks to a control plane yet. The mail spec adds the first call: a heartbeat to the
+platform with the company's gateway token as a bearer, the token read from the credentials file on the front desk's
+settings disk.
 
 Proposed: when the front desk's control plane exists, the gateway's token for it is scoped to that gateway and
 company, and can be rotated without a restart.
