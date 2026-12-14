@@ -787,6 +787,15 @@ const rows = [
   ['files: a sender AI Maestro did not verify is refused', 'outbound.ts',
     "if (isEmailReplyMessage(msg) && msg.local?.verification?.state !== 'verified') {", 'if (false) {',
     '__tests__/outbound-smtp.test.ts', 'files intake: a request whose sender'],
+  ['AMP_MAESTRO_URL: plain http outside the local network is refused', 'config.ts',
+    "if (!inside) throw new Error(", "if (false) throw new Error(",
+    '__tests__/config-load.test.ts', 'plain http only inside the local network'],
+  ['AMP_MAESTRO_URL: no credentials, query or fragment', 'config.ts',
+    'if (u.username || u.password || u.search || u.hash) throw', 'if (false) throw',
+    '__tests__/config-load.test.ts', 'plain http only inside the local network'],
+  ['AMP_MAESTRO_URL: checked at load', 'config.ts',
+    "const maestroUrl = checkMaestroUrl(process.env.AMP_MAESTRO_URL", "const maestroUrl = ((x: string) => x)(process.env.AMP_MAESTRO_URL",
+    '__tests__/config-load.test.ts', 'refused at load'],
 ];
 
 let failed = 0;

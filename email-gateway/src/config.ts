@@ -72,7 +72,7 @@ function resolveInboxDir(agentAddress: string): string {
 }
 
 export async function loadConfig(): Promise<GatewayConfig> {
-  const maestroUrl = process.env.AMP_MAESTRO_URL || process.env.AIMAESTRO_URL || 'http://127.0.0.1:23000';
+  const maestroUrl = checkMaestroUrl(process.env.AMP_MAESTRO_URL || process.env.AIMAESTRO_URL || 'http://127.0.0.1:23000');
 
   // Load credentials
   const credentialsPath = process.env.CREDENTIALS_FILE
@@ -252,6 +252,28 @@ export function parseReadOnly(raw: string | undefined): boolean {
   if (v === 'true') return true;
   if (v === '' || v === 'false') return false;
   throw new Error(`SETTINGS_READ_ONLY must be true or false, not "${raw}"`);
+}
+
+/**
+ * The AMP key and every mail go to AI Maestro at this URL: https, or plain http only inside the trusted network
+ * (loopback, private and Tailscale ranges, *.ts.net, *.local, a one-label LAN name). Plain http to anything else
+ * would carry them over the internet in clear, so it stops the start. No credentials, query or fragment.
+ */
+export function checkMaestroUrl(raw: string): string {
+  let u: URL;
+  try { u = new URL(raw); } catch { throw new Error('AMP_MAESTRO_URL is not a URL'); }
+  if (u.username || u.password || u.search || u.hash) throw new Error('AMP_MAESTRO_URL must not carry credentials, a query or a fragment');
+  if (u.protocol === 'https:') return raw;
+  if (u.protocol !== 'http:') throw new Error('AMP_MAESTRO_URL must be https:// (or http:// inside the local network)');
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)?.slice(1).map(Number);
+  const inside = v4
+    ? v4[0] === 127 || v4[0] === 10 || (v4[0] === 172 && v4[1] >= 16 && v4[1] <= 31) || (v4[0] === 192 && v4[1] === 168)
+      || (v4[0] === 100 && v4[1] >= 64 && v4[1] <= 127) || (v4[0] === 169 && v4[1] === 254)
+    : host === '::1' || /^f[cd][0-9a-f]{2}:/.test(host) || /^fe80:/.test(host)
+      || host === 'localhost' || host.endsWith('.ts.net') || host.endsWith('.local') || (!host.includes('.') && !host.includes(':'));
+  if (!inside) throw new Error(`AMP_MAESTRO_URL is plain http to ${host}, outside the local network: use https://`);
+  return raw;
 }
 
 export function getRoutingFilePath(): string {
