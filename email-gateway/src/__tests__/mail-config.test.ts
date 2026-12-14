@@ -260,3 +260,69 @@ describe('routing.yaml schema: per-sender rules (urgent_rules, full_body_senders
     assert.match(parseRouting(f).imap!.mailboxErrors['acme-desk'], /full_body_senders\[0\]/);
   });
 });
+
+describe('routing.yaml schema: timers and heartbeat (spec 3.6, 3.13)', () => {
+  const withTimers = (timers: unknown, heartbeat?: unknown) => {
+    const r = acme();
+    r.imap.timers = timers;
+    if (heartbeat !== undefined) r.imap.heartbeat = heartbeat;
+    return r;
+  };
+  const full = {
+    watchdog: { ack_within: '15m', escalate_to: ['acme-desk', 'acme-ops'], poll_stale_after: 3, cursor_stuck_after: 4 },
+    postmaster_digest: { at: '07:30', to: 'acme-postmaster' },
+    sent_report: { day: 'mon', at: '08:00', to: 'acme-ops' },
+  };
+
+  it('a full timers and heartbeat section is read', () => {
+    const r = parseRouting(withTimers(full, { every: '5m', healthy_poll_within: '15m' }));
+    assert.deepStrictEqual(r.timers, {
+      watchdog: { ackWithinMs: 15 * 60_000, escalateTo: ['acme-desk', 'acme-ops'], pollStaleAfter: 3, cursorStuckAfter: 4 },
+      digest: { atMin: 7 * 60 + 30, to: 'acme-postmaster' },
+      sentReport: { day: 1, atMin: 8 * 60, to: 'acme-ops' },
+    });
+    assert.deepStrictEqual(r.heartbeat, { everyMs: 5 * 60_000, healthyWithinMs: 15 * 60_000 });
+  });
+
+  it('defaults: ack_within 15m, 3 ticks, heartbeat 5m / 15m; no section means no timers', () => {
+    const r = parseRouting(withTimers({ watchdog: { escalate_to: ['acme-ops'] } }, {}));
+    assert.deepStrictEqual(r.timers!.watchdog, { ackWithinMs: 15 * 60_000, escalateTo: ['acme-ops'], pollStaleAfter: 3, cursorStuckAfter: 3 });
+    assert.deepStrictEqual(r.heartbeat, { everyMs: 5 * 60_000, healthyWithinMs: 15 * 60_000 });
+    const none = parseRouting(acme());
+    assert.strictEqual(none.timers, undefined);
+    assert.strictEqual(none.heartbeat, undefined);
+  });
+
+  it('every bad timers or heartbeat value refuses the imap section (IMAP and SMTP stop; the process stays up), with its path', () => {
+    const cases: Array<[unknown, unknown, RegExp]> = [
+      [{ watchdog: { escalate_to: [] } }, undefined, /imap\.timers\.watchdog\.escalate_to is required/],
+      [{ watchdog: {} }, undefined, /imap\.timers\.watchdog\.escalate_to is required/],
+      [{ watchdog: { escalate_to: ['ops'], ack_within: '30s' } }, undefined, /imap\.timers\.watchdog\.ack_within/],
+      [{ watchdog: { escalate_to: ['ops'], poll_stale_after: 0 } }, undefined, /imap\.timers\.watchdog\.poll_stale_after/],
+      [{ watchdog: { escalate_to: ['bad name!'] } }, undefined, /imap\.timers\.watchdog\.escalate_to/],
+      [{ watchdog: { escalate_to: ['ops'], escalate: ['x'] } }, undefined, /imap\.timers\.watchdog: unknown key "escalate"/],
+      [{ postmaster_digest: { at: '25:00', to: 'pm' } }, undefined, /imap\.timers\.postmaster_digest\.at/],
+      [{ postmaster_digest: { at: '24:00', to: 'pm' } }, undefined, /imap\.timers\.postmaster_digest\.at/],
+      [{ postmaster_digest: { at: '07:30' } }, undefined, /imap\.timers\.postmaster_digest\.to must be one agent name/],
+      [{ postmaster_digest: { at: '07:30', to: ['a', 'b'] } }, undefined, /imap\.timers\.postmaster_digest\.to must be one agent name/],
+      [{ sent_report: { day: 'someday', at: '08:00', to: 'ops' } }, undefined, /imap\.timers\.sent_report\.day/],
+      [{ digest: {} }, undefined, /imap\.timers: unknown key "digest"/],
+      ['daily', undefined, /imap\.timers must be a map/],
+      [undefined, { every: '10s' }, /imap\.heartbeat\.every/],
+      [undefined, { healthy_poll_within: 'soon' }, /imap\.heartbeat\.healthy_poll_within/],
+      [undefined, { every: '5m', interval: '5m' }, /imap\.heartbeat: unknown key "interval"/],
+    ];
+    for (const [timers, heartbeat, re] of cases) {
+      const r = acme();
+      if (timers !== undefined) r.imap.timers = timers;
+      if (heartbeat !== undefined) r.imap.heartbeat = heartbeat;
+      const parsed = parseRouting(r);
+      assert.match(parsed.imap!.error ?? '', re, `${JSON.stringify([timers, heartbeat])} should fail with ${re}`);
+      assert.strictEqual(parsed.timers, undefined);
+    }
+  });
+
+  it('a secret-looking key under timers or heartbeat refuses the file', () => {
+    assert.throws(() => parseRouting(withTimers(undefined, { every: '5m', token: 'x' })), /secrets do not belong in the routing file/);
+  });
+});

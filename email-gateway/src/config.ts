@@ -17,7 +17,7 @@ import { parse as parseYaml } from 'yaml';
 import { bootstrapAMP } from './amp-bootstrap.js';
 import { parseSpamDropScore } from './inbound-guard.js';
 import type { GatewayConfig } from './types.js';
-import { ConfigError, parseMailboxCredentials, parseMailMode, parseRouting, requireCredentials, type MailMode, type RoutingConfig } from './mail-config.js';
+import { ConfigError, parseMailboxCredentials, parseMailMode, parsePlatform, parseRouting, requireCredentials, type MailMode, type RoutingConfig } from './mail-config.js';
 
 const __filename_local = fileURLToPath(import.meta.url);
 const __dirname_local = dirname(__filename_local);
@@ -117,7 +117,8 @@ export async function loadConfig(): Promise<GatewayConfig> {
   const routing = loadRouting();
   const imapMode = parseMailMode(process.env.MAIL_IMAP_MODE, 'MAIL_IMAP_MODE');
   const mailboxCredentials = parseMailboxCredentials(credentials?.mailboxes);
-  if (routing.imap && imapMode !== 'off') requireCredentials(routing.imap, mailboxCredentials);
+  // Validated whatever the mode (spec 3.9): a missing credential shows in /health before anyone turns IMAP on
+  if (routing.imap) requireCredentials(routing.imap, mailboxCredentials);
   logImapConfigErrors(routing);
 
   // Mandrill stays required unless the company really runs on IMAP: the transport is on and at
@@ -161,6 +162,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
     adminToken: process.env.ADMIN_TOKEN || '',
     emailBaseDomain: process.env.EMAIL_BASE_DOMAIN || 'example.com',
     spamDropScore: parseSpamDropScore(process.env.EMAIL_SPAM_DROP_SCORE),
+    ...platformSettings(credentials),
   };
 
   // Validate essentials
@@ -180,6 +182,13 @@ export async function loadConfig(): Promise<GatewayConfig> {
   }
 
   return config;
+}
+
+/** The heartbeat settings (spec 3.13). A bad one is logged by key name and keeps the gateway unhealthy; never the token. */
+function platformSettings(credentials: any): { platform: GatewayConfig['platform']; platformError: string | null } {
+  const { platform, error } = parsePlatform(process.env.PLATFORM_URL, process.env.COMPANY_ID, credentials?.platform?.gateway_token);
+  if (error) console.error(`[CONFIG] Heartbeat refused: ${error}. The gateway reports unhealthy and sends no heartbeat`);
+  return { platform, platformError: error };
 }
 
 export function getRoutingFilePath(): string {
@@ -207,7 +216,7 @@ export function loadRouting(path = getRoutingFilePath()): RoutingConfig {
  */
 export function reloadRouting(config: GatewayConfig): void {
   const routing = loadRouting();
-  if (routing.imap && config.imapMode !== 'off') requireCredentials(routing.imap, config.mailboxCredentials);
+  if (routing.imap) requireCredentials(routing.imap, config.mailboxCredentials);
   config.routing = routing;
   logImapConfigErrors(config.routing);
   console.log(`[CONFIG] Routing reloaded: ${Object.keys(config.routing.routes).length} routes, ${Object.keys(config.routing.defaults).length} defaults`);

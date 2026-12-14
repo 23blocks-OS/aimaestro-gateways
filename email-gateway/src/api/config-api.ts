@@ -48,6 +48,8 @@ export function createConfigRouter(
       outbound: {
         pollIntervalMs: config.outbound.pollIntervalMs,
       },
+      // The heartbeat target's state; never the token
+      platform: { configured: !!config.platform, error: config.platformError ?? null },
     });
   });
 
@@ -126,6 +128,7 @@ export function createConfigRouter(
       defaults: routingData.defaults ?? {},
       // A routes change can stop a mailbox (an alias left with no route): say so
       imapErrors: config.routing.imap ? { section: config.routing.imap.error, mailboxes: config.routing.imap.mailboxErrors } : undefined,
+      platformError: config.platformError ?? null,
     });
   });
 

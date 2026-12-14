@@ -3,6 +3,26 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: mail health and the platform heartbeat)
+
+### email-gateway 0.2.2
+
+- `/health` gains a `mail` object (spec 3.13): `healthy` by the six rules of the spec, `reasons`, configuration errors
+  as `{ path, code }`, per mailbox `state`, `lastLoginOkAt`, dead letters, held mail and open conditions, per cursor
+  `lastPollOkAt`, `cursorAgeSeconds`, `pendingUids` and `cursor`, outbound `lastReadOkAt`, `retryBacklog` and
+  `oldestRetrySeconds`, and the last heartbeat. Names and codes only: no alias, address, subject or value.
+- Platform heartbeat: `POST <PLATFORM_URL>/companies/<COMPANY_ID>/gateway-heartbeat`, no body, the gateway token from
+  `platform.gateway_token` as a bearer, every `imap.heartbeat.every` (default 5m), HTTPS only, and only while
+  healthy. A 403 is logged once as a configuration error; the token is never logged.
+- Each mailbox logs in and EXAMINEs at least every 5 minutes when no group is due (outside business hours), so a
+  broken login shows. The IMAP state keeps the last good login and, per cursor, the highest UID seen and when the
+  cursor last moved. SMTP retries keep the time of their first attempt.
+- `imap.timers` and `imap.heartbeat` are validated (a bad value refuses the imap section; the process stays up);
+  `PLATFORM_URL`, `COMPANY_ID` and the gateway token are checked at start (a bad one runs the gateway unhealthy, so
+  no beat goes out; `/api/config` shows the error by key name).
+- Mailbox credentials are checked whatever `MAIL_IMAP_MODE` is (spec 3.9): a missing credential shows in `/health`
+  with IMAP off too.
+
 ## 2026-12-14 (email: per-sender rules and a recipient allow-list)
 
 ### email-gateway 0.2.1

@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig, reloadRouting } from '../config.js';
-import { tmpDir } from './helpers.js';
+import { tmpDir, captureConsole } from './helpers.js';
 
 const ROUTING = `defaults:
   acme: { agent: acme-desk }
@@ -62,14 +62,16 @@ describe('loadConfig: Mandrill section', () => {
 });
 
 describe('loadConfig: credentials and mode', () => {
-  it('a missing credential stops the mailbox only when IMAP is on', async () => {
+  it('a missing credential stops the mailbox, and is reported with IMAP off too (spec 3.9: validated whatever the mode)', async () => {
     files(ROUTING, CREDS_MANDRILL, 'live');
     const on = await loadConfig();
     assert.deepStrictEqual(on.routing.imap!.mailboxes, []);
     assert.match(on.routing.imap!.mailboxErrors['acme-desk'], /credential "acme-desk"/);
     files(ROUTING, CREDS_MANDRILL, 'off');
     const off = await loadConfig();
-    assert.deepStrictEqual(off.routing.imap!.mailboxErrors, {});
+    assert.match(off.routing.imap!.mailboxErrors['acme-desk'], /credential "acme-desk"/);
+    files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'off');
+    assert.deepStrictEqual((await loadConfig()).routing.imap!.mailboxErrors, {});
   });
   it('a bad MAIL_IMAP_MODE refuses to start', async () => {
     files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'on');
@@ -102,5 +104,41 @@ describe('reloadRouting', () => {
     fs.writeFileSync(path.join(dir, 'routing.yaml'), ROUTING.replace('credential: acme-desk', 'credential: other'));
     reloadRouting(c);
     assert.match(c.routing.imap!.mailboxErrors['acme-desk'], /credential "other"/);
+  });
+});
+
+describe('loadConfig: a bad timers value', () => {
+  it('stops IMAP and SMTP, not the process: Mandrill keeps running and /health can show the path', async () => {
+    files(ROUTING + '  timers:\n    postmaster_digest: { at: "25:00", to: acme-postmaster }\n', CREDS_MANDRILL + CREDS_MAILBOX, 'live');
+    const c = await loadConfig();
+    assert.match(c.routing.imap!.error!, /imap\.timers\.postmaster_digest\.at/);
+    assert.strictEqual(c.mandrill.apiKey, 'md-test');
+  });
+});
+
+describe('loadConfig: platform heartbeat settings', () => {
+  const TOKEN_CREDS = CREDS_MANDRILL + 'platform:\n  gateway_token: CANARY-TOKEN-77\n';
+  it('PLATFORM_URL, COMPANY_ID and platform.gateway_token make the heartbeat target', async () => {
+    files(ROUTING, TOKEN_CREDS, 'off');
+    Object.assign(process.env, { PLATFORM_URL: 'https://platform.example/internal/v1', COMPANY_ID: 'acme-co' });
+    const c = await loadConfig();
+    assert.deepStrictEqual(c.platform, { url: 'https://platform.example/internal/v1', companyId: 'acme-co', token: 'CANARY-TOKEN-77' });
+    assert.strictEqual(c.platformError, null);
+  });
+  it('a bad setting starts the gateway unhealthy (no heartbeat), logged by key name without the token', async () => {
+    files(ROUTING, TOKEN_CREDS, 'off');
+    Object.assign(process.env, { PLATFORM_URL: 'http://platform.example', COMPANY_ID: 'acme-co' });
+    const { result: c, out } = await captureConsole(() => loadConfig());
+    assert.strictEqual(c.platform, null);
+    assert.match(c.platformError!, /^PLATFORM_URL: must be https/);
+    assert.match(out, /Heartbeat refused: PLATFORM_URL/);
+    assert.ok(!out.includes('CANARY-TOKEN-77'));
+  });
+  it('no PLATFORM_URL: no heartbeat', async () => {
+    files(ROUTING, TOKEN_CREDS, 'off');
+    delete process.env.PLATFORM_URL;
+    const c = await loadConfig();
+    assert.strictEqual(c.platform, null);
+    assert.strictEqual(c.platformError, null);
   });
 });
