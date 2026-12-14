@@ -3,6 +3,25 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: one mail config schema, one inbound shape)
+
+### email-gateway 0.1.10
+
+- `routing.yaml` has one validated schema (`src/mail-config.ts`) for routes, tenant defaults and the new `imap`
+  section (time zone, business hours, schedules, hold list, mailboxes with groups, spam folder, alerts, size caps).
+  Errors stop only what they touch: the file (a secret key, a bad route), the `imap` section, or one mailbox.
+- Routes can copy one alias to several agents (`agents: [a, b]`) and send one sender to another agent
+  (`from_rules`). Aliases match exactly, case-insensitive, never by substring. `urgent: true` sends priority high.
+- Inbound mail is one `InboundEmail` record (`src/inbound-email.ts`) delivered by `src/deliver.ts`, so content
+  security, attachments and the AMP payload are shared by Mandrill and the IMAP transport (next change). The payload
+  gains `context.channel.transport`, `context.email.alias` and `context.email.deliveryId`; nothing else changes for
+  Mandrill. A Mandrill event copied to several agents is deduped per agent, so a retry reaches only the ones that failed.
+- `PATCH /api/config/routing` keeps every other section of the file and refuses an invalid change (400) before writing.
+- Unknown keys (typos) and secret-like keys anywhere in `routing.yaml` are refused; agent names must be AMP names.
+- The credentials file takes a `mailboxes` section. `mandrill` may be left out only when IMAP is on and a mailbox is
+  valid; then the outbound poller does not run (a reply is never deleted unanswered).
+- The management UI keeps a route's other fields on edit and shows copy and sender-rule routes read-only.
+
 ## 2026-12-14 (AMP notify gateway)
 
 ### amp-notify-gateway 0.1.0 (new)

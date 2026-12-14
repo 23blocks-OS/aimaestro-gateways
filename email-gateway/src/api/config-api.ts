@@ -8,7 +8,8 @@ import { Router, Request, Response } from 'express';
 import { readFile, writeFile } from 'fs/promises';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { stringify as yamlStringify } from 'yaml';
+import { parse as yamlParse, parseDocument } from 'yaml';
+import { ConfigError, parseRouting } from '../mail-config.js';
 import type { GatewayConfig } from '../types.js';
 import { reloadRouting, getRoutingFilePath } from '../config.js';
 import type { SecurityConfig } from '../content-security.js';
@@ -64,9 +65,11 @@ export function createConfigRouter(
       emailIndexStatus.lastError = err.message || 'Connection failed';
     }
 
+    // The file's own form (agent or agents, from_rules, ...), so the UI writes back what it read
+    const raw = await readRoutingFile().catch(() => ({} as Record<string, any>));
     res.json({
-      routes: config.routing.routes,
-      defaults: config.routing.defaults,
+      routes: raw.routes ?? {},
+      defaults: raw.defaults ?? {},
       emailIndex: emailIndexStatus,
     });
   });
@@ -79,27 +82,50 @@ export function createConfigRouter(
     const config = getConfig();
     const { routes, defaults } = req.body;
 
-    const newRoutes = routes !== undefined ? routes : config.routing.routes;
-    const newDefaults = defaults !== undefined ? defaults : config.routing.defaults;
-
-    const routingData: Record<string, unknown> = {};
-    if (Object.keys(newRoutes).length > 0) {
-      routingData.routes = newRoutes;
-    }
-    if (Object.keys(newDefaults).length > 0) {
-      routingData.defaults = newDefaults;
-    }
-
+    // Only routes and defaults change; every other section of the file (imap, ...) is kept
     const routingPath = getRoutingFilePath();
-    const yamlContent = yamlStringify(routingData, { indent: 2 });
-    await writeFile(routingPath, yamlContent, 'utf-8');
+    let routingData: Record<string, any>;
+    try {
+      routingData = await readRoutingFile();
+    } catch {
+      return res.status(500).json({ error: 'routing file unreadable' });
+    }
+    if (routes !== undefined) routingData.routes = routes;
+    if (defaults !== undefined) routingData.defaults = defaults;
+    for (const k of ['routes', 'defaults']) {
+      const v = routingData[k];
+      if (v && typeof v === 'object' && Object.keys(v).length === 0) delete routingData[k];
+    }
 
-    reloadRouting(config);
+    // Refuse what the loader would refuse, before the file is written
+    try {
+      parseRouting(routingData);
+    } catch (err) {
+      if (err instanceof ConfigError) return res.status(400).json({ error: err.message });
+      throw err;
+    }
+
+    // Edit the parsed document, so comments and the rest of the hand-written file survive
+    const doc = parseDocument(await readFile(routingPath, 'utf-8').catch(() => ''));
+    if (!doc.contents) doc.contents = doc.createNode({}) as any;
+    for (const k of ['routes', 'defaults'] as const) {
+      if (routingData[k] === undefined) doc.delete(k);
+      else doc.set(k, doc.createNode(routingData[k]));
+    }
+    await writeFile(routingPath, doc.toString({ indent: 2 }), 'utf-8');
+
+    try {
+      reloadRouting(config);
+    } catch (err) {
+      return res.status(500).json({ error: `saved, but the reload failed: ${(err as Error).message}` });
+    }
 
     res.json({
       ok: true,
-      routes: config.routing.routes,
-      defaults: config.routing.defaults,
+      routes: routingData.routes ?? {},
+      defaults: routingData.defaults ?? {},
+      // A routes change can stop a mailbox (an alias left with no route): say so
+      imapErrors: config.routing.imap ? { section: config.routing.imap.error, mailboxes: config.routing.imap.mailboxErrors } : undefined,
     });
   });
 
@@ -165,6 +191,15 @@ export function createConfigRouter(
   });
 
   return router;
+}
+
+async function readRoutingFile(): Promise<Record<string, any>> {
+  try {
+    return (yamlParse(await readFile(getRoutingFilePath(), 'utf-8')) as Record<string, any>) ?? {};
+  } catch (err: any) {
+    if (err.code === 'ENOENT') return {};
+    throw err;
+  }
 }
 
 let cachedMandrillReachable: boolean | null = null;

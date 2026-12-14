@@ -16,7 +16,8 @@ import dotenv from 'dotenv';
 import { parse as parseYaml } from 'yaml';
 import { bootstrapAMP } from './amp-bootstrap.js';
 import { parseSpamDropScore } from './inbound-guard.js';
-import type { GatewayConfig, RouteTarget } from './types.js';
+import type { GatewayConfig } from './types.js';
+import { ConfigError, parseMailboxCredentials, parseMailMode, parseRouting, requireCredentials, type MailMode, type RoutingConfig } from './mail-config.js';
 
 const __filename_local = fileURLToPath(import.meta.url);
 const __dirname_local = dirname(__filename_local);
@@ -106,33 +107,22 @@ export async function loadConfig(): Promise<GatewayConfig> {
     || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
   const credentials = loadYamlFile(credentialsPath);
 
-  if (!credentials?.mandrill) {
-    throw new Error(`Missing mandrill section in credentials file: ${credentialsPath}`);
-  }
+  // Load routing: one schema (mail-config.ts); a file-scope error refuses to start
+  const routing = loadRouting();
+  const imapMode = parseMailMode(process.env.MAIL_IMAP_MODE, 'MAIL_IMAP_MODE');
+  const mailboxCredentials = parseMailboxCredentials(credentials?.mailboxes);
+  if (routing.imap && imapMode !== 'off') requireCredentials(routing.imap, mailboxCredentials);
+  logImapConfigErrors(routing);
 
-  // Load routing
-  const routingPath = getRoutingFilePath();
-  const routingData = loadYamlFile(routingPath);
+  // Mandrill stays required unless the company really runs on IMAP: the transport is on and at
+  // least one mailbox starts. Otherwise the gateway would start with no inbound path at all.
+  if (!credentials?.mandrill && !imapCarriesInbound(routing, imapMode)) {
+    throw new Error(`Missing mandrill section in credentials file: ${credentialsPath} (it may be left out only when MAIL_IMAP_MODE is shadow or live and at least one IMAP mailbox is valid)`);
+  }
+  const mandrill = credentials?.mandrill ?? {};
 
   // Build webhook keys from credentials
-  const webhookKeys: Record<string, string> = credentials.mandrill.webhook_keys || {};
-
-  // Build routing tables
-  const routes: Record<string, RouteTarget> = {};
-  const defaults: Record<string, RouteTarget> = {};
-
-  if (routingData?.routes) {
-    for (const [email, target] of Object.entries(routingData.routes)) {
-      const t = target as any;
-      routes[email] = { agent: t.agent };
-    }
-  }
-  if (routingData?.defaults) {
-    for (const [tenant, target] of Object.entries(routingData.defaults)) {
-      const t = target as any;
-      defaults[tenant] = { agent: t.agent };
-    }
-  }
+  const webhookKeys: Record<string, string> = mandrill.webhook_keys || {};
 
   const defaultAgent = process.env.AMP_DEFAULT_AGENT || `pas-lola@${ampTenant}.aimaestro.local`;
 
@@ -148,13 +138,13 @@ export async function loadConfig(): Promise<GatewayConfig> {
       inboxDir: ampInboxDir,
     },
     mandrill: {
-      apiKey: credentials.mandrill.api_key,
+      apiKey: mandrill.api_key || '',
       webhookKeys,
     },
-    routing: {
-      routes,
-      defaults,
-    },
+    routing,
+    imapMode,
+    stateDir: process.env.STATE_DIR || './data',
+    mailboxCredentials,
     outbound: {
       pollIntervalMs: parseInt(process.env.OUTBOUND_POLL_INTERVAL_MS || '30000', 10),
     },
@@ -167,10 +157,12 @@ export async function loadConfig(): Promise<GatewayConfig> {
   };
 
   // Validate essentials
-  if (!config.mandrill.apiKey) {
+  if (credentials?.mandrill && !config.mandrill.apiKey) {
     throw new Error('Missing mandrill.api_key in credentials');
   }
-  if (Object.keys(config.mandrill.webhookKeys).length === 0) {
+  if (!credentials?.mandrill) {
+    console.warn('[CONFIG] No mandrill section: the Mandrill webhook and Mandrill sends are off');
+  } else if (Object.keys(config.mandrill.webhookKeys).length === 0) {
     console.warn('[CONFIG] No webhook keys loaded - signature verification will fail');
   }
   if (process.env.EMAIL_SPAM_DROP_SCORE?.trim() && config.spamDropScore === null) {
@@ -187,28 +179,38 @@ export function getRoutingFilePath(): string {
   return process.env.ROUTING_FILE || resolve(__dirname_local, '..', 'routing.yaml');
 }
 
+/** IMAP is on and has at least one mailbox that will start. */
+export function imapCarriesInbound(routing: RoutingConfig, mode: MailMode): boolean {
+  return mode !== 'off' && !!routing.imap && !routing.imap.error && routing.imap.mailboxes.length > 0;
+}
+
+/** Read and validate routing.yaml. Throws on a file-scope error (see mail-config.ts). */
+export function loadRouting(path = getRoutingFilePath()): RoutingConfig {
+  try {
+    return parseRouting(loadYamlFile(path));
+  } catch (err) {
+    if (err instanceof ConfigError) throw new ConfigError(`${path}: ${err.message}`);
+    throw err;
+  }
+}
+
+/**
+ * Reload routing.yaml into the running config. An invalid file is refused and the routing in
+ * use is kept (the error is thrown to the caller).
+ */
 export function reloadRouting(config: GatewayConfig): void {
-  const routingPath = getRoutingFilePath();
-  const routingData = loadYamlFile(routingPath);
+  const routing = loadRouting();
+  if (routing.imap && config.imapMode !== 'off') requireCredentials(routing.imap, config.mailboxCredentials);
+  config.routing = routing;
+  logImapConfigErrors(config.routing);
+  console.log(`[CONFIG] Routing reloaded: ${Object.keys(config.routing.routes).length} routes, ${Object.keys(config.routing.defaults).length} defaults`);
+}
 
-  const routes: Record<string, RouteTarget> = {};
-  const defaults: Record<string, RouteTarget> = {};
-
-  if (routingData?.routes) {
-    for (const [email, target] of Object.entries(routingData.routes)) {
-      const t = target as any;
-      routes[email] = { agent: t.agent };
-    }
+/** One clear line per mailbox that will not start, and for an imap section that is refused whole. */
+export function logImapConfigErrors(routing: RoutingConfig): void {
+  if (!routing.imap) return;
+  if (routing.imap.error) console.error(`[CONFIG] IMAP refused: ${routing.imap.error}`);
+  for (const [name, why] of Object.entries(routing.imap.mailboxErrors)) {
+    console.error(`[CONFIG] Mailbox ${name} will not start: ${why}`);
   }
-  if (routingData?.defaults) {
-    for (const [tenant, target] of Object.entries(routingData.defaults)) {
-      const t = target as any;
-      defaults[tenant] = { agent: t.agent };
-    }
-  }
-
-  config.routing.routes = routes;
-  config.routing.defaults = defaults;
-
-  console.log(`[CONFIG] Routing reloaded: ${Object.keys(routes).length} routes, ${Object.keys(defaults).length} defaults`);
 }

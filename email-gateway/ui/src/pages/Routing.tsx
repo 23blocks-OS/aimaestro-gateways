@@ -7,9 +7,17 @@ import StatusBadge from '../components/StatusBadge'
 import { Route, Plus, Trash2, Pencil, Database } from 'lucide-react'
 
 interface RouteTarget {
-  agent: string
-  host: string
+  agent?: string
+  host?: string
+  /** A copy to each agent (set in routing.yaml) */
+  agents?: string[]
+  /** Sender rules (set in routing.yaml) */
+  from_rules?: unknown[]
+  urgent?: boolean
 }
+
+/** Routes with copies or sender rules are edited in routing.yaml: this form has one agent only */
+const fileOnly = (t: RouteTarget) => !!t.agents || !!t.from_rules
 
 interface RoutingConfig {
   routes: Record<string, RouteTarget>
@@ -96,7 +104,9 @@ export default function Routing() {
       if (modalMode === 'edit-route' && form.originalKey && form.originalKey !== form.key) {
         delete routes[form.originalKey]
       }
-      routes[form.key] = { agent: form.agent, host: form.host }
+      // Keep what this form does not show (urgent, ...)
+      const existing = form.originalKey ? config.routes[form.originalKey] : undefined
+      routes[form.key] = { ...existing, agent: form.agent, host: form.host }
       saveRoutes(routes)
     } else if (modalMode === 'add-default' || modalMode === 'edit-default') {
       const defaults = { ...config.defaults }
@@ -153,7 +163,12 @@ export default function Routing() {
     {
       key: 'agent',
       header: 'Agent',
-      render: (r) => <span className="text-xs">{r.agent}</span>,
+      render: (r) => (
+        <span className="text-xs">
+          {r.agent ?? (r.agents ?? []).join(', ')}
+          {r.from_rules ? <span className="text-gray-500"> + sender rules</span> : null}
+        </span>
+      ),
     },
     {
       key: 'host',
@@ -166,16 +181,20 @@ export default function Routing() {
       className: 'w-20 text-right',
       render: (r) => (
         <div className="flex items-center justify-end gap-1">
-          <button
-            onClick={(e) => {
-              e.stopPropagation()
-              setForm({ key: r.email, agent: r.agent, host: r.host, originalKey: r.email })
-              setModalMode('edit-route')
-            }}
-            className="p-1 text-gray-500 hover:text-gray-300"
-          >
-            <Pencil size={13} />
-          </button>
+          {fileOnly(r) ? (
+            <span className="text-xs text-gray-500" title="Copies and sender rules are edited in routing.yaml">file</span>
+          ) : (
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                setForm({ key: r.email, agent: r.agent ?? '', host: r.host ?? '', originalKey: r.email })
+                setModalMode('edit-route')
+              }}
+              className="p-1 text-gray-500 hover:text-gray-300"
+            >
+              <Pencil size={13} />
+            </button>
+          )}
           <button
             onClick={(e) => {
               e.stopPropagation()
@@ -215,7 +234,7 @@ export default function Routing() {
           <button
             onClick={(e) => {
               e.stopPropagation()
-              setForm({ key: r.tenant, agent: r.agent, host: r.host, originalKey: r.tenant })
+              setForm({ key: r.tenant, agent: r.agent ?? '', host: r.host ?? '', originalKey: r.tenant })
               setModalMode('edit-default')
             }}
             className="p-1 text-gray-500 hover:text-gray-300"

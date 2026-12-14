@@ -1,0 +1,81 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import type { Server } from 'node:http';
+import express from 'express';
+import { parse as yamlParse } from 'yaml';
+import { createConfigRouter } from '../api/config-api.js';
+import { testConfig, tmpDir } from './helpers.js';
+
+const file = path.join(tmpDir(), 'routing.yaml');
+const original = `# Acme routing: keep this comment
+routes:
+  "sales@acme.example":
+    agent: acme-sales
+  "security@acme.example":
+    agents: [acme-security, acme-counsel]
+defaults:
+  acme:
+    agent: acme-desk
+imap:
+  timezone: UTC
+  schedules:
+    every-5: { every: 5m }
+  mailboxes:
+    acme-desk:
+      tenant: acme
+      host: imap.example.com
+      credential: acme-desk
+      authserv_id: mx.example.com
+      groups:
+        all: { schedule: every-5, default: true, aliases: [sales@acme.example] }
+`;
+
+let server: Server;
+let url: string;
+before(async () => {
+  process.env.ROUTING_FILE = file;
+  fs.writeFileSync(file, original);
+  const config = testConfig(yamlParse(original));
+  const app = express();
+  app.use(express.json());
+  app.use('/api/config', createConfigRouter(() => config, () => ({ operatorEmails: [] }), () => {}, 'admin'));
+  await new Promise<void>((r) => { server = app.listen(0, '127.0.0.1', () => r()); });
+  url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/config/routing`;
+});
+after(() => { server.close(); delete process.env.ROUTING_FILE; });
+
+const patch = (body: unknown) => fetch(url, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+describe('PATCH /api/config/routing', () => {
+  it('changing routes from the UI keeps the imap section and the copy list', async () => {
+    const got = await (await fetch(url)).json() as any;
+    // The UI reads the file's own form and writes it back with one route added
+    assert.deepStrictEqual(got.routes['security@acme.example'], { agents: ['acme-security', 'acme-counsel'] });
+    const res = await patch({ routes: { ...got.routes, 'jobs@acme.example': { agent: 'acme-hr', host: 'localhost' } } });
+    assert.strictEqual(res.status, 200);
+    const written = yamlParse(fs.readFileSync(file, 'utf8'));
+    assert.ok(written.imap?.mailboxes?.['acme-desk'], 'imap section kept');
+    assert.deepStrictEqual(written.routes['security@acme.example'], { agents: ['acme-security', 'acme-counsel'] });
+    assert.strictEqual(written.routes['jobs@acme.example'].agent, 'acme-hr');
+    assert.match(fs.readFileSync(file, 'utf8'), /# Acme routing: keep this comment/);
+  });
+
+  it('a routes change that stops a mailbox says so', async () => {
+    // Drop the route and the tenant default the mailbox's alias needs
+    const res = await patch({ routes: { 'jobs@acme.example': { agent: 'acme-hr' } }, defaults: {} });
+    assert.strictEqual(res.status, 200);
+    const body = await res.json() as any;
+    assert.match(body.imapErrors.mailboxes['acme-desk'], /alias sales@acme.example has no route/);
+  });
+
+  it('an invalid route is refused before the file is written', async () => {
+    const before = fs.readFileSync(file, 'utf8');
+    const res = await patch({ routes: { 'x@acme.example': { agent: 'a', agents: ['b'] } } });
+    assert.strictEqual(res.status, 400);
+    assert.match(((await res.json()) as any).error, /not both/);
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+  });
+});

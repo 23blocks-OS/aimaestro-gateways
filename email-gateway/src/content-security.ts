@@ -233,7 +233,9 @@ export function sanitizeEmail(
     html?: string;
   },
   securityConfig: SecurityConfig,
-  authResult?: EmailAuthResult
+  authResult?: EmailAuthResult,
+  /** Trust already decided by the transport (IMAP: the receiving server's Authentication-Results) */
+  trustOverride?: TrustResult,
 ): {
   trust: TrustResult;
   subject: string;
@@ -241,7 +243,7 @@ export function sanitizeEmail(
   htmlBody: string | null;
   flags: InjectionFlag[];
 } {
-  const trust = resolveTrust(msg.from_email, securityConfig, authResult);
+  const trust = trustOverride ?? resolveTrust(msg.from_email, securityConfig, authResult);
 
   if (trust.level === 'operator') {
     return {

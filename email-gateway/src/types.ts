@@ -2,6 +2,8 @@
  * Email Gateway - Type Definitions (AMP Protocol)
  */
 
+import type { RoutingConfig, MailMode, MailboxCredential } from './mail-config.js';
+
 // ---------------------------------------------------------------------------
 // AMP Protocol Types
 // ---------------------------------------------------------------------------
@@ -72,10 +74,13 @@ export interface GatewayConfig {
     apiKey: string;
     webhookKeys: Record<string, string>;
   };
-  routing: {
-    routes: Record<string, RouteTarget>;
-    defaults: Record<string, RouteTarget>;
-  };
+  routing: RoutingConfig;
+  /** IMAP inbound transport mode (MAIL_IMAP_MODE) */
+  imapMode: MailMode;
+  /** Where IMAP state lives (STATE_DIR) */
+  stateDir: string;
+  /** Mailbox credentials by credential name; never served by the API */
+  mailboxCredentials: Record<string, MailboxCredential>;
   outbound: {
     pollIntervalMs: number;
   };
@@ -88,6 +93,4 @@ export interface GatewayConfig {
   spamDropScore: number | null;
 }
 
-export interface RouteTarget {
-  agent: string;
-}
+

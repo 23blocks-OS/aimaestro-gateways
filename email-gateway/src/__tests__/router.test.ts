@@ -1,0 +1,81 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert';
+import { resolveAgents, senderMatches } from '../router.js';
+import { fakeMaestro, testConfig } from './helpers.js';
+
+// One fake AI Maestro for the file: the router caches the email index for a minute.
+let maestro: Awaited<ReturnType<typeof fakeMaestro>>;
+before(async () => {
+  maestro = await fakeMaestro({ index: {
+    'hello@acme.example': { agentId: '1', agentName: 'acme-hello', displayName: 'Hello', primary: true },
+    'security@acme.example': { agentId: '2', agentName: 'acme-indexed', displayName: 'Indexed', primary: true },
+    'dev@acme.example': { agentId: '3', agentName: 'acme-indexed', displayName: 'Indexed', primary: true },
+  } });
+});
+after(async () => { await maestro.close(); });
+
+const routing = {
+  routes: {
+    'sales@acme.example': { agent: 'acme-sales' },
+    'support@acme.example': { agent: 'acme-support', urgent: true },
+    'security@acme.example': { agents: ['acme-security', 'acme-counsel'] },
+    'dev@acme.example': { agent: 'acme-dev', from_rules: [{ from: 'noreply@ci.example', agent: 'acme-ci' }, { from: '@builds.example', agents: ['acme-ci', 'acme-ops'] }] },
+  },
+  defaults: { acme: { agent: 'acme-desk' } },
+};
+const cfg = () => testConfig(routing, { amp: { ...testConfig({}).amp, maestroUrl: maestro.url } });
+const names = (r: { agentName: string }[]) => r.map((x) => x.agentName);
+
+describe('resolveAgents', () => {
+  it('one alias, one agent, addressed <agent>@<org>.aimaestro.local', async () => {
+    const r = await resolveAgents('sales@acme.example', 'someone@outside.example', 'acme', cfg());
+    assert.deepStrictEqual(r.map((x) => x.agentAddress), ['acme-sales@acme.aimaestro.local']);
+    assert.strictEqual(r[0].matchType, 'exact');
+  });
+  it('one alias copied to two agents', async () => {
+    const r = await resolveAgents('security@acme.example', 'someone@outside.example', 'acme', cfg());
+    assert.deepStrictEqual(names(r), ['acme-security', 'acme-counsel']);
+  });
+  it('an explicit copy list or a matching sender rule wins over the email index; otherwise the index decides', async () => {
+    assert.deepStrictEqual(names(await resolveAgents('security@acme.example', 'a@b.example', 'acme', cfg())), ['acme-security', 'acme-counsel']);
+    assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'noreply@ci.example', 'acme', cfg())), ['acme-ci']);
+    assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'someone@else.example', 'acme', cfg())), ['acme-indexed']);
+  });
+  it('a sender rule sends one sender to a different agent than the alias owner', async () => {
+    assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'noreply@ci.example', 'acme', cfg())), ['acme-ci']);
+    assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'NoReply@CI.example', 'acme', cfg())), ['acme-ci']);
+    assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'bot@builds.example', 'acme', cfg())), ['acme-ci', 'acme-ops']);
+  });
+  it('negative control: other senders, look-alikes and subdomains get the normal lookup (here the index)', async () => {
+    for (const from of ['someone@ci.example', 'noreply@ci.example.evil', 'xnoreply@ci.example', 'bot@x.builds.example', '']) {
+      assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', from, 'acme', cfg())), ['acme-indexed'], from);
+    }
+  });
+  it('urgent comes from the route', async () => {
+    assert.strictEqual((await resolveAgents('support@acme.example', 'a@b.example', 'acme', cfg()))[0].urgent, true);
+    assert.strictEqual((await resolveAgents('sales@acme.example', 'a@b.example', 'acme', cfg()))[0].urgent, false);
+  });
+  it('the email index first, then the tenant default; nothing for an unknown tenant', async () => {
+    assert.deepStrictEqual(names(await resolveAgents('hello@acme.example', 'a@b.example', 'acme', cfg())), ['acme-hello']);
+    const fallback = await resolveAgents('nobody@acme.example', 'a@b.example', 'acme', cfg());
+    assert.deepStrictEqual(names(fallback), ['acme-desk']);
+    assert.strictEqual(fallback[0].matchType, 'default');
+    assert.deepStrictEqual(await resolveAgents('nobody@acme.example', 'a@b.example', 'other', cfg()), []);
+  });
+  it('the alias is matched exactly (case-insensitive), never by substring', async () => {
+    assert.deepStrictEqual(names(await resolveAgents('SALES@Acme.Example', 'a@b.example', 'acme', cfg())), ['acme-sales']);
+    for (const alias of ['presales@acme.example', 'sales@acme.example.evil', 'sales@acme.exampl']) {
+      assert.deepStrictEqual(names(await resolveAgents(alias, 'a@b.example', 'acme', cfg())), ['acme-desk'], alias);
+    }
+  });
+});
+
+describe('senderMatches', () => {
+  it('exact address, or @domain for exactly that domain', () => {
+    assert.strictEqual(senderMatches('a@x.example', 'a@x.example'), true);
+    assert.strictEqual(senderMatches('a@x.example', '@x.example'), true);
+    assert.strictEqual(senderMatches('a@y.x.example', '@x.example'), false);
+    assert.strictEqual(senderMatches('a@b@x.example', '@x.example'), false);
+    assert.strictEqual(senderMatches('', '@x.example'), false);
+  });
+});
