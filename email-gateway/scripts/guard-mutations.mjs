@@ -778,6 +778,15 @@ const rows = [
   ['AMP: a set key file must be usable in every mode', 'config.ts',
     'if (config.amp.signingKeyFile && !hasSigningKey(config.amp)) {', 'if (false) {',
     '__tests__/config-load.test.ts', 'stops the start in every mode'],
+  ['pending: a sender AI Maestro did not verify is refused', 'outbound.ts',
+    "isEmailReplyMessage(msg) && m.verification?.state !== 'verified') {", "isEmailReplyMessage(msg) && false) {",
+    '__tests__/outbound-pending.test.ts', 'did not verify is never sent'],
+  ['pending: a request older than 24 hours is not sent', 'outbound.ts',
+    'pendingAgeMs(m, now) > PENDING_MAX_AGE_MS) {', 'false) {',
+    '__tests__/outbound-pending.test.ts', 'more than 24 hours'],
+  ['files: a sender AI Maestro did not verify is refused', 'outbound.ts',
+    "if (isEmailReplyMessage(msg) && msg.local?.verification?.state !== 'verified') {", 'if (false) {',
+    '__tests__/outbound-smtp.test.ts', 'files intake: a request whose sender'],
 ];
 
 let failed = 0;

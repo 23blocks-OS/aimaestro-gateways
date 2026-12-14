@@ -31,6 +31,8 @@ export interface AMPPayload {
 export interface AMPMessage {
   envelope: AMPEnvelope;
   payload: AMPPayload;
+  /** What AI Maestro's inbox writer adds: its own check of the sender's signature (files intake) */
+  local?: { verification?: { state?: unknown } };
 }
 
 export interface AMPRouteRequest {

@@ -668,7 +668,11 @@ export async function scanInbox(config: GatewayConfig, now = Date.now()): Promis
         continue;
       }
 
-      if (isEmailReplyMessage(msg)) {
+      if (isEmailReplyMessage(msg) && msg.local?.verification?.state !== 'verified') {
+        // As on the pending intake: envelope.from is a claim until AI Maestro checked the signature; never sent, never answered
+        console.warn(`[OUTBOUND] AUDIT request ${senderDir}/${file} refused: AI Maestro did not verify its sender's signature`);
+        logEvent('security', 'Outbound refused: sender not verified by AI Maestro', { error: 'sender not verified' });
+      } else if (isEmailReplyMessage(msg)) {
         await handleAndQueue(config, msg, `${senderDir}-${file}`, 1, undefined, now);
       }
 
@@ -765,6 +769,15 @@ async function readBounded(res: Response, maxBytes: number): Promise<string> {
  * GET /api/v1/messages/pending, POST /api/v1/messages/pending/ack). Each id is acknowledged only after its request
  * was sent, queued for a retry, or answered with [EMAIL-FAILED].
  */
+/** A request older than this is not sent: the agent asked for it a day ago and may have moved on */
+const PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** How long the request waited: AI Maestro's queued_at, else the envelope's timestamp; 0 when neither is a date */
+function pendingAgeMs(m: { queued_at?: unknown; envelope?: { timestamp?: unknown } }, now: number): number {
+  const at = Date.parse(String(typeof m.queued_at === 'string' ? m.queued_at : m.envelope?.timestamp ?? ''));
+  return Number.isFinite(at) ? now - at : 0;
+}
+
 export async function scanPending(config: GatewayConfig, now = Date.now()): Promise<void> {
   await processRetries(config, now);
 
@@ -807,7 +820,7 @@ export async function scanPending(config: GatewayConfig, now = Date.now()): Prom
     const messages = Array.isArray(data?.messages) ? data.messages : [];
     const ids: string[] = [];
     for (const raw of messages) {
-      const m = raw as { id?: unknown; envelope?: AMPMessage['envelope']; payload?: AMPMessage['payload'] };
+      const m = raw as { id?: unknown; envelope?: AMPMessage['envelope']; payload?: AMPMessage['payload']; verification?: { state?: unknown }; queued_at?: unknown };
       const id = typeof m?.id === 'string' && m.id ? m.id : m?.envelope?.id;
       if (typeof id !== 'string' || !id || id.length > 256) {
         logOnce('pending-noid', '[OUTBOUND] Pending queue: a message without a usable id was skipped (it cannot be acknowledged)');
@@ -824,6 +837,14 @@ export async function scanPending(config: GatewayConfig, now = Date.now()): Prom
           await sendConfirmation(config, msg.envelope.from, `[EMAIL-FAILED] ${failSubject(msg)}`,
             'Failed to send email\nReason: the gateway restarted while sending it, so it may or may not have gone out. Check the Sent folder before sending it again');
         }
+      } else if (!seen && isEmailReplyMessage(msg) && m.verification?.state !== 'verified') {
+        // envelope.from is only a claim until AI Maestro checked the sender's signature: an unproven request is never
+        // sent, and not answered either (the answer would go to whoever the claim names)
+        console.warn(`[OUTBOUND] AUDIT request ${id} refused: AI Maestro did not verify its sender's signature`);
+        logEvent('security', 'Outbound refused: sender not verified by AI Maestro', { error: 'sender not verified' });
+      } else if (!seen && isEmailReplyMessage(msg) && pendingAgeMs(m, now) > PENDING_MAX_AGE_MS) {
+        await sendConfirmation(config, msg.envelope.from, `[EMAIL-FAILED] ${failSubject(msg)}`,
+          'Failed to send email\nReason: the request waited more than 24 hours in the queue, so it was not sent. Send it again if it is still wanted');
       } else if (!seen && isEmailReplyMessage(msg)) {
         processed[id] = { state: 'started', at: now };
         saveProcessed(config, processed, now);

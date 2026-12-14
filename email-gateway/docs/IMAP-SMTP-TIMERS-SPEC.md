@@ -410,6 +410,18 @@ type. The file-system reader stays for a gateway that runs on the AI Maestro hos
 - The ledger keeps an id for 7 days, at most 5,000 ids.
 - An unreadable ledger (and its `.bak`) stops the intake; it is never read as empty.
 - The pending answer is size-capped and its shape is checked before use.
+- `envelope.from` is a claim: a request is sent only when its pending entry carries AI Maestro's `verification` record
+  with `state: verified` (the sender's signature was checked when it was queued). Any other request is acknowledged,
+  never sent and never answered (the answer would go to whoever the claim names), and logged as a security event.
+  AI Maestro's queue paths must therefore store the record (its `queueForRemoteAgent` does; the older fallbacks at
+  `services/amp-service.ts` do not, so their requests are refused). Requests must be signed: an unsigned one is
+  stored `unverified` and refused. The files intake (`OUTBOUND_SOURCE=files`) applies the same rule to the inbox
+  file's `local.verification`.
+- Known limit (AI Maestro): for a mesh-forwarded message, `verified` proves the key on first contact only (an address
+  whose key this host has not pinned yet). A mesh forward that claims a local agent's address should be checked
+  against that agent's registered key; that change belongs to AI Maestro.
+- A request that waited more than 24 hours (`queued_at`, else `envelope.timestamp`) is answered `[EMAIL-FAILED]` and
+  not sent.
 
 **The gateway must be registered so its mail is queued.** A message routed to the gateway's AMP address must land in
 AI Maestro's pending queue for that address; otherwise it is written to a file inbox on the AI Maestro host, which the
