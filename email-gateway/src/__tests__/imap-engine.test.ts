@@ -548,17 +548,18 @@ describe('IMAP engine: a stalled body read', () => {
     assert.deepStrictEqual(h.st.bodyTimeouts, {});
   });
 
-  it('a body read that ends clears its count; a mail\'s own read error is not counted', async () => {
-    const h = await afterFirstRun(acmeRouting({ limits: { max_send_retries: 3 } }));
-    h.client.folders.INBOX.messages.push(m(1));
+  it('a mail whose body cannot be parsed goes out headers only before the retries dead-letter it; a read that ends clears its count', async () => {
+    const h = await afterFirstRun(acmeRouting({ limits: { max_send_retries: 3, max_body_timeouts: 2 } }));
+    h.client.folders.INBOX.messages.push(m(1), m(2));
     const real = h.client.download.bind(h.client);
-    h.client.download = async () => { throw new Error('bad message'); };
+    h.client.download = async (uid, max) => { if (uid === 1) throw new Error('bad message'); return real(uid, max); };
+    for (let i = 0; i < 2; i++) await h.poll();
+    assert.strictEqual(h.deliveries.length, 0);
     await h.poll();
-    assert.deepStrictEqual(h.st.bodyTimeouts, {});
-    assert.strictEqual(h.st.cursors['INBOX#sales'].retries['1'], 1);
-    h.client.download = real;
-    await h.poll();
-    assert.strictEqual(h.deliveries[0].email.bodyTimedOut, undefined);
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1', 'acme-sales<-2']);
+    assert.strictEqual(h.deliveries[0].email.bodyTimedOut, true);
+    assert.strictEqual(h.deliveries[1].email.bodyTimedOut, undefined, 'the next mail read whole');
+    assert.deepStrictEqual(h.st.deadLetters, []);
     assert.deepStrictEqual(h.st.bodyTimeouts, {});
   });
 

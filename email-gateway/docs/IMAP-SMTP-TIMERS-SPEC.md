@@ -163,7 +163,9 @@ Fields that are unknown are omitted, as `signRoute` already does.
     dead-letters a mail; the next poll reads it again. Every stream of the stopped read is destroyed, and LOGOUT on a
     stalled connection waits 5 seconds at most. A body read is counted against that one mail (folder,
     UIDVALIDITY, UID; in state as `bodyTimeouts`) and saved before it starts, and cleared when it ends, so a read
-    that never ends (a stalled or dropped connection, or a mail that brings the process down) stays counted. After
+    that never ends (a stalled or dropped connection, or a mail that brings the process down) stays counted. A mail
+    whose body cannot be parsed is counted the same way (and, being its own error, also against
+    `max_send_retries`; with the defaults the headers-only delivery comes first). After
     `max_body_timeouts` (default 3) such reads the mail is delivered with
     its headers only and marked (`context.email.bodyTimedOut`, a line in the message: open it in the mailbox), the
     cursor moves on, and the postmaster digest counts it. It is never dead-lettered for this and stays in the

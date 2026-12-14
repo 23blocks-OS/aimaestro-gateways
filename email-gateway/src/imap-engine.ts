@@ -526,13 +526,10 @@ export class MailboxPoll {
           body = await readBody(stream, stageDir, fullBody ? { ...mb.limits, maxBodyChars: Number.MAX_SAFE_INTEGER } : mb.limits, this.d.bodyTimeoutMs ?? BODY_TIMEOUT_MS);
           delete st.bodyTimeouts[tk];
         } catch (err) {
-          if (!this.connectionTrouble(err)) {
-            // The mail's own error: the retry and dead-letter path takes it
-            if (unfinished > 0) st.bodyTimeouts[tk] = unfinished; else delete st.bodyTimeouts[tk];
-          } else {
-            count(st, this.d.now(), 'body-timeout');
-            this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} body read failed with the connection (${st.bodyTimeouts[tk]}/${mb.limits.maxBodyTimeouts}): ${errLine(err)}`);
-          }
+          // The connection's trouble (backoff) or the mail's own (a parser error: retried like a failed delivery);
+          // either way the read did not finish and stays counted, so the mail goes out headers only, never lost
+          count(st, this.d.now(), 'body-timeout');
+          this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} body read did not finish (${st.bodyTimeouts[tk]}/${mb.limits.maxBodyTimeouts}): ${errLine(err)}`);
           this.d.save();
           throw err;
         }
