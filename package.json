@@ -9,8 +9,9 @@
     "typecheck:gchat": "cd google-chat-gateway && npx tsc --noEmit",
     "typecheck:lark": "cd lark-gateway && npm run typecheck",
     "typecheck:whatsapp": "cd whatsapp-gateway && npx tsc --noEmit",
-    "typecheck": "npm run typecheck:discord && npm run typecheck:slack && npm run typecheck:email && npm run typecheck:gchat && npm run typecheck:lark",
-    "test": "cd discord-gateway && npm test && cd ../slack-gateway && npm test && cd ../email-gateway && npm test && cd ../google-chat-gateway && npm test && cd ../lark-gateway && npm test && cd ../whatsapp-gateway && npm test"
+    "typecheck:amp-notify": "cd amp-notify-gateway && npx tsc --noEmit",
+    "typecheck": "npm run typecheck:discord && npm run typecheck:slack && npm run typecheck:email && npm run typecheck:gchat && npm run typecheck:lark && npm run typecheck:amp-notify",
+    "test": "cd discord-gateway && npm test && cd ../slack-gateway && npm test && cd ../email-gateway && npm test && cd ../google-chat-gateway && npm test && cd ../lark-gateway && npm test && cd ../whatsapp-gateway && npm test && cd ../amp-notify-gateway && npm test"
   },
   "devDependencies": {
     "eslint": "^9.0.0",
