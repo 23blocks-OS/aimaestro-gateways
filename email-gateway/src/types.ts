@@ -91,6 +91,8 @@ export interface GatewayConfig {
     attachmentsPath: string;
   };
   adminToken: string;
+  /** SETTINGS_READ_ONLY: the front desk; PATCH /api/config/* answer 409 */
+  settingsReadOnly: boolean;
   emailBaseDomain: string;
   /** Mandrill spam score at or above which inbound mail is dropped; null = never drop */
   spamDropScore: number | null;

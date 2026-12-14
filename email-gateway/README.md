@@ -506,6 +506,7 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `ATTACHMENTS_PATH` | `./attachments` | Root path for attachment storage (also holds `.inbound-dedup.json`) |
 | `EMAIL_SPAM_DROP_SCORE` | (unset: never drop) | Mandrill spam score at or above which inbound mail is dropped instead of forwarded |
 | `ADMIN_TOKEN` | (empty) | Bearer token for management API authentication. Required for config changes |
+| `SETTINGS_READ_ONLY` | `false` | `true` on the front desk: `PATCH /api/config/routing` and `/security` answer `409` and change nothing (another value than `true`/`false` stops the start) |
 | `BIND_ADDRESS` (or `HOST`) | `127.0.0.1` | Address the HTTP server binds to. The Docker image sets `0.0.0.0`; compose publishes on `127.0.0.1` only. Non-loopback with no `ADMIN_TOKEN` logs a security warning |
 | `DEBUG` | `false` | Enable debug logging |
 | `PLATFORM_URL` | (unset: no heartbeat) | The platform's base URL with its path prefix, `https://` only (heartbeat, see Monitoring) |

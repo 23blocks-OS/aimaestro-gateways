@@ -160,6 +160,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
       attachmentsPath: process.env.ATTACHMENTS_PATH || './attachments',
     },
     adminToken: process.env.ADMIN_TOKEN || '',
+    settingsReadOnly: parseReadOnly(process.env.SETTINGS_READ_ONLY),
     emailBaseDomain: process.env.EMAIL_BASE_DOMAIN || 'example.com',
     spamDropScore: parseSpamDropScore(process.env.EMAIL_SPAM_DROP_SCORE),
     ...platformSettings(credentials),
@@ -213,6 +214,14 @@ export function servedBy(p: string, served = UI_DIST_PATH): boolean {
   const fold = (x: string) => (process.platform === 'darwin' || process.platform === 'win32' ? x.toLowerCase() : x);
   const r = relative(fold(realish(served)), fold(realish(p)));
   return r === '' || (r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r));
+}
+
+/** SETTINGS_READ_ONLY: "true" or "false" (or unset: false); anything else is a mistake, never read as "writable" */
+export function parseReadOnly(raw: string | undefined): boolean {
+  const v = (raw ?? '').trim().toLowerCase();
+  if (v === 'true') return true;
+  if (v === '' || v === 'false') return false;
+  throw new Error(`SETTINGS_READ_ONLY must be true or false, not "${raw}"`);
 }
 
 export function getRoutingFilePath(): string {

@@ -3,6 +3,16 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (SETTINGS_READ_ONLY turns runtime settings writes off)
+
+### email-gateway 0.2.10
+
+- `SETTINGS_READ_ONLY` (spec 3.9, test 33) is implemented: with `true`, every write to `/api/config`
+  (`PATCH /routing`, `PATCH /security`) answers `409` before anything is read or changed, whoever holds the admin
+  token. Before this, the setting was documented but ignored: an admin token on the front desk could add an operator
+  address (unwrapped mail) or reroute mail at runtime. A value other than `true` or `false` stops the start.
+  `GET /api/config` shows `settingsReadOnly`.
+
 ## 2026-12-14 (email: attachment storage modes and names)
 
 ### email-gateway 0.2.9
