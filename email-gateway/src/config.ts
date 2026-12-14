@@ -101,8 +101,8 @@ export async function loadConfig(): Promise<GatewayConfig> {
   const credentialsPath = process.env.CREDENTIALS_FILE
     || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
   const credentials = loadYamlFile(credentialsPath, true);
-  // A set key file that is missing fails here too (its path, never its content)
-  if (process.env.AMP_SIGNING_KEY_FILE) requirePrivateMode(process.env.AMP_SIGNING_KEY_FILE);
+  // A missing key file is refused below with its own message; only an existing one has its mode checked here
+  if (process.env.AMP_SIGNING_KEY_FILE && existsSync(process.env.AMP_SIGNING_KEY_FILE)) requirePrivateMode(process.env.AMP_SIGNING_KEY_FILE);
 
   // The gateway's own AMP key: AMP_API_KEY, else `amp.api_key` in the credentials file (spec 3.9); else bootstrap
   let ampApiKey = process.env.AMP_API_KEY || (typeof credentials?.amp?.api_key === 'string' ? credentials.amp.api_key : '');
