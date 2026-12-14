@@ -86,3 +86,45 @@ describe('allowlist and parsing details', () => {
     assert.deepStrictEqual(cls('x@y.example', []).auth, { spf: 'none', dkim: null, dmarc: 'none' });
   });
 });
+
+describe('Authentication-Results parsing cannot be forged from inside a value (RFC 8601 quoting)', () => {
+  it('a ";" inside a quoted smtp.mailfrom adds no method: an outsider stays spoofed', () => {
+    const forged = `${AUTHSERV}; spf=pass (domain of "x;dkim=pass header.d=acme.example ;"@evil.example designates 1.2.3.4) smtp.mailfrom="x;dkim=pass header.d=acme.example ;"@evil.example`;
+    const r = cls('ceo@acme.example', [forged]);
+    assert.strictEqual(r.cls, 'spoofed', r.reason);
+    assert.deepStrictEqual(parseAuthenticationResults(forged)!.dkim, []);
+  });
+  it('a key inside a quoted value is never read', () => {
+    const r = cls('ceo@acme.example', [`${AUTHSERV}; dkim=pass header.i="@x header.d=acme.example" header.d=evil.example`]);
+    assert.strictEqual(r.cls, 'spoofed', r.reason);
+  });
+  it('a quoted value is never taken as a domain or an address', () => {
+    assert.strictEqual(cls('ceo@acme.example', [`${AUTHSERV}; spf=pass smtp.mailfrom="bounce@acme.example"`]).cls, 'spoofed');
+  });
+  it('our own header that does not parse is "not passed": a forged header below it is never read', () => {
+    for (const mailfrom of ['"a(b"@evil.example', '"a\\\\"@evil.example x"']) {
+      const ours = `mx.google.com; spf=pass (google.com: domain of ${mailfrom} designates 1.2.3.4 as permitted sender) smtp.mailfrom=${mailfrom}; dmarc=fail (p=NONE sp=NONE dis=NONE) header.from=acme.example`;
+      const r = classifySender('ceo@acme.example', parseHeaderBlock(header({ from: 'ceo@acme.example', ar: [ours, 'mx.google.com; dmarc=pass header.from=acme.example'] })),
+        { allowlist: cfg.allowlist, authservId: 'mx.google.com' });
+      assert.strictEqual(r.cls, 'spoofed', `${mailfrom}: ${r.reason}`);
+      assert.match(r.reason, /authentication did not pass/);
+    }
+  });
+  it('Google DKIM (header.i=@domain, no header.d) aligns', () => {
+    assert.strictEqual(cls('ceo@acme.example', [`${AUTHSERV}; dkim=pass header.i=@acme.example header.s=google header.b=abc; spf=softfail smtp.mailfrom=b@esp.example`]).via, 'dkim');
+    assert.strictEqual(cls('ceo@acme.example', [`${AUTHSERV}; dkim=pass header.i=@evil.example`]).cls, 'spoofed');
+  });
+  it('a quote or comment left open: not passed', () => {
+    assert.strictEqual(parseAuthenticationResults(`${AUTHSERV}; dkim=pass header.d=acme.example (open`), null);
+    assert.strictEqual(parseAuthenticationResults(`${AUTHSERV}; dkim=pass header.d="acme.example`), null);
+  });
+  it('a ";" inside a comment is text too', () => {
+    const r = cls('ceo@acme.example', [`${AUTHSERV}; spf=fail (see; dkim=pass header.d=acme.example) smtp.mailfrom=x@evil.example`]);
+    assert.strictEqual(r.cls, 'spoofed', r.reason);
+  });
+  it('dmarc=pass with no header.from vouches for nobody', () => {
+    assert.strictEqual(cls('ceo@acme.example', [`${AUTHSERV}; dmarc=pass`]).cls, 'spoofed');
+    assert.strictEqual(cls('ceo@acme.example', [`${AUTHSERV}; dmarc=pass header.from=acme.example`]).cls, 'operator');
+  });
+});
+
