@@ -3,6 +3,19 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: per-sender rules and a recipient allow-list)
+
+### email-gateway 0.2.1
+
+- `routes.<alias>.urgent_rules` (IMAP): an authenticated sender whose subject starts with a prefix makes the mail
+  urgent (priority high), at most `max_per_hour` an hour per rule (required); past the cap, normal priority.
+- `imap.mailboxes.<name>.full_body_senders` (IMAP): an authenticated sender's mail keeps its whole body (no
+  `max_body_chars` cut); still wrapped as external content.
+- `imap.outbound.allowed_recipients` (optional): every To, Cc and Bcc must match an address or `@domain` on it,
+  else `[EMAIL-FAILED]`, on SMTP and on Mandrill. A malformed list refuses the routing file.
+- Tests: an agent sends as each of its own addresses through the SMTP account of the From's mailbox; a copy-only
+  agent with no `send_as` entry may not send.
+
 ## 2026-12-14 (email: IMAP inbound)
 
 ### email-gateway 0.2.0

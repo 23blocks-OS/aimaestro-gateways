@@ -24,7 +24,7 @@ import { count, emptyCursor, type CursorState, type HeldRecord, type MailboxStat
 import { domainOf, type InboundEmail } from './inbound-email.js';
 import { errLine } from './log-hygiene.js';
 import type { ImapConfig, MailboxConfig, RouteEntry, DefaultEntry, Schedule } from './mail-config.js';
-import type { RouteResult } from './router.js';
+import { senderMatches, type RouteResult } from './router.js';
 
 export interface EngineDeps {
   mb: MailboxConfig;
@@ -305,6 +305,35 @@ export class MailboxPoll {
     return { hits, list: list.filter((t) => !seen.has(t.route.agentAddress) && !!seen.add(t.route.agentAddress)) };
   }
 
+  /**
+   * urgent_rules: an authenticated sender with a matching subject prefix makes the mail urgent, at most
+   * maxPerHour mails an hour per rule (an alert storm must not flood the agent). Over the cap: normal priority.
+   * A retried mail keeps the decision it got the first time.
+   */
+  private urgentByRule(alias: string, p: ParsedHeaders, authenticated: boolean, key: string): boolean {
+    const route = this.d.routes[alias];
+    if (!route || !authenticated) return false;
+    const now = this.d.now().getTime();
+    const subject = (p.subject ?? '').trim().toLowerCase();
+    for (const [i, r] of route.urgentRules.entries()) {
+      if (!senderMatches(p.from, r.from) || !subject.startsWith(r.subjectPrefix)) continue;
+      const hits = (this.d.st.urgentHits[`${alias}#${i}`] ??= []).filter((h) => now - h.at < 3_600_000);
+      this.d.st.urgentHits[`${alias}#${i}`] = hits;
+      // shortcut: a decision is kept for the 1-hour window only; a mail retried after that is judged again
+      const seen = hits.find((h) => h.key === key);
+      if (seen) return seen.urgent !== false;
+      if (hits.filter((h) => h.urgent !== false).length >= r.maxPerHour) {
+        this.d.log(`${this.prefix()}: urgent rule ${i} of ${alias} over its cap (${r.maxPerHour} an hour); delivered at normal priority`);
+        count(this.d.st, this.d.now(), `urgent-capped:${alias}`);
+        hits.push({ key, at: now, urgent: false });
+        return false;
+      }
+      hits.push({ key, at: now });
+      return true;
+    }
+    return false;
+  }
+
   /** Is this alias live on the gateway for this folder and UID? */
   private isLive(alias: string, folder: string, uid: number, uidValidity: number): boolean {
     return this.d.mb.liveAliases.some((l) => l.alias === alias && l.folder === folder && uid >= l.fromUid && (l.untilUid === null || uid < l.untilUid)
@@ -381,6 +410,10 @@ export class MailboxPoll {
       }
     }
     if (deliverNow.length === 0) return 'done';
+    for (const alias of new Set(deliverNow.map((x) => x.alias))) {
+      if (!this.urgentByRule(alias, p, cls.via !== undefined, key)) continue;
+      for (const x of deliverNow) if (x.alias === alias) x.route = { ...x.route, urgent: true };
+    }
 
     return this.deliverMail(item, p, cls, folder, deliverNow, { group, spam, aliasLabel, header: t.hits[0]?.header ?? 'default', key });
   }
@@ -402,7 +435,9 @@ export class MailboxPoll {
           this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} is gone from the mailbox; skipped`);
           return 'done';
         }
-        body = await readBody(stream, stageDir, mb.limits);
+        // full_body_senders: only an authenticated (aligned) sender keeps its whole body; trust is unchanged
+        const fullBody = cls.via !== undefined && mb.fullBodySenders.some((s) => senderMatches(p.from, s));
+        body = await readBody(stream, stageDir, fullBody ? { ...mb.limits, maxBodyChars: Number.MAX_SAFE_INTEGER } : mb.limits);
       }
       const base: Omit<InboundEmail, 'alias'> = {
         transport: 'imap', tenant: mb.tenant, mailbox: mb.name, folder, uid: item.uid,

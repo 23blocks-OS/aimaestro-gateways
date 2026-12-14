@@ -23,7 +23,11 @@ export interface RouteEntry {
   /** Mail from these senders goes to the rule's agents instead (routing only, never trust) */
   fromRules: FromRule[];
   urgent: boolean;
+  /** IMAP: mail from an authenticated sender whose subject starts with a prefix is urgent, at most maxPerHour an hour */
+  urgentRules: UrgentRule[];
 }
+
+export interface UrgentRule { from: string; subjectPrefix: string; maxPerHour: number }
 
 export interface DefaultEntry { agent: string }
 
@@ -60,6 +64,8 @@ export interface MailboxConfig {
   spam: { folder: string; mode: SpamMode; schedule: Schedule };
   groups: ImapGroup[];
   operatorSenders: string[];
+  /** Mail from these authenticated senders keeps its whole body (no max_body_chars cut); still wrapped as external */
+  fullBodySenders: string[];
   /** Unmatched mail (no alias found) goes here; else the tenant default */
   defaultAgent: string | null;
   /** Extra agents told about a bounce or a complaint on this mailbox, besides the owner */
@@ -108,6 +114,11 @@ export interface RoutingConfig {
   routes: Record<string, RouteEntry>;
   defaults: Record<string, DefaultEntry>;
   imap: ImapConfig | null;
+  /**
+   * `imap.outbound.allowed_recipients`: when set, every To, Cc and Bcc of an outbound mail must match one entry
+   * (address or @domain), on both transports. Unset: no restriction.
+   */
+  allowedRecipients?: string[];
 }
 
 export interface MailboxCredential { username: string; password: string }
@@ -190,7 +201,7 @@ function parseRoutes(raw: unknown): Record<string, RouteEntry> {
     if (!ADDRESS.test(key)) throw new ConfigError(`${where}: not an email address`);
     if (!isObj(t)) throw new ConfigError(`${where}: must be { agent } or { agents }`);
     // host: written by the management UI, unused
-    knownKeys(t, ['agent', 'agents', 'from_rules', 'urgent', 'host'], where);
+    knownKeys(t, ['agent', 'agents', 'from_rules', 'urgent', 'urgent_rules', 'host'], where);
     if (t.agent !== undefined && t.agents !== undefined) throw new ConfigError(`${where}: give agent or agents, not both`);
     const agents = agentList(t.agent ?? t.agents, where);
     if (agents.length === 0) throw new ConfigError(`${where}: no agent`);
@@ -205,8 +216,18 @@ function parseRoutes(raw: unknown): Record<string, RouteEntry> {
       return { from: senderPattern(r.from, w), agents: ruleAgents };
     });
     if (t.urgent !== undefined && typeof t.urgent !== 'boolean') throw new ConfigError(`${where}.urgent must be true or false`);
+    if (t.urgent_rules !== undefined && !Array.isArray(t.urgent_rules)) throw new ConfigError(`${where}.urgent_rules must be a list`);
+    const urgentRules = ((t.urgent_rules ?? []) as unknown[]).map((r, i) => {
+      const w = `${where}.urgent_rules[${i}]`;
+      if (!isObj(r)) throw new ConfigError(`${w}: must be { from, subject_prefix, max_per_hour }`);
+      knownKeys(r, ['from', 'subject_prefix', 'max_per_hour'], w);
+      if (typeof r.subject_prefix !== 'string' || !r.subject_prefix.trim()) throw new ConfigError(`${w}.subject_prefix is required`);
+      // The cap is required: an alert storm must not flood the agent with urgent mail
+      if (!Number.isInteger(r.max_per_hour) || (r.max_per_hour as number) < 1) throw new ConfigError(`${w}.max_per_hour must be a whole number of at least 1`);
+      return { from: senderPattern(r.from, w), subjectPrefix: r.subject_prefix.trim().toLowerCase(), maxPerHour: r.max_per_hour as number };
+    });
     if (out[key]) throw new ConfigError(`${where}: the address is listed twice`);
-    out[key] = { agent: agents[0], agents: [...new Set(agents)], fromRules, urgent: t.urgent === true };
+    out[key] = { agent: agents[0], agents: [...new Set(agents)], fromRules, urgent: t.urgent === true, urgentRules };
   }
   return out;
 }
@@ -262,7 +283,7 @@ function parseMailbox(
   const where = `imap.mailboxes.${name}`;
   if (!NAME.test(name)) throw new ConfigError(`${where}: the name may hold letters, digits, "_" and "-" only`);
   if (!isObj(raw)) throw new ConfigError(`${where}: must be a map`);
-  knownKeys(raw, ['tenant', 'host', 'port', 'credential', 'authserv_id', 'folder', 'spam', 'groups', 'default_agent', 'operator_senders', 'alerts',
+  knownKeys(raw, ['tenant', 'host', 'port', 'credential', 'authserv_id', 'folder', 'spam', 'groups', 'default_agent', 'operator_senders', 'full_body_senders', 'alerts',
     'smtp', 'live_aliases', 'max_fetch_bytes', 'max_header_bytes', 'max_attachment_bytes', 'max_attachments', 'max_body_chars', 'max_send_retries'], where);
   const str = (k: string, required = true): string => {
     const v = raw[k];
@@ -320,6 +341,8 @@ function parseMailbox(
 
   if (raw.operator_senders !== undefined && !Array.isArray(raw.operator_senders)) throw new ConfigError(`${where}.operator_senders must be a list`);
   const operatorSenders = ((raw.operator_senders ?? []) as unknown[]).map((s, i) => senderPattern(s, `${where}.operator_senders[${i}]`));
+  if (raw.full_body_senders !== undefined && !Array.isArray(raw.full_body_senders)) throw new ConfigError(`${where}.full_body_senders must be a list`);
+  const fullBodySenders = ((raw.full_body_senders ?? []) as unknown[]).map((s, i) => senderPattern(s, `${where}.full_body_senders[${i}]`));
 
   const alertsRaw = raw.alerts ?? {};
   if (!isObj(alertsRaw)) throw new ConfigError(`${where}.alerts must be { bounce, complaint }`);
@@ -370,7 +393,7 @@ function parseMailbox(
   return {
     name, tenant, host, port, credential, authservId, folder,
     spam: { folder: spamFolder, mode, schedule: { everyMs: spamEvery, window: false } },
-    groups, operatorSenders, defaultAgent, alerts, limits, smtp, liveAliases,
+    groups, operatorSenders, fullBodySenders, defaultAgent, alerts, limits, smtp, liveAliases,
   };
 }
 
@@ -416,7 +439,7 @@ function parseSendAs(raw: unknown, out: ImapConfig): void {
   if (raw === undefined) return;
   if (!isObj(raw)) { out.error = 'imap.outbound must be a map'; return; }
   try {
-    knownKeys(raw, ['send_as'], 'imap.outbound');
+    knownKeys(raw, ['send_as', 'allowed_recipients'], 'imap.outbound');
   } catch (err) {
     out.error = (err as Error).message;
     return;
@@ -457,7 +480,29 @@ export function parseRouting(data: unknown): RoutingConfig {
   const routes = parseRoutes(data.routes);
   const defaults = parseDefaults(data.defaults);
   const imap = data.imap === undefined || data.imap === null ? null : parseImap(data.imap, routes, defaults);
-  return { routes, defaults, imap };
+  const allowedRecipients = parseAllowedRecipients(data.imap);
+  return { routes, defaults, imap, ...(allowedRecipients ? { allowedRecipients } : {}) };
+}
+
+/**
+ * A file-scope error on purpose: a broken allow-list must refuse the file (and a reload), never leave outbound
+ * open. (An error inside the imap section only stops IMAP and SMTP; Mandrill would still send.)
+ */
+function parseAllowedRecipients(imap: unknown): string[] | null {
+  const outbound = isObj(imap) ? imap.outbound : undefined;
+  if (outbound === undefined || outbound === null) return null;
+  // A misspelt key or a list-shaped outbound would otherwise drop the allow-list for Mandrill
+  if (!isObj(outbound)) throw new ConfigError('imap.outbound must be a map');
+  knownKeys(outbound, ['send_as', 'allowed_recipients'], 'imap.outbound');
+  const raw = outbound.allowed_recipients;
+  if (raw === undefined) return null;
+  const where = 'imap.outbound.allowed_recipients';
+  if (!Array.isArray(raw) || raw.length === 0) throw new ConfigError(`${where} must be a list of addresses or @domains (leave it out for no restriction)`);
+  return raw.map((s, i) => {
+    const v = String(s ?? '').trim().toLowerCase();
+    if (!(ADDRESS.test(v) || /^@[^@\s]+\.[^@\s]+$/.test(v))) throw new ConfigError(`${where}[${i}]: "${String(s)}" must be an address or @domain`);
+    return v;
+  });
 }
 
 /** Mailbox credentials from the credentials file's `mailboxes` section; bad entries are left out. */

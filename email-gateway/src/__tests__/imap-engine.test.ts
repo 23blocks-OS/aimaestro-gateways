@@ -271,6 +271,88 @@ describe('IMAP engine: live aliases (cut-over)', () => {
   });
 });
 
+describe('IMAP engine: per-sender rules (company records)', () => {
+  const MON = [`${AUTHSERV}; dkim=pass header.d=monitor.example`];
+  function alertsRouting(): any {
+    const r = acmeRouting();
+    r.routes['alerts@acme.example'] = { agent: 'acme-ops', urgent_rules: [{ from: '@monitor.example', subject_prefix: '[ALERT', max_per_hour: 2 }] };
+    const mb = r.imap.mailboxes['acme-desk'];
+    mb.groups.rest.aliases.push('alerts@acme.example');
+    mb.live_aliases.push({ alias: 'alerts@acme.example', from_uid: 0 });
+    return r;
+  }
+  const urgency = (h: ReturnType<typeof engineHarness>) => h.deliveries.map((d) => [d.email.uid, d.target.urgent === true]);
+
+  it('urgent by authenticated sender and subject prefix, at most max_per_hour an hour', async () => {
+    let clock = new Date('2026-12-14T15:00:00Z');
+    const h = engineHarness(alertsRouting(), inbox([]), { now: () => clock });
+    await h.poll();
+    const alert = (uid: number, o: Parameters<typeof rawMail>[0] = {}) => m(uid, { to: 'alerts@acme.example', from: 'alarm@monitor.example', subject: '[ALERT] disk full', ar: MON, ...o });
+    h.client.folders.INBOX.messages.push(
+      // Before the cap is used: each of these must fail on its own merits
+      alert(1, { ar: [] }), // not authenticated
+      alert(2, { subject: 'Weekly report' }), // other subject
+      alert(3, { from: 'alarm@monitor.example.evil', ar: [`${AUTHSERV}; dkim=pass header.d=monitor.example.evil`] }),
+      alert(4), alert(5), alert(6), // the third is over the cap
+    );
+    await h.poll();
+    assert.deepStrictEqual(urgency(h), [[1, false], [2, false], [3, false], [4, true], [5, true], [6, false]]);
+    assert.match(h.logs.join('\n'), /urgent rule 0 of alerts@acme.example over its cap \(2 an hour\)/);
+    // An hour later the cap is free again
+    clock = new Date('2026-12-14T16:00:01Z');
+    h.client.folders.INBOX.messages.push(alert(7));
+    await h.poll();
+    assert.deepStrictEqual(urgency(h).at(-1), [7, true]);
+  });
+
+  it('a retried alert over the cap stays normal priority, even once the cap frees up', async () => {
+    let clock = new Date('2026-12-14T15:00:00Z');
+    const h = engineHarness(alertsRouting(), inbox([]), { now: () => clock });
+    await h.poll();
+    const alert = (uid: number) => m(uid, { to: 'alerts@acme.example', from: 'alarm@monitor.example', subject: '[ALERT] x', ar: MON });
+    h.client.folders.INBOX.messages.push(alert(1), alert(2));
+    await h.poll();
+    clock = new Date('2026-12-14T15:30:00Z');
+    h.client.folders.INBOX.messages.push(alert(3));
+    const failing = { deliver: async (email: any, target: any) => { if (email.uid === 3) throw new Error('500'); h.deliveries.push({ email, target }); } };
+    await h.poll(undefined, failing);
+    clock = new Date('2026-12-14T16:01:00Z'); // 1 and 2 have left the window; 3's decision has not
+    await h.poll();
+    assert.deepStrictEqual(urgency(h), [[1, true], [2, true], [3, false]]);
+    assert.strictEqual(h.logs.filter((l) => l.includes('over its cap')).length, 1);
+  });
+
+  it('a retried alert keeps its urgency and does not use the cap twice', async () => {
+    const h = engineHarness(alertsRouting(), inbox([]));
+    await h.poll();
+    h.client.folders.INBOX.messages.push(m(1, { to: 'alerts@acme.example', from: 'alarm@monitor.example', subject: '[ALERT] x', ar: MON }));
+    h.failFor.add('acme-ops');
+    await h.poll();
+    await h.poll();
+    h.failFor.clear();
+    await h.poll();
+    assert.deepStrictEqual(urgency(h), [[1, true]]);
+    assert.strictEqual(Object.values(h.st.urgentHits)[0].length, 1);
+  });
+
+  it('full_body_senders: an authenticated listed sender keeps the whole body, still external; others are cut', async () => {
+    const r = acmeRouting({ limits: { max_body_chars: 50 } });
+    r.imap.mailboxes['acme-desk'].full_body_senders = ['forms@acme.example'];
+    const h = await afterFirstRun(r);
+    const long = 'w'.repeat(500);
+    h.client.folders.INBOX.messages.push(
+      m(1, { from: 'forms@acme.example', ar: [AR_PASS], body: long }),
+      m(2, { from: 'forms@acme.example', body: long }), // not authenticated
+      m(3, { from: 'other@acme.example', ar: [AR_PASS], body: long }), // not listed
+    );
+    await h.poll();
+    const [a, b, c] = h.deliveries.map((d) => d.email);
+    assert.ok(a.textBody!.includes(long) && !a.truncated);
+    assert.strictEqual(a.trust, 'external');
+    for (const e of [b, c]) assert.ok(e.truncated && !e.textBody!.includes(long));
+  });
+});
+
 describe('IMAP engine: hold list', () => {
   it('held mail is recorded, not delivered, not dead-lettered; delivered once the agent leaves the list', async () => {
     const h = await afterFirstRun();
