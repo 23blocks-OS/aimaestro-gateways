@@ -5,7 +5,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { randomUUID } from 'crypto';
+import { randomUUID, createHash } from 'crypto';
 import { cleanHeaderText, neutralize, sanitizeEmail, type SecurityConfig, type TrustResult } from './content-security.js';
 import { inspectAttachment } from './attachment-type.js';
 import { logEvent } from './api/activity-log.js';
@@ -62,25 +62,37 @@ export async function saveAttachments(
   const folder = quarantine ? 'quarantine' : 'inbox';
   const dir = path.join(basePath, safeSegment(agentName, 'agent'), folder, date, msgId);
 
-  await fs.promises.mkdir(dir, { recursive: true });
+  // Only the gateway's user reads the sender's files: folders 0700, files 0600 (also the folders made on the way)
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
 
   const saved: SavedAttachment[] = [];
-  const used = new Set<string>();
+  // The metadata file's name is taken: an attachment never overwrites it
+  const used = new Set<string>(['_metadata.json']);
 
   for (const att of attachments) {
     if (att.dropped) continue;
     // A file name is at most 255 bytes: the sender's name is cut well below that
-    const base = safeSegment(String(att.name).replace(/@/g, '_'), 'attachment').slice(-120);
-    let safeName = base;
-    // Two attachments with one name must not overwrite each other
-    for (let i = 2; used.has(safeName); i++) safeName = `${i}-${base}`;
-    used.add(safeName);
-    const filePath = path.join(dir, safeName);
-
-    if (att.stagedPath) {
-      await fs.promises.copyFile(att.stagedPath, filePath);
-    } else {
-      await fs.promises.writeFile(filePath, att.content ?? Buffer.alloc(0));
+    // (cut first, then made safe: a cut must not leave a leading dot, a hidden file)
+    const base = safeSegment(safeSegment(String(att.name).replace(/@/g, '_'), 'attachment').slice(-120), 'attachment');
+    // Two attachments with one name must not overwrite each other (names compared in lower case: a case-insensitive
+    // disk holds "A.pdf" and "a.pdf" in one file), and nothing already on disk is ever replaced or followed (a link)
+    let filePath = '';
+    for (let i = 1; !filePath; i++) {
+      const safeName = i === 1 ? base : `${i}-${base}`;
+      if (used.has(safeName.toLowerCase())) continue;
+      used.add(safeName.toLowerCase());
+      const candidate = path.join(dir, safeName);
+      try {
+        if (att.stagedPath) {
+          await fs.promises.copyFile(att.stagedPath, candidate, fs.constants.COPYFILE_EXCL);
+          await fs.promises.chmod(candidate, 0o600);
+        } else {
+          await fs.promises.writeFile(candidate, att.content ?? Buffer.alloc(0), { mode: 0o600, flag: 'wx' });
+        }
+        filePath = candidate;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
     }
 
     saved.push({ name: att.name, type: att.type, size: att.size, path: filePath });
@@ -94,7 +106,7 @@ export async function saveAttachments(
     folder,
     files: saved.map((s) => ({ name: s.name, type: s.type, size: s.size })),
   };
-  await fs.promises.writeFile(path.join(dir, '_metadata.json'), JSON.stringify(metadata, null, 2));
+  await fs.promises.writeFile(path.join(dir, '_metadata.json'), JSON.stringify(metadata, null, 2), { mode: 0o600, flag: 'wx' });
 
   return saved;
 }
@@ -238,7 +250,12 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
   const savedAttachments: SavedAttachment[] = [];
   const kept = email.attachments.filter((a) => !a.dropped);
   if (kept.length > 0) {
-    const msgId = safeSegment(String(email.messageId || `${now.getTime()}`).replace(/[<>]/g, ''), `${now.getTime()}`);
+    // The sender writes the Message-ID: a long one is cut and keeps a hash, so it never fails the path. Each delivery
+    // gets its own folder: another mail with the same Message-ID (anyone in the thread has it) never touches these files
+    const rawId = String(email.messageId || `${now.getTime()}`);
+    const safeId = safeSegment(rawId.replace(/[<>]/g, ''), `${now.getTime()}`);
+    const idPart = safeId.length <= 100 ? safeId : `${safeId.slice(0, 80)}-${createHash('sha256').update(rawId).digest('hex').slice(0, 16)}`;
+    const msgId = `${idPart}-${deliveryId.slice(0, 8)}`;
     // The whole mail: a flagged injection scan or the spam folder; else each file by its type (magic bytes)
     const mailQuarantine = hasSecurityFlags ? 'injection patterns in the text' : email.spamFolder ? 'from the spam folder' : null;
     try {
@@ -248,9 +265,9 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
       }));
       const inbox = checked.filter((a) => !a.why);
       const byType = checked.filter((a) => a.why);
-      if (inbox.length > 0) savedAttachments.push(...await saveAttachments(config.storage.attachmentsPath, target.displayName, msgId, inbox, mailQuarantine !== null, now));
+      if (inbox.length > 0) savedAttachments.push(...await saveAttachments(config.storage.attachmentsPath, target.agentName, msgId, inbox, mailQuarantine !== null, now));
       if (byType.length > 0) {
-        const saved = await saveAttachments(config.storage.attachmentsPath, target.displayName, msgId, byType, true, now);
+        const saved = await saveAttachments(config.storage.attachmentsPath, target.agentName, msgId, byType, true, now);
         savedAttachments.push(...saved.map((s, i) => ({ ...s, quarantined: byType[i].why! })));
         console.log(`  [SECURITY] ${byType.length} attachment(s) put in quarantine by their type`);
       }

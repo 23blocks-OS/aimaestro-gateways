@@ -9,8 +9,8 @@
  * On first boot without AMP_API_KEY, triggers auto-registration.
  */
 
-import { readFileSync, existsSync } from 'fs';
-import { resolve, dirname } from 'path';
+import { readFileSync, existsSync, realpathSync } from 'fs';
+import { resolve, dirname, relative, isAbsolute, sep, basename, join } from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { parse as parseYaml } from 'yaml';
@@ -165,6 +165,9 @@ export async function loadConfig(): Promise<GatewayConfig> {
     ...platformSettings(credentials),
   };
 
+  // Saved attachments are the sender's files: never under the folder the server serves (spec 3.12)
+  if (servedBy(config.storage.attachmentsPath)) throw new Error(`ATTACHMENTS_PATH ${config.storage.attachmentsPath} is inside the served UI folder (ui/dist)`);
+
   // Validate essentials
   if (credentials?.mandrill && !config.mandrill.apiKey) {
     throw new Error('Missing mandrill.api_key in credentials');
@@ -189,6 +192,27 @@ function platformSettings(credentials: any): { platform: GatewayConfig['platform
   const { platform, error } = parsePlatform(process.env.PLATFORM_URL, process.env.COMPANY_ID, credentials?.platform?.gateway_token);
   if (error) console.error(`[CONFIG] Heartbeat refused: ${error}. The gateway reports unhealthy and sends no heartbeat`);
   return { platform, platformError: error };
+}
+
+/** The UI folder server.ts serves statically */
+export const UI_DIST_PATH = resolve(__dirname_local, '..', 'ui', 'dist');
+
+/** A path with its links resolved: the nearest folder that exists is resolved, the rest appended */
+function realish(p: string): string {
+  const abs = resolve(p);
+  const rest: string[] = [];
+  for (let cur = abs; ; cur = dirname(cur)) {
+    try { return join(realpathSync(cur), ...rest.reverse()); } catch { /* not there yet */ }
+    if (dirname(cur) === cur) return abs;
+    rest.push(basename(cur));
+  }
+}
+
+/** Is this path the served UI folder or inside it (links resolved; case ignored where the disk ignores it)? */
+export function servedBy(p: string, served = UI_DIST_PATH): boolean {
+  const fold = (x: string) => (process.platform === 'darwin' || process.platform === 'win32' ? x.toLowerCase() : x);
+  const r = relative(fold(realish(served)), fold(realish(p)));
+  return r === '' || (r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r));
 }
 
 export function getRoutingFilePath(): string {
