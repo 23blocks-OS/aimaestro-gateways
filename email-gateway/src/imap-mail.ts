@@ -172,7 +172,8 @@ export async function readBody(source: Readable, stageDir: string | null, limits
         }
         data.release();
       }
-    })());
+    // A failed cleanup must not be an unhandled rejection (it would end the process): the read fails with it
+    })().catch((err) => { writeError ??= err; }));
   });
 
   let timer: NodeJS.Timeout | undefined;
