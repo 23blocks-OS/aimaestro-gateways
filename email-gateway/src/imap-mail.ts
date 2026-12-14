@@ -116,12 +116,15 @@ function cut(s: string | false | undefined, max: number): string | null {
 
 const longer = (s: string | false | undefined, max: number) => typeof s === 'string' && s.length > max;
 
+/** The body took longer than its overall time limit: the server stalled (a connection problem, not the mail's) */
+export class BodyTimeout extends Error {}
+
 /**
  * Parse a message stream. Attachments are piped to files in `stageDir` (null: shadow mode, counted
- * and thrown away), each stopped at maxAttachmentBytes, and none past maxAttachments.
+ * and thrown away), each stopped at maxAttachmentBytes, and none past maxAttachments. A read that takes
+ * longer than `timeoutMs` in all is stopped: every stream is destroyed and BodyTimeout thrown.
  */
-export async function readBody(source: Readable, stageDir: string | null, limits: MailLimits): Promise<Body> {
-  if (stageDir) await fs.promises.mkdir(stageDir, { recursive: true, mode: 0o700 });
+export async function readBody(source: Readable, stageDir: string | null, limits: MailLimits, timeoutMs = 0): Promise<Body> {
   const parser = new MailParser({ skipHtmlToText: true, skipTextToHtml: true, skipImageLinks: true });
   const body: Body = { textBody: null, htmlBody: null, attachments: [] };
   const writes: Promise<void>[] = [];
@@ -172,8 +175,13 @@ export async function readBody(source: Readable, stageDir: string | null, limits
     })());
   });
 
+  let timer: NodeJS.Timeout | undefined;
+  let fail!: (err: Error) => void;
+  // Listeners go on before the first await: a stream that fails while the staging folder is made must not be missed
   const done = new Promise<void>((resolve, reject) => {
-    const fail = (err: Error) => {
+    fail = (err: Error) => {
+      source.unpipe(parser);
+      source.destroy();
       parser.destroy(err);
       for (const e of open) { e.content.destroy(err); e.out?.destroy(); }
       reject(err);
@@ -181,11 +189,22 @@ export async function readBody(source: Readable, stageDir: string | null, limits
     parser.once('end', resolve);
     parser.once('error', fail);
     source.once('error', fail);
+    // Closed without its end (destroyed by the mail library): never taken for a whole message
+    source.once('close', () => { if (!source.readableEnded) fail(source.errored ?? new Error('message stream closed before its end')); });
+    if (timeoutMs > 0) timer = setTimeout(() => fail(new BodyTimeout(`message body not read within ${Math.round(timeoutMs / 1000)} s`)), timeoutMs);
   });
-  source.pipe(parser);
+  done.catch(() => {}); // awaited below; a failure during mkdir must not be an unhandled rejection
   try {
+    if (stageDir) await fs.promises.mkdir(stageDir, { recursive: true, mode: 0o700 });
+    if (source.errored) throw source.errored;
+    if (source.destroyed && !source.readableEnded) throw new Error('message stream closed before its end');
+    source.pipe(parser);
     await done;
+  } catch (err) {
+    fail(err as Error);
+    throw err;
   } finally {
+    clearTimeout(timer);
     await Promise.all(writes);
   }
   if (writeError) throw writeError;

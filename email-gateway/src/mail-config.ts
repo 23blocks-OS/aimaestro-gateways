@@ -90,6 +90,8 @@ export interface MailLimits {
   maxBodyChars: number;
   /** Failed AMP deliveries before a mail is dead-lettered */
   maxSendRetries: number;
+  /** Spoofed-mail records kept in state per mailbox; the oldest are dropped and counted */
+  maxSpoofedRecords: number;
 }
 
 export interface ImapConfig {
@@ -153,6 +155,7 @@ export const DEFAULT_LIMITS: MailLimits = {
   maxAttachments: 50,
   maxBodyChars: 1_000_000,
   maxSendRetries: 5,
+  maxSpoofedRecords: 5000,
 };
 
 /** password, app_password, passwd, pass, secret, client_secret, token, access_token, api_key, apikey, private_key ... */
@@ -307,7 +310,8 @@ function parseMailbox(
   if (!NAME.test(name)) throw new ConfigError(`${where}: the name may hold letters, digits, "_" and "-" only`);
   if (!isObj(raw)) throw new ConfigError(`${where}: must be a map`);
   knownKeys(raw, ['tenant', 'host', 'port', 'credential', 'authserv_id', 'folder', 'spam', 'groups', 'default_agent', 'operator_senders', 'full_body_senders', 'alerts',
-    'smtp', 'live_aliases', 'max_fetch_bytes', 'max_header_bytes', 'max_attachment_bytes', 'max_attachments', 'max_body_chars', 'max_send_retries'], where);
+    'smtp', 'live_aliases', 'max_fetch_bytes', 'max_header_bytes', 'max_attachment_bytes', 'max_attachments', 'max_body_chars', 'max_send_retries',
+    'max_spoofed_records'], where);
   const str = (k: string, required = true): string => {
     const v = raw[k];
     if (v === undefined && !required) return '';
@@ -384,6 +388,7 @@ function parseMailbox(
     maxAttachments: positiveInt(raw.max_attachments, DEFAULT_LIMITS.maxAttachments, `${where}.max_attachments`),
     maxBodyChars: positiveInt(raw.max_body_chars, DEFAULT_LIMITS.maxBodyChars, `${where}.max_body_chars`),
     maxSendRetries: positiveInt(raw.max_send_retries, DEFAULT_LIMITS.maxSendRetries, `${where}.max_send_retries`),
+    maxSpoofedRecords: positiveInt(raw.max_spoofed_records, DEFAULT_LIMITS.maxSpoofedRecords, `${where}.max_spoofed_records`),
   };
 
   let smtp: MailboxConfig['smtp'] = null;

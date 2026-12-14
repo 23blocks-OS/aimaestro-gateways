@@ -216,12 +216,57 @@ describe('IMAP engine: groups and routing', () => {
   it('a bounce or a complaint also goes to the alert agents', async () => {
     const h = await afterFirstRun();
     h.client.folders.INBOX.messages.push(
-      m(1, { to: 'sales@acme.example', from: 'mailer-daemon@mx.example.com', extra: ['Content-Type: multipart/report; report-type=delivery-status; boundary=x'] }),
+      m(1, { to: 'sales@acme.example', from: 'mailer-daemon@mx.example.com', subject: 'CANARY-SUBJ', body: 'CANARY-BODY',
+        extra: ['Content-Type: multipart/report; report-type=delivery-status; boundary=x', 'X-Failed-Recipients: CANARY <someone@gone.example>, other@GONE.example'] }),
       m(2, { to: 'sales@acme.example', from: 'fbl@isp.example', extra: ['Content-Type: multipart/report; report-type=feedback-report; boundary=x'] }),
       m(3, { to: 'sales@acme.example' }),
     );
     await h.poll();
-    assert.deepStrictEqual(h.to(), ['acme-sales<-1', 'acme-ops<-1', 'acme-sales<-2', 'acme-ops<-2', 'acme-counsel<-2', 'acme-sales<-3']);
+    // The mail itself goes only where routing sends it
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1', 'acme-sales<-2', 'acme-sales<-3']);
+    // The alert agents get a notice built from the headers: never the report's subject or body
+    assert.deepStrictEqual(h.alerts.map((a) => `${a.target.agentName}<-${a.alert.kind}:${a.alert.uid}`), ['acme-ops<-bounce:1', 'acme-ops<-complaint:2', 'acme-counsel<-complaint:2']);
+    assert.deepStrictEqual(h.alerts[0].alert, {
+      kind: 'bounce', tenant: 'acme', mailbox: 'acme-desk', folder: 'INBOX', uid: 1, alias: 'sales@acme.example',
+      reporterDomain: 'mx.example.com', failedDomains: ['gone.example'],
+    });
+    const { buildAlertRequest } = await import('../deliver.js');
+    const req = JSON.stringify(buildAlertRequest(h.alerts[0].alert, h.alerts[0].target, { bridgeAgent: 'gw@acme', deliveryId: 'd1', now: new Date() }));
+    assert.ok(!req.includes('CANARY'), req);
+    assert.match(req, /A bounce .* mailbox acme-desk, folder INBOX, UID 1, for sales@acme.example/);
+    // A second poll sends nothing again
+    await h.poll();
+    assert.strictEqual(h.alerts.length, 3);
+  });
+
+  it('a bounce alert that AI Maestro refuses never holds the mail or the cursor (information only), and is counted', async () => {
+    const h = await afterFirstRun();
+    h.client.folders.INBOX.messages.push(m(1, { to: 'sales@acme.example', from: 'mailer-daemon@mx.example.com', extra: ['Content-Type: multipart/report; report-type=delivery-status; boundary=x'] }));
+    h.failFor.add('acme-ops');
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1']);
+    assert.strictEqual(h.alerts.length, 0);
+    assert.strictEqual(h.st.cursors['INBOX#sales'].lastUid, 1);
+    assert.strictEqual(h.st.cursors['INBOX#sales'].retries['1'], undefined);
+    assert.ok(Object.values(h.st.counters).some((d) => d['alert-failed'] === 1), JSON.stringify(h.st.counters));
+  });
+
+  it('when the mail itself is retried, its alert is retried with it and sent once', async () => {
+    const h = await afterFirstRun();
+    h.client.folders.INBOX.messages.push(m(1, { to: 'sales@acme.example', from: 'mailer-daemon@mx.example.com', extra: ['Content-Type: multipart/report; report-type=delivery-status; boundary=x'] }));
+    h.failFor.add('acme-ops');
+    h.failFor.add('acme-sales');
+    await h.poll();
+    assert.strictEqual(h.st.cursors['INBOX#sales'].retries['1'], 1);
+    assert.strictEqual(h.alerts.length, 0);
+    h.failFor.delete('acme-ops'); // the notice goes out, the mail fails again
+    await h.poll();
+    assert.strictEqual(h.alerts.length, 1);
+    assert.strictEqual(h.st.cursors['INBOX#sales'].retries['1'], 2);
+    h.failFor.clear();
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1']);
+    assert.strictEqual(h.alerts.length, 1, 'sent once');
   });
 });
 
@@ -421,6 +466,46 @@ describe('IMAP engine: trust', () => {
   });
 });
 const AUTH = 'mx.example.com';
+
+describe('IMAP engine: spoofed records cap (max_spoofed_records)', () => {
+  it('defaults to 5,000; set lower, the oldest records go and are counted', async () => {
+    const { DEFAULT_LIMITS } = await import('../mail-config.js');
+    assert.strictEqual(DEFAULT_LIMITS.maxSpoofedRecords, 5000);
+    const h = await afterFirstRun(acmeRouting({ limits: { max_spoofed_records: 2 } }));
+    h.client.folders.INBOX.messages.push(...[1, 2, 3].map((uid) => m(uid, { from: 'boss@acme.example', ar: [AR_FAIL] })));
+    await h.poll();
+    assert.deepStrictEqual(h.st.spoofed.map((r) => r.uid), [2, 3]);
+    assert.strictEqual(Object.values(h.st.counters)[0]['spoofed-records-dropped'], 1);
+    // The cap holds across a save and a restart (the store does not trim them back to another number)
+    h.restart();
+    assert.strictEqual(h.st.spoofed.length, 2);
+    // Saving never trims them to another number: 1,500 records stay 1,500 under the default cap
+    const { prune, emptyMailbox } = await import('../imap-state.js');
+    const box = emptyMailbox();
+    box.spoofed = Array.from({ length: 1500 }, (_, i) => ({ folder: 'INBOX', uid: i, messageIdHash: '-', alias: 'x', senderDomain: 'y', reason: 'z', at: '' }));
+    prune(box, Date.now());
+    assert.strictEqual(box.spoofed.length, 1500);
+  });
+});
+
+describe('IMAP engine: a stalled body read', () => {
+  it('is a connection problem (the poll backs off), never a retry or a dead letter against the mail', async () => {
+    const { Readable } = await import('node:stream');
+    const { BodyTimeout } = await import('../imap-mail.js');
+    const h = await afterFirstRun(acmeRouting({ limits: { max_send_retries: 1 } }));
+    h.client.folders.INBOX.messages.push(m(1));
+    const streams: InstanceType<typeof Readable>[] = [];
+    h.client.download = async () => { const s = new Readable({ read() {} }); streams.push(s); return s; };
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(h.poll(undefined, { bodyTimeoutMs: 50 }), (err) => err instanceof BodyTimeout);
+      assert.deepStrictEqual(h.st.cursors['INBOX#sales'].retries, {});
+      assert.strictEqual(h.st.cursors['INBOX#sales'].lastUid, 0);
+      assert.deepStrictEqual(h.st.deadLetters, []);
+    }
+    assert.ok(streams.every((s) => s.destroyed), 'every body stream was destroyed');
+    assert.deepStrictEqual(h.deliveries, []);
+  });
+});
 
 describe('IMAP engine: size caps and attachments', () => {
   it('a message over max_fetch_bytes is delivered with headers only, never downloaded', async () => {

@@ -6,7 +6,8 @@
 import fs from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
-import { sanitizeEmail, type SecurityConfig, type TrustResult } from './content-security.js';
+import { cleanHeaderText, sanitizeEmail, type SecurityConfig, type TrustResult } from './content-security.js';
+import { inspectAttachment } from './attachment-type.js';
 import { logEvent } from './api/activity-log.js';
 import { safeSegment } from './safe-path.js';
 import { errLine, clip } from './log-hygiene.js';
@@ -20,7 +21,17 @@ export interface SavedAttachment {
   type: string;
   size: number;
   path: string;
+  /** Why this file went to quarantine/ when the rest of the mail did not (its type, spec 3.12) */
+  quarantined?: string;
 }
+
+/**
+ * AI Maestro refuses a route request whose Content-Length is over 1 MiB (agents-web services/amp-service.ts,
+ * MAX_PAYLOAD_SIZE, 413 payload_too_large). A request is built to stay this far under it.
+ */
+export const ROUTE_MAX_BYTES = 1024 * 1024;
+export const ROUTE_BUDGET_BYTES = ROUTE_MAX_BYTES - 4096;
+const BODY_CUT_MARK = '\n[... cut here to fit the AI Maestro message size limit; read the whole mail in the mailbox]';
 
 export interface DeliverDeps {
   config: GatewayConfig;
@@ -58,9 +69,11 @@ export async function saveAttachments(
 
   for (const att of attachments) {
     if (att.dropped) continue;
-    let safeName = safeSegment(String(att.name).replace(/@/g, '_'), 'attachment');
+    // A file name is at most 255 bytes: the sender's name is cut well below that
+    const base = safeSegment(String(att.name).replace(/@/g, '_'), 'attachment').slice(-120);
+    let safeName = base;
     // Two attachments with one name must not overwrite each other
-    for (let i = 2; used.has(safeName); i++) safeName = `${i}-${safeSegment(String(att.name).replace(/@/g, '_'), 'attachment')}`;
+    for (let i = 2; used.has(safeName); i++) safeName = `${i}-${base}`;
     used.add(safeName);
     const filePath = path.join(dir, safeName);
 
@@ -71,8 +84,9 @@ export async function saveAttachments(
     }
 
     saved.push({ name: att.name, type: att.type, size: att.size, path: filePath });
-    console.log(`  Attachment saved: ${safeName} (${att.size} bytes) -> ${folder}/`);
   }
+  // The file name is the sender's text: the log gets a count and a size only
+  console.log(`  ${saved.length} attachment(s) saved, ${saved.reduce((n, a) => n + a.size, 0)} bytes -> ${folder}/`);
 
   const metadata = {
     savedAt: now.toISOString(),
@@ -87,7 +101,7 @@ export async function saveAttachments(
 
 /** What the activity log may hold: Mandrill keeps today's fields; IMAP never logs a subject or an outside address. */
 function logFields(email: InboundEmail): Record<string, unknown> {
-  if (email.transport === 'mandrill') return { from: email.from, to: email.alias, subject: email.subject, tenant: email.tenant };
+  if (email.transport === 'mandrill') return { from: email.from, to: email.alias, subject: cleanHeaderText(email.subject), tenant: email.tenant };
   return { from: domainOf(email.from), to: email.alias, tenant: email.tenant, mailbox: email.mailbox, uid: email.uid };
 }
 
@@ -97,20 +111,27 @@ export function buildRouteRequest(
   target: RouteResult,
   sanitized: ReturnType<typeof sanitizeEmail>,
   savedAttachments: SavedAttachment[],
-  ctx: { bridgeAgent: string; deliveryId: string; now: Date },
+  ctx: { bridgeAgent: string; deliveryId: string; now: Date; cutToFit?: boolean },
 ): AMPRouteRequest {
   const hasSecurityFlags = sanitized.flags.length > 0;
   const kept = email.attachments.filter((a) => !a.dropped);
   const dropped = email.attachments.filter((a) => a.dropped);
   const attachmentCount = email.attachments.length;
   const nowIso = ctx.now.toISOString();
-  let message = `New email from ${email.fromName || ''} <${email.from}>\nTo: ${email.alias}\nSubject: ${email.subject}`;
+  // Header text the sender wrote: one line, capped (spec 3.12); the subject is also marked unless from an operator
+  const fromName = sanitized.fromName;
+  const external = sanitized.trust.level !== 'operator';
+  let message = `New email from ${fromName || ''} <${email.from}>\nTo: ${email.alias}\nSubject: ${sanitized.subject}`;
   if (email.headersOnly) message += '\n[Message too large: only its headers were read. Open it in the mailbox to read the rest.]';
+  if (ctx.cutToFit) message += '\n[Body cut to fit the AI Maestro message size limit. Open the mail in the mailbox to read the rest.]';
   if (dropped.length > 0) message += `\n[${dropped.length} attachment(s) not saved: over the size or count limit]`;
+  const quarantined = savedAttachments.filter((a) => a.quarantined).length;
+  if (quarantined > 0) message += `\n[${quarantined} attachment(s) put in quarantine by their type]`;
 
   return {
     to: target.agentAddress,
-    subject: `[EMAIL] From: ${email.fromName || email.from} - ${email.subject}`,
+    // An outside sender's display name is never in the one-line subject an inbox list shows: only its address
+    subject: `[EMAIL]${external ? '[external]' : ''} From: ${(!external && fromName) || email.from} - ${cleanHeaderText(email.subject)}`,
     priority: target.urgent ? 'high' : 'normal',
     payload: {
       type: 'notification',
@@ -120,14 +141,14 @@ export function buildRouteRequest(
           type: 'email',
           transport: email.transport,
           sender: email.from,
-          sender_name: email.fromName,
+          sender_name: fromName,
           recipient: email.alias,
           bridge_agent: ctx.bridgeAgent,
           received_at: nowIso,
         },
         email: {
           from: email.from,
-          fromName: email.fromName,
+          fromName,
           to: email.alias,
           alias: email.alias,
           mailbox: email.mailbox,
@@ -141,17 +162,18 @@ export function buildRouteRequest(
           hasAttachments: attachmentCount > 0,
           attachmentCount,
           attachments: savedAttachments.length > 0 ? savedAttachments.map((a) => ({
-            name: a.name,
+            name: cleanHeaderText(a.name),
             type: a.type,
             size: a.size,
             path: a.path,
+            quarantined: a.quarantined,
           })) : undefined,
           attachmentsNotSaved: dropped.length > 0
-            ? dropped.map((a) => ({ name: a.name, size: a.size, reason: a.dropped }))
+            ? dropped.map((a) => ({ name: cleanHeaderText(a.name), size: a.size, reason: a.dropped }))
             : undefined,
           attachmentsFailed: kept.length > 0 && savedAttachments.length === 0 ? true : undefined,
           headersOnly: email.headersOnly || undefined,
-          truncated: email.truncated || undefined,
+          truncated: email.truncated || ctx.cutToFit || undefined,
           copy: email.copy || undefined,
           messageId: email.messageId,
           inReplyTo: email.inReplyTo,
@@ -187,12 +209,13 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
   const trustOverride: TrustResult | undefined = imap || email.spamFolder
     ? { level: email.spamFolder ? 'external' : email.trust, reason: email.spamFolder ? 'delivered from the spam folder' : email.trustReason }
     : undefined;
-  const sanitized = sanitizeEmail(
-    { from_email: email.from, from_name: email.fromName ?? undefined, subject: email.subject, text: email.textBody ?? undefined, html: email.htmlBody ?? undefined },
+  const sanitize = (e: InboundEmail) => sanitizeEmail(
+    { from_email: e.from, from_name: e.fromName ?? undefined, subject: e.subject, text: e.textBody ?? undefined, html: e.htmlBody ?? undefined },
     deps.securityConfig,
-    { spf: email.auth.spf as any, dkim: email.auth.dkim === null ? undefined : { valid: email.auth.dkim }, dmarc: email.auth.dmarc as any },
+    { spf: e.auth.spf as any, dkim: e.auth.dkim === null ? undefined : { valid: e.auth.dkim }, dmarc: e.auth.dmarc as any },
     trustOverride,
   );
+  const sanitized = sanitize(email);
   const hasSecurityFlags = sanitized.flags.length > 0;
 
   if (hasSecurityFlags) {
@@ -209,37 +232,59 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
     console.log(`  [SECURITY] Content wrapped (trust: ${sanitized.trust.level})`);
   }
 
-  let savedAttachments: SavedAttachment[] = [];
-  if (email.attachments.some((a) => !a.dropped)) {
+  const savedAttachments: SavedAttachment[] = [];
+  const kept = email.attachments.filter((a) => !a.dropped);
+  if (kept.length > 0) {
     const msgId = safeSegment(String(email.messageId || `${now.getTime()}`).replace(/[<>]/g, ''), `${now.getTime()}`);
-    const quarantine = hasSecurityFlags || email.spamFolder === true;
+    // The whole mail: a flagged injection scan or the spam folder; else each file by its type (magic bytes)
+    const mailQuarantine = hasSecurityFlags ? 'injection patterns in the text' : email.spamFolder ? 'from the spam folder' : null;
     try {
-      savedAttachments = await saveAttachments(config.storage.attachmentsPath, target.displayName, msgId, email.attachments, quarantine, now);
-      console.log(`  Saved ${savedAttachments.length} attachment(s) to ${quarantine ? 'quarantine' : 'inbox'}`);
+      const checked = await Promise.all(kept.map(async (a) => {
+        const v = await inspectAttachment(a);
+        return { ...a, type: v.type, why: mailQuarantine ? null : v.quarantine };
+      }));
+      const inbox = checked.filter((a) => !a.why);
+      const byType = checked.filter((a) => a.why);
+      if (inbox.length > 0) savedAttachments.push(...await saveAttachments(config.storage.attachmentsPath, target.displayName, msgId, inbox, mailQuarantine !== null, now));
+      if (byType.length > 0) {
+        const saved = await saveAttachments(config.storage.attachmentsPath, target.displayName, msgId, byType, true, now);
+        savedAttachments.push(...saved.map((s, i) => ({ ...s, quarantined: byType[i].why! })));
+        console.log(`  [SECURITY] ${byType.length} attachment(s) put in quarantine by their type`);
+      }
     } catch (err) {
       console.error(`  Failed to save attachments: ${errLine(err)}`);
       logEvent('error', imap ? `Failed to save attachments (${email.mailbox} UID ${email.uid})` : `Failed to save attachments for ${email.from}`, { error: (err as Error).message });
     }
   }
 
-  const ampRequest = buildRouteRequest(email, target, sanitized, savedAttachments, { bridgeAgent: config.amp.agentAddress, deliveryId, now });
-
-  const response = await fetchRoute(`${config.amp.maestroUrl}/api/v1/route`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${config.amp.apiKey}`,
-    },
-    body: JSON.stringify(signRoute(ampRequest, config.amp)),
-    signal: AbortSignal.timeout(10000),
-  }, deps.fetchImpl);
-
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`AMP route failed (${response.status}): ${clip(body, 200)}`);
+  // AI Maestro refuses a request over 1 MiB: cut the longer body (never the wrapping) until it fits, with a marker
+  const ctx = { bridgeAgent: config.amp.agentAddress, deliveryId, now, cutToFit: false };
+  const encode = (s: ReturnType<typeof sanitizeEmail>) => JSON.stringify(signRoute(buildRouteRequest(email, target, s, savedAttachments, ctx), config.amp));
+  let body = encode(sanitized);
+  let fitted = email;
+  for (let i = 0; Buffer.byteLength(body) > ROUTE_BUDGET_BYTES; i++) {
+    const over = Buffer.byteLength(body) - ROUTE_BUDGET_BYTES;
+    const key = (fitted.htmlBody?.length ?? 0) >= (fitted.textBody?.length ?? 0) ? 'htmlBody' : 'textBody';
+    const cur = fitted[key];
+    if (!cur || i >= 8) throw new Error(`route request is ${Buffer.byteLength(body)} bytes, over the AI Maestro limit of ${ROUTE_MAX_BYTES} even with the bodies cut`);
+    // The longest prefix whose own JSON bytes (escapes, UTF-8) fit: measured, not averaged, so an uneven body converges
+    const jsonBytes = (t: string) => Buffer.byteLength(JSON.stringify(t));
+    const budget = jsonBytes(cur) - over - jsonBytes(BODY_CUT_MARK) - 64;
+    let lo = 0;
+    let hi = cur.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (jsonBytes(cur.slice(0, mid)) <= budget) lo = mid; else hi = mid - 1;
+    }
+    let keep = lo;
+    if (keep > 0 && /[\ud800-\udbff]/.test(cur[keep - 1])) keep--;
+    fitted = { ...fitted, [key]: keep > 0 ? cur.slice(0, keep) + BODY_CUT_MARK : null };
+    ctx.cutToFit = true;
+    body = encode(sanitize(fitted));
   }
+  if (ctx.cutToFit) console.log(`  Body cut to fit the AI Maestro message size limit (${Buffer.byteLength(body)} bytes sent)`);
 
-  const result = await response.json() as AMPRouteResponse;
+  const result = await postRoute(body, deps);
   if (config.debug) {
     console.log(`  AMP message ID: ${result.id || 'unknown'}`);
   }
@@ -252,6 +297,77 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
     deliveryStatus: result.status,
   });
 
+  return { ampMessageId: result.id, deliveryId, status: result.status };
+}
+
+/** One signed POST /api/v1/route. Throws when AI Maestro does not take it. */
+async function postRoute(body: string, deps: DeliverDeps): Promise<AMPRouteResponse> {
+  const { config } = deps;
+  const response = await fetchRoute(`${config.amp.maestroUrl}/api/v1/route`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${config.amp.apiKey}`,
+    },
+    body,
+    signal: AbortSignal.timeout(10000),
+  }, deps.fetchImpl);
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(`AMP route failed (${response.status}): ${clip(text, 200)}`);
+  }
+  return await response.json() as AMPRouteResponse;
+}
+
+/**
+ * A bounce or a complaint, for the mailbox's alert agents (spec 3.4.2): taken from the report's headers only.
+ * Never the report's subject or body; it can be forged, so it is information only.
+ */
+export interface ReportAlert {
+  kind: 'bounce' | 'complaint';
+  tenant: string;
+  mailbox: string;
+  folder: string;
+  uid: number;
+  /** The company alias it was sent to, or '' when it matched none */
+  alias: string;
+  /** The domain of the report's From (the reporting server, as it claims) */
+  reporterDomain: string;
+  /** Domains of X-Failed-Recipients, at most 10 */
+  failedDomains: string[];
+}
+
+/** The route request for one alert (pure). */
+export function buildAlertRequest(a: ReportAlert, target: RouteResult, ctx: { bridgeAgent: string; deliveryId: string; now: Date }): AMPRouteRequest {
+  const what = a.kind === 'bounce' ? 'A bounce (delivery failure report)' : 'A complaint (spam feedback report)';
+  const failed = a.failedDomains.length > 0 ? ` Failed recipient domains: ${a.failedDomains.join(', ')}.` : '';
+  return {
+    to: target.agentAddress,
+    subject: `[EMAIL-${a.kind.toUpperCase()}] ${a.mailbox}: ${a.alias || 'no alias'}`,
+    priority: 'normal',
+    payload: {
+      type: 'notification',
+      message: `${what} arrived in mailbox ${a.mailbox}, folder ${a.folder}, UID ${a.uid}, for ${a.alias || 'no configured alias'}. ` +
+        `Reported by ${a.reporterDomain}.${failed} Reports can be forged: this is information only. Read the report in the mailbox if you need more.`,
+      context: {
+        channel: { type: 'email', transport: 'imap', bridge_agent: ctx.bridgeAgent, received_at: ctx.now.toISOString() },
+        emailReport: {
+          kind: a.kind, tenant: a.tenant, mailbox: a.mailbox, folder: a.folder, uid: a.uid, alias: a.alias || undefined,
+          reporterDomain: a.reporterDomain, failedRecipientDomains: a.failedDomains, deliveryId: ctx.deliveryId,
+        },
+      },
+    },
+  };
+}
+
+/** Send one alert to one agent. Throws when AI Maestro does not take it (the caller retries the mail). */
+export async function deliverAlert(a: ReportAlert, target: RouteResult, deps: DeliverDeps): Promise<DeliverResult> {
+  const deliveryId = randomUUID();
+  const now = deps.now?.() ?? new Date();
+  const req = buildAlertRequest(a, target, { bridgeAgent: deps.config.amp.agentAddress, deliveryId, now });
+  const result = await postRoute(JSON.stringify(signRoute(req, deps.config.amp)), deps);
+  logEvent('inbound', `Email ${a.kind} alert routed via AMP -> ${target.displayName}`, { to: a.alias, tenant: a.tenant, ampMessageId: result.id });
   return { ampMessageId: result.id, deliveryId, status: result.status };
 }
 

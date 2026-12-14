@@ -10,6 +10,7 @@ import { fakeMaestro, testConfig } from './helpers.js';
 import type { GatewayConfig } from '../types.js';
 import { parseRouting } from '../mail-config.js';
 
+const PDF = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(150_000 - 9, 3)]);
 const CREDS = { 'acme-desk': { username: 'desk@acme.example', password: 'pw' } };
 const m = (uid: number, o: Parameters<typeof rawMail>[0] = {}) => ({ uid, raw: rawMail({ messageId: `<m${uid}@outside.example>`, ...o }) });
 
@@ -209,7 +210,7 @@ describe('IMAP service with the real client against a fake IMAP server (TLS, loo
     srv.commands.length = 0;
     clock.now = new Date('2026-12-14T15:05:00Z');
     // New mail: an operator mail with an attachment to sales@, and a spam-folder mail
-    srv.folders.INBOX.messages.push(m(1, { from: 'boss@acme.example', ar: [AR_PASS], attachment: { name: 'po.pdf', content: Buffer.alloc(150_000, 3) } }));
+    srv.folders.INBOX.messages.push(m(1, { from: 'boss@acme.example', ar: [AR_PASS], attachment: { name: 'po.pdf', content: PDF } }));
     srv.folders.Spam.messages.push(m(1, { to: 'sales@acme.example', from: 'x@spam.example' }));
     await svc.tick();
 
@@ -227,10 +228,58 @@ describe('IMAP service with the real client against a fake IMAP server (TLS, loo
     assert.strictEqual(ctx.security.trust, 'operator');
     assert.strictEqual(ctx.email.attachments[0].size, 150_000);
     assert.match(ctx.email.attachments[0].path, /acme-sales\/inbox\//);
-    assert.ok(fs.readFileSync(ctx.email.attachments[0].path).equals(Buffer.alloc(150_000, 3)));
+    assert.ok(fs.readFileSync(ctx.email.attachments[0].path).equals(PDF));
     // Staging cleaned up
     assert.deepStrictEqual(fs.readdirSync(path.join(cfg.stateDir, 'tmp')), []);
   });
+
+  /** A live service on the real client against the fake server, with one mail of three chunks waiting */
+  async function midFetch(drop: 'dropMidFetch' | 'stallMidFetch') {
+    const srv = await fakeImap({ folders: { INBOX: { uidValidity: 7, messages: [] } } });
+    servers.push(srv);
+    const routing = acmeRouting({ limits: { max_send_retries: 2 } });
+    routing.imap.mailboxes['acme-desk'].host = 'localhost';
+    routing.imap.mailboxes['acme-desk'].port = srv.port;
+    const cfg = testConfig(routing, { mailboxCredentials: CREDS });
+    const clock = { now: new Date('2026-12-14T15:00:00Z') };
+    const delivered: number[] = [];
+    const logs: string[] = [];
+    const svc = new ImapService({
+      config: cfg, securityConfig: () => ({ operatorEmails: [] }),
+      makeClient: (mb, c) => new ImapFlowMailbox({ host: mb.host, port: mb.port, username: c.username, password: c.password }, { ca: TEST_CA, logoutTimeoutMs: 300 }),
+      deliver: async (email) => { delivered.push(email.uid!); },
+      now: () => clock.now, log: (l) => logs.push(l), bodyTimeoutMs: 1500,
+    });
+    await svc.tick();
+    srv.folders.INBOX.messages.push(m(1, { attachment: { name: 'a.pdf', content: PDF } }));
+    srv.options[drop] = true;
+    const state = () => JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'imap-state.json'), 'utf8')).mailboxes['acme-desk'];
+    return { srv, svc, clock, delivered, logs, state };
+  }
+
+  for (const kind of ['dropMidFetch', 'stallMidFetch'] as const) {
+    it(`${kind === 'dropMidFetch' ? 'a connection dropped' : 'a server that stalls'} mid-fetch is a connection failure: never a retry against the mail, never a dead letter`, async () => {
+      const t = await midFetch(kind);
+      // More failed polls than max_send_retries (2): each one backs off, none counts against the mail
+      for (let i = 0; i < 3; i++) {
+        t.clock.now = new Date(t.clock.now.getTime() + 15 * 60_000);
+        await t.svc.tick();
+        assert.deepStrictEqual(t.delivered, []);
+        const st = t.state();
+        assert.deepStrictEqual(st.cursors['INBOX#sales'].retries, {});
+        assert.strictEqual(st.cursors['INBOX#sales'].lastUid, 0);
+        assert.deepStrictEqual(st.deadLetters, []);
+        assert.match(t.svc.health().mailboxes['acme-desk'].lastError!, kind === 'dropMidFetch' ? /Connection not available|NoConnection/ : /not read within 2 s/);
+      }
+      assert.ok(!t.logs.some((l) => /could not be read or routed|DEAD-LETTER/.test(l)), t.logs.join('\n'));
+      // The server is well again: the mail is delivered once
+      t.srv.options[kind] = false;
+      t.clock.now = new Date(t.clock.now.getTime() + 15 * 60_000);
+      await t.svc.tick();
+      assert.deepStrictEqual(t.delivered, [1]);
+      assert.strictEqual(t.state().cursors['INBOX#sales'].lastUid, 1);
+    });
+  }
 
   it('the real client caps the header block: an oversized one is dead-lettered by UID, nothing delivered', async () => {
     const srv = await fakeImap({ folders: { INBOX: { uidValidity: 7, messages: [] } } });

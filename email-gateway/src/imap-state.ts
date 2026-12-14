@@ -73,6 +73,7 @@ export interface ImapState {
 
 export const DELIVERED_TTL_MS = 30 * 24 * 3600 * 1000;
 export const DELIVERED_MAX = 5000;
+/** Dead letters kept per mailbox (spoofed records: max_spoofed_records, trimmed where they are added) */
 const RECORDS_MAX = 1000;
 const COUNTER_DAYS = 8;
 
@@ -179,7 +180,6 @@ export function prune(mb: MailboxState, nowMs: number): void {
   let entries = Object.entries(mb.delivered).filter(([, at]) => at >= cutoff);
   if (entries.length > DELIVERED_MAX) entries = entries.sort((a, b) => a[1] - b[1]).slice(-DELIVERED_MAX);
   mb.delivered = Object.fromEntries(entries);
-  mb.spoofed = mb.spoofed.slice(-RECORDS_MAX);
   mb.deadLetters = mb.deadLetters.slice(-RECORDS_MAX);
   const days = Object.keys(mb.counters).sort();
   for (const d of days.slice(0, Math.max(0, days.length - COUNTER_DAYS))) delete mb.counters[d];

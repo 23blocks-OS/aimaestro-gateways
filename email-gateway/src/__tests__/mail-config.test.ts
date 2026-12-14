@@ -197,6 +197,14 @@ describe('routing.yaml schema: one bad mailbox does not stop the others', () => 
     assert.match(mailboxError((d) => { d.spam.mode = 'read'; }), /spam.mode/);
     assert.match(mailboxError((d) => { d.alerts.spam = ['x']; }), /only bounce and complaint/);
     assert.match(mailboxError((d) => { d.max_fetch_bytes = -1; }), /max_fetch_bytes must be a positive whole number/);
+    assert.match(mailboxError((d) => { d.max_spoofed_records = 0; }), /max_spoofed_records must be a positive whole number/);
+  });
+  it('max_spoofed_records: 5,000 unless set', () => {
+    const r = parseRouting(acme());
+    assert.strictEqual(r.imap!.mailboxes[0].limits.maxSpoofedRecords, 5000);
+    const f = acme();
+    f.imap.mailboxes['acme-desk'].max_spoofed_records = 200;
+    assert.strictEqual(parseRouting(f).imap!.mailboxes.find((m) => m.name === 'acme-desk')!.limits.maxSpoofedRecords, 200);
   });
   it('a business-hours schedule without business_hours', () => {
     const f = acme();

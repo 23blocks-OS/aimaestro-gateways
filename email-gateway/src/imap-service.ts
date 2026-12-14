@@ -14,7 +14,7 @@ import { ImapFlowMailbox, isAuthFailure, type MailboxClient } from './imap-clien
 import { MailboxPoll, FirstRunRefused, cursorKey, SPAM_CURSOR, type Due } from './imap-engine.js';
 import { isDue } from './imap-schedule.js';
 import { StateStore, StateCorruptError, emptyCursor, readSeedFile, count } from './imap-state.js';
-import { deliverInbound } from './deliver.js';
+import { deliverAlert, deliverInbound, type ReportAlert } from './deliver.js';
 import { resolveImapAgents, type RouteResult } from './router.js';
 import { errLine } from './log-hygiene.js';
 import { FailureTracker } from './failure-tracker.js';
@@ -35,10 +35,13 @@ export interface ServiceDeps {
   securityConfig: () => SecurityConfig;
   makeClient?: (mb: MailboxConfig, cred: MailboxCredential) => MailboxClient;
   deliver?: (email: InboundEmail, target: RouteResult) => Promise<unknown>;
+  alert?: (a: ReportAlert, target: RouteResult) => Promise<unknown>;
   now?: () => Date;
   log?: (line: string) => void;
   tickMs?: number;
   seedFile?: string;
+  /** Test seam: the overall time limit of one body read (default BODY_TIMEOUT_MS) */
+  bodyTimeoutMs?: number;
 }
 
 /** One mailbox as monitoring sees it (health.ts); the state is read, never changed */
@@ -214,6 +217,7 @@ export class ImapService {
         save: () => store.save(),
         resolve: (alias, from, tenant, authenticated) => resolveImapAgents(alias, from, tenant, this.d.config, authenticated),
         deliver: (email, target) => this.deliver(email, target),
+        alert: this.d.alert ?? ((a, target) => deliverAlert(a, target, { config: this.d.config, securityConfig: this.d.securityConfig() })),
         shadow: this.mode === 'shadow',
         stageRoot: this.tmpDir(),
         // Spec 3.2: in live mode a mailbox with no state takes a first run only while none of its aliases is live
@@ -223,6 +227,7 @@ export class ImapService {
         now: this.now,
         log: this.log,
         seed: seedFor ? (folder) => seedFor[folder] : undefined,
+        bodyTimeoutMs: this.d.bodyTimeoutMs,
       }).run(due, imap.schedules);
       this.backoff.delete(mb.name);
     } catch (err) {

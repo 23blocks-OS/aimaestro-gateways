@@ -3,6 +3,32 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: untrusted content follow-ups)
+
+### email-gateway 0.2.3
+
+- Subject (spec 3.12): one function for both transports makes it one line (control characters, CR and LF out) and
+  cuts it to 200 characters; for a non-operator sender it is wrapped in `<external-content>` in `payload.message` and
+  `context.email.subject`, and the AMP subject starts `[EMAIL][external]`. The display name gets the same cleaning
+  and marking, and is scanned with the subject and body; an outside sender's AMP subject shows its address, not its
+  name. Zero-width and Unicode tag characters are removed too.
+- Attachments: the type comes from the file's own bytes (`src/attachment-type.ts`, no new dependency), on both
+  transports. Executables, scripts, installers, disk images, archives, Office files with macros (legacy OLE2 files
+  too), a dangerous extension or declared type, and content that does not match its declared type or extension go
+  to `quarantine/`, listed with `quarantined: <reason>`. A ZIP whose directory cannot be trusted (a second end record,
+  a comment that does not close the file) is an archive. HTML, SVG and other active formats count as dangerous. The deliver log has a count and a size, not the file name.
+- IMAP: a body read has an overall time limit (5 minutes); a stalled server is a connection problem (backoff), and
+  every stream is destroyed. A stream that failed before the reader listened, or closed without its end, is no
+  longer taken for a whole message (it hung the poll). LOGOUT on a stalled connection waits 5 seconds at most.
+- IMAP: a dropped connection (imapflow `NoConnection`, connection marked unusable) never counts as a delivery retry,
+  so network trouble never dead-letters a mail; tested against a fake server that drops and one that stalls mid-fetch.
+- Bounce and complaint alert agents get a short notice built from the report's headers (mailbox, folder, UID, alias,
+  reporting domain, failed recipient domains), never the report itself; each is its own delivery. A notice is
+  information only: one that fails is counted (`alert-failed`) and never holds the mail or the cursor.
+- `imap.mailboxes.<name>.max_spoofed_records` (default 5,000, was a fixed 1,000).
+- A route request stays under AI Maestro's 1 MiB limit: the longer body is cut with a marker (body and message),
+  `context.email.truncated` set; never refused for its size.
+
 ## 2026-12-14 (email: mail health and the platform heartbeat)
 
 ### email-gateway 0.2.2
