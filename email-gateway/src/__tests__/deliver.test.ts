@@ -151,6 +151,13 @@ describe('IMAP mail through the shared delivery', () => {
     assert.strictEqual(fs.readFileSync(c.email.attachments[0].path, 'utf8'), 'file-bytes');
   });
 
+  it('copy and truncated reach context.email; absent when not set', async () => {
+    await deliverInbound(imapMail({ copy: true, truncated: true }), target, deps());
+    assert.deepStrictEqual([last().payload.context.email.copy, last().payload.context.email.truncated], [true, true]);
+    await deliverInbound(imapMail(), target, deps());
+    assert.ok(!('copy' in last().payload.context.email) || last().payload.context.email.copy === undefined);
+  });
+
   it('urgent routes go out with priority high', async () => {
     await deliverInbound(imapMail(), { ...target, urgent: true }, deps());
     assert.strictEqual(last().priority, 'high');

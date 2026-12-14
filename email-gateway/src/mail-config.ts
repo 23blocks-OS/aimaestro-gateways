@@ -68,7 +68,7 @@ export interface MailboxConfig {
   /** SMTP host for send-as through this mailbox (implicit TLS); null: no send-as through it */
   smtp: { host: string; port: number } | null;
   /** Cut-over (spec section 8): aliases live on the gateway from a UID; an `untilUid` means rolled back */
-  liveAliases: { alias: string; fromUid: number; untilUid: number | null }[];
+  liveAliases: { alias: string; fromUid: number; untilUid: number | null; folder: string }[];
 }
 
 export interface MailLimits {
@@ -352,7 +352,7 @@ function parseMailbox(
   const liveAliases = ((raw.live_aliases ?? []) as unknown[]).map((l, i) => {
     const lw = `${where}.live_aliases[${i}]`;
     if (!isObj(l)) throw new ConfigError(`${lw}: must be { alias, from_uid, until_uid? }`);
-    knownKeys(l, ['alias', 'from_uid', 'until_uid'], lw);
+    knownKeys(l, ['alias', 'from_uid', 'until_uid', 'folder'], lw);
     const alias = String(l.alias ?? '').trim().toLowerCase();
     if (alias !== 'default' && !ADDRESS.test(alias)) throw new ConfigError(`${lw}.alias: "${String(l.alias)}" is not an email address or default`);
     if (alias !== 'default' && !seen.has(alias)) throw new ConfigError(`${lw}.alias: ${alias} is in no group of this mailbox`);
@@ -360,7 +360,11 @@ function parseMailbox(
     if (l.until_uid !== undefined && (!Number.isInteger(l.until_uid) || l.until_uid < l.from_uid)) {
       throw new ConfigError(`${lw}.until_uid must be a whole number not below from_uid`);
     }
-    return { alias, fromUid: l.from_uid as number, untilUid: (l.until_uid as number | undefined) ?? null };
+    // folder: defaults to the mailbox's folder; UIDs are per folder (a spam folder in mode deliver needs its own entries)
+    if (l.folder !== undefined && (typeof l.folder !== 'string' || !l.folder.trim())) throw new ConfigError(`${lw}.folder must be a folder name`);
+    const lf = l.folder === undefined ? folder : (l.folder as string).trim();
+    if (lf !== folder && spamFolder !== 'auto' && lf !== spamFolder) throw new ConfigError(`${lw}.folder: ${lf} is not a folder this mailbox reads`);
+    return { alias, fromUid: l.from_uid as number, untilUid: (l.until_uid as number | undefined) ?? null, folder: lf };
   });
 
   return {

@@ -19,6 +19,10 @@ export interface RouteResult {
   matchType: 'email-index' | 'exact' | 'default' | 'from-rule' | 'mailbox-default';
   /** The alias is marked urgent in routing.yaml */
   urgent?: boolean;
+  /** One of several agents of the route: context.email.copy */
+  copy?: boolean;
+  /** A sender rule matched the From address, but the sender was not authenticated, so it was not applied */
+  fromRuleSkipped?: boolean;
 }
 
 interface EmailIndexEntry {
@@ -34,6 +38,7 @@ type EmailIndex = Record<string, EmailIndexEntry>;
 // Cached email index
 let cachedIndex: EmailIndex | null = null;
 let cacheTimestamp = 0;
+let cachedUrl = '';
 const CACHE_TTL_MS = 60_000;
 
 /**
@@ -48,7 +53,7 @@ export function buildAddress(agentName: string, tenant: string): string {
  */
 export async function fetchEmailIndex(config: GatewayConfig): Promise<EmailIndex> {
   const now = Date.now();
-  if (cachedIndex && (now - cacheTimestamp) < CACHE_TTL_MS) {
+  if (cachedIndex && cachedUrl === config.amp.maestroUrl && (now - cacheTimestamp) < CACHE_TTL_MS) {
     return cachedIndex;
   }
 
@@ -62,6 +67,7 @@ export async function fetchEmailIndex(config: GatewayConfig): Promise<EmailIndex
 
   cachedIndex = await response.json() as EmailIndex;
   cacheTimestamp = now;
+  cachedUrl = config.amp.maestroUrl;
   return cachedIndex;
 }
 
@@ -131,7 +137,8 @@ function local(agent: string, matchType: RouteResult['matchType'], config: Gatew
 
 /**
  * Every agent a mail to `alias` from `fromAddress` goes to, in this order:
- *   1. a from_rule of the alias's route that matches the sender (the sender only picks the route, never the trust)
+ *   1. a from_rule of the alias's route that matches the sender, only when the receiving server
+ *      authenticated the sender (spec 3.4: otherwise anyone picks the agent by writing a From)
  *   2. the route's `agents` list when it names more than one (a copy to each)
  *   3. resolveRoute: AI Maestro's email index, the route's agent, the tenant default
  * Empty when nothing routes it.
@@ -141,15 +148,45 @@ export async function resolveAgents(
   fromAddress: string,
   tenant: string,
   config: GatewayConfig,
+  senderAuthenticated: boolean,
 ): Promise<RouteResult[]> {
   const key = alias.trim().toLowerCase();
   const route = config.routing.routes[key];
   const urgent = route?.urgent === true;
+  const rule = route?.fromRules.find((r) => senderMatches(fromAddress, r.from));
+  if (rule && senderAuthenticated) return rule.agents.map((a, i) => ({ ...local(a, 'from-rule', config, urgent), ...(i > 0 ? { copy: true } : {}) }));
+  const skipped = rule ? { fromRuleSkipped: true } : {};
+  if (route && route.agents.length > 1) return route.agents.map((a, i) => ({ ...local(a, 'exact', config, urgent), ...(i > 0 ? { copy: true } : {}), ...skipped }));
+  const one = await resolveRoute(key, tenant, config);
+  return one ? [{ ...one, urgent, ...skipped }] : [];
+}
+
+/**
+ * IMAP routing (spec 3.4 step 2): a routes entry is the authority (copies, sender rules, urgent). An alias with no
+ * route uses AI Maestro's email index; if the index cannot be reached this throws, so the mail is retried rather
+ * than sent to the tenant default. An alias the index does not know goes to the tenant default.
+ */
+export async function resolveImapAgents(
+  alias: string,
+  fromAddress: string,
+  tenant: string,
+  config: GatewayConfig,
+  senderAuthenticated: boolean,
+): Promise<RouteResult[]> {
+  const key = alias.trim().toLowerCase();
+  const route = config.routing.routes[key];
   if (route) {
     const rule = route.fromRules.find((r) => senderMatches(fromAddress, r.from));
-    if (rule) return rule.agents.map((a) => local(a, 'from-rule', config, urgent));
-    if (route.agents.length > 1) return route.agents.map((a) => local(a, 'exact', config, urgent));
+    const byRule = !!rule && senderAuthenticated;
+    const skipped = rule && !senderAuthenticated ? { fromRuleSkipped: true } : {};
+    return (byRule ? rule!.agents : route.agents).map((a, i) => ({
+      ...local(a, byRule ? 'from-rule' : 'exact', config, route.urgent), ...(i > 0 ? { copy: true } : {}), ...skipped,
+    }));
   }
-  const one = await resolveRoute(key, tenant, config);
-  return one ? [{ ...one, urgent }] : [];
+  const entry = (await fetchEmailIndex(config))[key];
+  if (entry) {
+    return [{ agentAddress: entry.address || buildAddress(entry.agentName, config.amp.tenant), agentName: entry.agentName, displayName: entry.displayName || entry.agentName, matchType: 'email-index' }];
+  }
+  const d = config.routing.defaults[tenant];
+  return d ? [local(d.agent, 'default', config, false)] : [];
 }
