@@ -329,7 +329,10 @@ async function main(): Promise<void> {
   });
 
   // Start outbound poller
-  const stopPoller = startOutboundPoller(config);
+  // Without a Mandrill key a reply would fail and its request file would be deleted unanswered: do not take them
+  const stopPoller = config.mandrill.apiKey
+    ? startOutboundPoller(config)
+    : (console.warn('[OUTBOUND] No Mandrill key: outbound replies are not polled (they wait in the AMP inbox)'), () => {});
 
   // Graceful shutdown
   const shutdown = async (signal: string) => {

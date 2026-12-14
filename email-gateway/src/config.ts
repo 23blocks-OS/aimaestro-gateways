@@ -17,7 +17,7 @@ import { parse as parseYaml } from 'yaml';
 import { bootstrapAMP } from './amp-bootstrap.js';
 import { parseSpamDropScore } from './inbound-guard.js';
 import type { GatewayConfig } from './types.js';
-import { ConfigError, parseMailboxCredentials, parseMailMode, parseRouting, requireCredentials, type RoutingConfig } from './mail-config.js';
+import { ConfigError, parseMailboxCredentials, parseMailMode, parseRouting, requireCredentials, type MailMode, type RoutingConfig } from './mail-config.js';
 
 const __filename_local = fileURLToPath(import.meta.url);
 const __dirname_local = dirname(__filename_local);
@@ -114,9 +114,10 @@ export async function loadConfig(): Promise<GatewayConfig> {
   if (routing.imap && imapMode !== 'off') requireCredentials(routing.imap, mailboxCredentials);
   logImapConfigErrors(routing);
 
-  // Mandrill stays required unless the company runs on IMAP (routing.yaml has an imap section)
-  if (!credentials?.mandrill && !routing.imap) {
-    throw new Error(`Missing mandrill section in credentials file: ${credentialsPath}`);
+  // Mandrill stays required unless the company really runs on IMAP: the transport is on and at
+  // least one mailbox starts. Otherwise the gateway would start with no inbound path at all.
+  if (!credentials?.mandrill && !imapCarriesInbound(routing, imapMode)) {
+    throw new Error(`Missing mandrill section in credentials file: ${credentialsPath} (it may be left out only when MAIL_IMAP_MODE is shadow or live and at least one IMAP mailbox is valid)`);
   }
   const mandrill = credentials?.mandrill ?? {};
 
@@ -176,6 +177,11 @@ export async function loadConfig(): Promise<GatewayConfig> {
 
 export function getRoutingFilePath(): string {
   return process.env.ROUTING_FILE || resolve(__dirname_local, '..', 'routing.yaml');
+}
+
+/** IMAP is on and has at least one mailbox that will start. */
+export function imapCarriesInbound(routing: RoutingConfig, mode: MailMode): boolean {
+  return mode !== 'off' && !!routing.imap && !routing.imap.error && routing.imap.mailboxes.length > 0;
 }
 
 /** Read and validate routing.yaml. Throws on a file-scope error (see mail-config.ts). */

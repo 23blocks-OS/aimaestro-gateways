@@ -8,7 +8,7 @@ import { Router, Request, Response } from 'express';
 import { readFile, writeFile } from 'fs/promises';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { stringify as yamlStringify, parse as yamlParse } from 'yaml';
+import { parse as yamlParse, parseDocument } from 'yaml';
 import { ConfigError, parseRouting } from '../mail-config.js';
 import type { GatewayConfig } from '../types.js';
 import { reloadRouting, getRoutingFilePath } from '../config.js';
@@ -105,15 +105,27 @@ export function createConfigRouter(
       throw err;
     }
 
-    const yamlContent = yamlStringify(routingData, { indent: 2 });
-    await writeFile(routingPath, yamlContent, 'utf-8');
+    // Edit the parsed document, so comments and the rest of the hand-written file survive
+    const doc = parseDocument(await readFile(routingPath, 'utf-8').catch(() => ''));
+    if (!doc.contents) doc.contents = doc.createNode({}) as any;
+    for (const k of ['routes', 'defaults'] as const) {
+      if (routingData[k] === undefined) doc.delete(k);
+      else doc.set(k, doc.createNode(routingData[k]));
+    }
+    await writeFile(routingPath, doc.toString({ indent: 2 }), 'utf-8');
 
-    reloadRouting(config);
+    try {
+      reloadRouting(config);
+    } catch (err) {
+      return res.status(500).json({ error: `saved, but the reload failed: ${(err as Error).message}` });
+    }
 
     res.json({
       ok: true,
       routes: routingData.routes ?? {},
       defaults: routingData.defaults ?? {},
+      // A routes change can stop a mailbox (an alias left with no route): say so
+      imapErrors: config.routing.imap ? { section: config.routing.imap.error, mailboxes: config.routing.imap.mailboxErrors } : undefined,
     });
   });
 

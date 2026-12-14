@@ -6,7 +6,11 @@ import { fakeMaestro, testConfig } from './helpers.js';
 // One fake AI Maestro for the file: the router caches the email index for a minute.
 let maestro: Awaited<ReturnType<typeof fakeMaestro>>;
 before(async () => {
-  maestro = await fakeMaestro({ index: { 'hello@acme.example': { agentId: '1', agentName: 'acme-hello', displayName: 'Hello', primary: true } } });
+  maestro = await fakeMaestro({ index: {
+    'hello@acme.example': { agentId: '1', agentName: 'acme-hello', displayName: 'Hello', primary: true },
+    'security@acme.example': { agentId: '2', agentName: 'acme-indexed', displayName: 'Indexed', primary: true },
+    'dev@acme.example': { agentId: '3', agentName: 'acme-indexed', displayName: 'Indexed', primary: true },
+  } });
 });
 after(async () => { await maestro.close(); });
 
@@ -32,14 +36,19 @@ describe('resolveAgents', () => {
     const r = await resolveAgents('security@acme.example', 'someone@outside.example', 'acme', cfg());
     assert.deepStrictEqual(names(r), ['acme-security', 'acme-counsel']);
   });
+  it('an explicit copy list or a matching sender rule wins over the email index; otherwise the index decides', async () => {
+    assert.deepStrictEqual(names(await resolveAgents('security@acme.example', 'a@b.example', 'acme', cfg())), ['acme-security', 'acme-counsel']);
+    assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'noreply@ci.example', 'acme', cfg())), ['acme-ci']);
+    assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'someone@else.example', 'acme', cfg())), ['acme-indexed']);
+  });
   it('a sender rule sends one sender to a different agent than the alias owner', async () => {
     assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'noreply@ci.example', 'acme', cfg())), ['acme-ci']);
     assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'NoReply@CI.example', 'acme', cfg())), ['acme-ci']);
     assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', 'bot@builds.example', 'acme', cfg())), ['acme-ci', 'acme-ops']);
   });
-  it('negative control: other senders, look-alikes and subdomains go to the owner', async () => {
+  it('negative control: other senders, look-alikes and subdomains get the normal lookup (here the index)', async () => {
     for (const from of ['someone@ci.example', 'noreply@ci.example.evil', 'xnoreply@ci.example', 'bot@x.builds.example', '']) {
-      assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', from, 'acme', cfg())), ['acme-dev'], from);
+      assert.deepStrictEqual(names(await resolveAgents('dev@acme.example', from, 'acme', cfg())), ['acme-indexed'], from);
     }
   });
   it('urgent comes from the route', async () => {

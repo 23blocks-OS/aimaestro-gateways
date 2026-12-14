@@ -93,13 +93,37 @@ describe('routing.yaml schema: a valid company file', () => {
 });
 
 describe('routing.yaml schema: the whole file is refused', () => {
-  for (const key of ['password', 'app_password', 'secret', 'token', 'Password']) {
+  for (const key of ['password', 'app_password', 'secret', 'token', 'Password', 'passwd', 'pass', 'api_key', 'apikey', 'access_token', 'client_secret', 'private_key']) {
     it(`a "${key}" key anywhere in the file`, () => {
       const f = acme();
       f.imap.mailboxes['acme-desk'][key] = 'x';
       assert.throws(() => parseRouting(f), (e: Error) => e instanceof ConfigError && e.message.includes(`imap.mailboxes.acme-desk.${key}`));
     });
   }
+  it('names that only look alike are not secrets', () => {
+    assert.deepStrictEqual(secretKeyPaths({ credential: 'x', passport: 1, token_count: 2, compass: 3 }), []);
+  });
+  it('a typo in any key is refused, not ignored', () => {
+    const at = (mutate: (f: any) => void) => { const f = acme(); mutate(f); return f; };
+    assert.throws(() => parseRouting(at((f) => { f.route = {}; })), /routing file: unknown key "route"/);
+    assert.throws(() => parseRouting(at((f) => { f.routes['dev@acme.example'].from_rule = []; })), /unknown key "from_rule"/);
+    assert.throws(() => parseRouting(at((f) => { f.routes['support@acme.example'].urgnet = true; })), /unknown key "urgnet"/);
+    assert.throws(() => parseRouting(at((f) => { f.routes['dev@acme.example'].from_rules[0].agnet = 'x'; })), /unknown key "agnet"/);
+    assert.match(parseRouting(at((f) => { f.imap.bussiness_hours = {}; })).imap!.error!, /unknown key "bussiness_hours"/);
+    assert.match(parseRouting(at((f) => { f.imap.schedules['fast-24x7'].windw = 'x'; })).imap!.error!, /unknown key "windw"/);
+    const mb = (mutate: (d: any) => void) => parseRouting(at((f) => mutate(f.imap.mailboxes['acme-desk']))).imap!.mailboxErrors['acme-desk'];
+    assert.match(mb((d) => { d.alert = {}; }), /unknown key "alert"/);
+    assert.match(mb((d) => { d.spam.mod = 'count'; }), /unknown key "mod"/);
+    assert.match(mb((d) => { d.groups.sales.alias = []; }), /unknown key "alias"/);
+    // The UI's host key, and the sections other parts own, are accepted
+    assert.doesNotThrow(() => parseRouting(at((f) => { f.routes['sales@acme.example'].host = 'h'; f.imap.outbound = {}; f.imap.timers = {}; })));
+  });
+  it('agent names are AMP names: letters, digits, _ and - only', () => {
+    for (const bad of ['a b', 'x@y', '../x', '']) {
+      assert.throws(() => parseRouting({ routes: { 'a@acme.example': { agent: bad } } }), /agent names may hold/, bad);
+    }
+    assert.match(parseRouting({ defaults: { acme: { agent: 'd' } }, imap: { hold: ['a/b'] } }).imap!.error!, /agent names may hold/);
+  });
   it('negative control: the same file without the secret parses', () => {
     assert.doesNotThrow(() => parseRouting(acme()));
     assert.deepStrictEqual(secretKeyPaths(acme()), []);

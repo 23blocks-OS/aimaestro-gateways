@@ -10,7 +10,8 @@ import { createConfigRouter } from '../api/config-api.js';
 import { testConfig, tmpDir } from './helpers.js';
 
 const file = path.join(tmpDir(), 'routing.yaml');
-const original = `routes:
+const original = `# Acme routing: keep this comment
+routes:
   "sales@acme.example":
     agent: acme-sales
   "security@acme.example":
@@ -59,6 +60,15 @@ describe('PATCH /api/config/routing', () => {
     assert.ok(written.imap?.mailboxes?.['acme-desk'], 'imap section kept');
     assert.deepStrictEqual(written.routes['security@acme.example'], { agents: ['acme-security', 'acme-counsel'] });
     assert.strictEqual(written.routes['jobs@acme.example'].agent, 'acme-hr');
+    assert.match(fs.readFileSync(file, 'utf8'), /# Acme routing: keep this comment/);
+  });
+
+  it('a routes change that stops a mailbox says so', async () => {
+    // Drop the route and the tenant default the mailbox's alias needs
+    const res = await patch({ routes: { 'jobs@acme.example': { agent: 'acme-hr' } }, defaults: {} });
+    assert.strictEqual(res.status, 200);
+    const body = await res.json() as any;
+    assert.match(body.imapErrors.mailboxes['acme-desk'], /alias sales@acme.example has no route/);
   });
 
   it('an invalid route is refused before the file is written', async () => {

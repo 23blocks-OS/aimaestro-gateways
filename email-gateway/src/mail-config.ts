@@ -113,21 +113,29 @@ export const DEFAULT_LIMITS: MailLimits = {
   maxSendRetries: 5,
 };
 
-const SECRET_KEYS = new Set(['password', 'app_password', 'secret', 'token']);
+/** password, app_password, passwd, pass, secret, client_secret, token, access_token, api_key, apikey, private_key ... */
+const SECRET_KEY = /(^|_)(password|passwd|pass|secret|token|apikey|api_key|private_key)$/i;
 const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 const ADDRESS = /^[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+$/;
-const NAME = /^[a-zA-Z0-9_.-]+$/;
+/** Agent and mailbox names: what an AMP agent name and a state key may hold */
+const NAME = /^[a-zA-Z0-9_-]+$/;
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 
 export class ConfigError extends Error {}
+
+/** Refuse keys the schema does not know: a typo (from_rule, urgnet) must not silently do nothing. */
+function knownKeys(obj: Record<string, unknown>, allowed: string[], where: string): void {
+  const extra = Object.keys(obj).filter((k) => !allowed.includes(k));
+  if (extra.length > 0) throw new ConfigError(`${where}: unknown key ${extra.map((k) => `"${k}"`).join(', ')} (allowed: ${allowed.join(', ')})`);
+}
 
 /** Every key path in the value whose last segment is a secret's name. */
 export function secretKeyPaths(value: unknown, at = ''): string[] {
   if (Array.isArray(value)) return value.flatMap((v, i) => secretKeyPaths(v, `${at}[${i}]`));
   if (!isObj(value)) return [];
   return Object.entries(value).flatMap(([k, v]) => [
-    ...(SECRET_KEYS.has(k.toLowerCase()) ? [`${at}${at ? '.' : ''}${k}`] : []),
+    ...(SECRET_KEY.test(k) ? [`${at}${at ? '.' : ''}${k}`] : []),
     ...secretKeyPaths(v, `${at}${at ? '.' : ''}${k}`),
   ]);
 }
@@ -151,7 +159,7 @@ function parseHhmm(raw: unknown): number | null {
 function agentList(raw: unknown, where: string): string[] {
   const list = Array.isArray(raw) ? raw : raw === undefined ? [] : [raw];
   for (const a of list) {
-    if (typeof a !== 'string' || !a.trim()) throw new ConfigError(`${where}: agent names must be non-empty strings`);
+    if (typeof a !== 'string' || !NAME.test(a.trim())) throw new ConfigError(`${where}: agent names may hold letters, digits, "_" and "-" only (got ${JSON.stringify(a)})`);
   }
   return list.map((a: string) => a.trim());
 }
@@ -173,6 +181,8 @@ function parseRoutes(raw: unknown): Record<string, RouteEntry> {
     const where = `routes."${addr}"`;
     if (!ADDRESS.test(key)) throw new ConfigError(`${where}: not an email address`);
     if (!isObj(t)) throw new ConfigError(`${where}: must be { agent } or { agents }`);
+    // host: written by the management UI, unused
+    knownKeys(t, ['agent', 'agents', 'from_rules', 'urgent', 'host'], where);
     if (t.agent !== undefined && t.agents !== undefined) throw new ConfigError(`${where}: give agent or agents, not both`);
     const agents = agentList(t.agent ?? t.agents, where);
     if (agents.length === 0) throw new ConfigError(`${where}: no agent`);
@@ -180,6 +190,7 @@ function parseRoutes(raw: unknown): Record<string, RouteEntry> {
     const fromRules = ((t.from_rules ?? []) as unknown[]).map((r, i) => {
       const w = `${where}.from_rules[${i}]`;
       if (!isObj(r)) throw new ConfigError(`${w}: must be { from, agent }`);
+      knownKeys(r, ['from', 'agent', 'agents'], w);
       if (r.agent !== undefined && r.agents !== undefined) throw new ConfigError(`${w}: give agent or agents, not both`);
       const ruleAgents = agentList(r.agent ?? r.agents, w);
       if (ruleAgents.length === 0) throw new ConfigError(`${w}: no agent`);
@@ -197,14 +208,18 @@ function parseDefaults(raw: unknown): Record<string, DefaultEntry> {
   if (!isObj(raw)) throw new ConfigError('defaults must be a map of tenant -> { agent }');
   const out: Record<string, DefaultEntry> = {};
   for (const [tenant, t] of Object.entries(raw)) {
-    if (!isObj(t) || typeof t.agent !== 'string' || !t.agent.trim()) throw new ConfigError(`defaults.${tenant}: must be { agent }`);
-    out[tenant] = { agent: t.agent.trim() };
+    if (!isObj(t)) throw new ConfigError(`defaults.${tenant}: must be { agent }`);
+    knownKeys(t, ['agent', 'host'], `defaults.${tenant}`);
+    const [agent] = agentList(t.agent, `defaults.${tenant}`);
+    if (!agent) throw new ConfigError(`defaults.${tenant}: must be { agent }`);
+    out[tenant] = { agent };
   }
   return out;
 }
 
 function parseSchedule(raw: unknown, where: string): Schedule {
   if (!isObj(raw)) throw new ConfigError(`${where}: must be { every, window? }`);
+  knownKeys(raw, ['every', 'window'], where);
   const everyMs = parseDuration(raw.every);
   if (everyMs === null) throw new ConfigError(`${where}.every must be a duration of at least 1m ("5m", "1h")`);
   if (raw.window !== undefined && raw.window !== 'business_hours') throw new ConfigError(`${where}.window must be business_hours`);
@@ -214,6 +229,7 @@ function parseSchedule(raw: unknown, where: string): Schedule {
 function parseBusinessHours(raw: unknown): BusinessHours | null {
   if (raw === undefined || raw === null) return null;
   if (!isObj(raw) || !Array.isArray(raw.days)) throw new ConfigError('imap.business_hours must be { days, start, end }');
+  knownKeys(raw, ['days', 'start', 'end'], 'imap.business_hours');
   const days = raw.days.map((d: unknown) => DAYS.indexOf(String(d).toLowerCase()));
   if (days.length === 0 || days.some((d: number) => d < 0)) throw new ConfigError('imap.business_hours.days must be day names (mon, tue, ...)');
   const startMin = parseHhmm(raw.start);
@@ -236,8 +252,10 @@ function parseMailbox(
   ctx: { schedules: Record<string, Schedule>; businessHours: BusinessHours | null; routes: Record<string, RouteEntry>; defaults: Record<string, DefaultEntry> },
 ): MailboxConfig {
   const where = `imap.mailboxes.${name}`;
-  if (!NAME.test(name)) throw new ConfigError(`${where}: the name may hold letters, digits, ".", "_" and "-" only`);
+  if (!NAME.test(name)) throw new ConfigError(`${where}: the name may hold letters, digits, "_" and "-" only`);
   if (!isObj(raw)) throw new ConfigError(`${where}: must be a map`);
+  knownKeys(raw, ['tenant', 'host', 'port', 'credential', 'authserv_id', 'folder', 'spam', 'groups', 'default_agent', 'operator_senders', 'alerts',
+    'max_fetch_bytes', 'max_header_bytes', 'max_attachment_bytes', 'max_attachments', 'max_body_chars', 'max_send_retries'], where);
   const str = (k: string, required = true): string => {
     const v = raw[k];
     if (v === undefined && !required) return '';
@@ -253,6 +271,7 @@ function parseMailbox(
 
   const spamRaw = raw.spam ?? {};
   if (!isObj(spamRaw)) throw new ConfigError(`${where}.spam must be a map`);
+  knownKeys(spamRaw, ['folder', 'mode', 'every'], `${where}.spam`);
   const mode = (spamRaw.mode ?? 'count') as SpamMode;
   if (!['ignore', 'count', 'deliver'].includes(mode)) throw new ConfigError(`${where}.spam.mode must be ignore, count or deliver`);
   const spamEvery = parseDuration(spamRaw.every ?? '30m');
@@ -265,6 +284,7 @@ function parseMailbox(
   const groups: ImapGroup[] = Object.entries(raw.groups).map(([gname, g]) => {
     const gw = `${where}.groups.${gname}`;
     if (!isObj(g)) throw new ConfigError(`${gw}: must be { schedule, aliases }`);
+    knownKeys(g, ['schedule', 'aliases', 'default'], gw);
     if (typeof g.schedule !== 'string' || !ctx.schedules[g.schedule]) throw new ConfigError(`${gw}.schedule: unknown schedule "${g.schedule}"`);
     if (ctx.schedules[g.schedule].window && !ctx.businessHours) throw new ConfigError(`${gw}.schedule uses business_hours, but imap.business_hours is not set`);
     if (g.aliases !== undefined && !Array.isArray(g.aliases)) throw new ConfigError(`${gw}.aliases must be a list`);
@@ -285,7 +305,7 @@ function parseMailbox(
   const defaults = groups.filter((g) => g.isDefault);
   if (defaults.length !== 1) throw new ConfigError(`${where}: exactly one group must be default: true (found ${defaults.length})`);
 
-  const defaultAgent = raw.default_agent === undefined ? null : str('default_agent');
+  const defaultAgent = raw.default_agent === undefined ? null : agentList(raw.default_agent, `${where}.default_agent`)[0];
   if (!defaultAgent && !ctx.defaults[tenant]) {
     throw new ConfigError(`${where}: unmatched mail has nowhere to go (set default_agent or defaults.${tenant})`);
   }
@@ -323,6 +343,8 @@ function parseImap(raw: unknown, routes: Record<string, RouteEntry>, defaults: R
   const out: ImapConfig = { timezone: 'UTC', businessHours: null, schedules: {}, mailboxes: [], mailboxErrors: {}, hold: [], error: null };
   try {
     if (!isObj(raw)) throw new ConfigError('imap must be a map');
+    // outbound and timers belong to the SMTP and timer parts (spec 3.6, 3.7), validated there
+    knownKeys(raw, ['timezone', 'business_hours', 'schedules', 'hold', 'mailboxes', 'outbound', 'timers'], 'imap');
     out.timezone = raw.timezone === undefined ? 'UTC' : String(raw.timezone);
     try {
       new Intl.DateTimeFormat('en-US', { timeZone: out.timezone });
@@ -361,6 +383,7 @@ export function parseRouting(data: unknown): RoutingConfig {
   if (secrets.length > 0) {
     throw new ConfigError(`secrets do not belong in the routing file (found ${secrets.join(', ')}); put them in the credentials file`);
   }
+  knownKeys(data, ['routes', 'defaults', 'imap'], 'routing file');
   const routes = parseRoutes(data.routes);
   const defaults = parseDefaults(data.defaults);
   const imap = data.imap === undefined || data.imap === null ? null : parseImap(data.imap, routes, defaults);

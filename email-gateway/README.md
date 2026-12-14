@@ -160,11 +160,16 @@ What is refused, and how much stops:
 
 | Error | Scope |
 |---|---|
-| A key named `password`, `app_password`, `secret` or `token` anywhere in the file; a malformed route or default | The file: the gateway does not start (a reload or a `PATCH /api/config/routing` keeps the routing in use and answers 400) |
+| A secret-like key anywhere in the file (`password`, `pass`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `private_key`, or any `*_password`, `*_secret`, `*_token`, ...); an unknown key (a typo such as `from_rule`); a malformed route or default; an agent name that is not letters, digits, `_` and `-` | The file: the gateway does not start (a reload or a `PATCH /api/config/routing` keeps the routing in use and answers 400) |
 | Bad `timezone`, `business_hours`, schedule or `hold` | The `imap` section: no mailbox starts; Mandrill keeps working |
 | Inside one mailbox: a missing field, an alias in two groups, not exactly one `default: true` group, an unknown schedule, an alias with no route and no tenant default, unmatched mail with nowhere to go, a missing credential | That mailbox only, with one clear log line |
 
-`PATCH /api/config/routing` (the UI) changes only `routes` and `defaults` and keeps every other section of the file.
+`PATCH /api/config/routing` (the UI) changes only `routes` and `defaults`, keeps every other section of the file and
+its comments, and answers with `imapErrors` when the change stops a mailbox (an alias left with no route). The UI
+edits one-agent routes only; routes with `agents` or `from_rules` are edited in the file.
+
+The hold list is IMAP only: held mail stays in the mailbox and is delivered when the agent leaves the list. A
+Mandrill webhook has no mailbox to leave it in.
 
 ## Outbound Message Format
 
@@ -233,7 +238,9 @@ mailboxes:                 # IMAP mailbox credentials, by the mailbox's `credent
     app_password: "..."
 ```
 
-The `mandrill` section is required unless `routing.yaml` has an `imap` section (a company on IMAP alone). Keep the
+The `mandrill` section may be left out only when `MAIL_IMAP_MODE` is `shadow` or `live` and at least one IMAP mailbox
+is valid (a company on IMAP alone); otherwise the gateway does not start. Without a Mandrill key the outbound poller
+does not run, so agents' reply requests wait in the AMP inbox instead of failing. Keep the
 file at mode `0600`; it is never served by `/api/config`.
 
 ## Source Files

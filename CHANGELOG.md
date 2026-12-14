@@ -17,7 +17,10 @@ gateway versions they changed.
   gains `context.channel.transport`, `context.email.alias` and `context.email.deliveryId`; nothing else changes for
   Mandrill. A Mandrill event copied to several agents is deduped per agent, so a retry reaches only the ones that failed.
 - `PATCH /api/config/routing` keeps every other section of the file and refuses an invalid change (400) before writing.
-- The credentials file takes a `mailboxes` section; `mandrill` is optional when `routing.yaml` has an `imap` section.
+- Unknown keys (typos) and secret-like keys anywhere in `routing.yaml` are refused; agent names must be AMP names.
+- The credentials file takes a `mailboxes` section. `mandrill` may be left out only when IMAP is on and a mailbox is
+  valid; then the outbound poller does not run (a reply is never deleted unanswered).
+- The management UI keeps a route's other fields on edit and shows copy and sender-rule routes read-only.
 
 ## 2026-12-14 (AMP notify gateway)
 
