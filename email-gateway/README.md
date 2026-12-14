@@ -593,6 +593,9 @@ On first start (no `AMP_API_KEY`) the gateway registers itself with AI Maestro a
 Routes are signed with `AMP_SIGNING_KEY_FILE` (Ed25519 PEM, as `AMP_AGENT_ADDRESS`), else the bootstrap key. With
 `MAIL_IMAP_MODE` or `MAIL_SMTP_MODE` set to `live`, a missing key stops the start; a refused signature is never sent
 again unsigned.
+
+`AMP_MAESTRO_URL` must be `https://`, or plain `http://` to a host inside the local network (loopback, private and
+Tailscale ranges, `*.ts.net`, `*.local`, a one-label name); anything else stops the start.
 `AMP_TENANT` is optional: when unset, the gateway reads the organization from AI Maestro (`GET /api/organization`) and registers under it.
 Set `AMP_TENANT` only to force a specific tenant. If AI Maestro rejects the tenant and names the expected one, the gateway retries once with it.
 If AI Maestro has no organization yet, the gateway prints how to set it (dashboard, or `POST /api/organization {"organization":"<name>"}`) and

@@ -226,3 +226,23 @@ describe('loadConfig: AMP signing and bootstrap (spec 3.9, test 26)', () => {
   });
 });
 
+describe('AMP_MAESTRO_URL transport', () => {
+  it('https anywhere; plain http only inside the local network; never credentials', async () => {
+    const { checkMaestroUrl } = await import('../config.js');
+    for (const ok of ['https://maestro.acme.example', 'http://127.0.0.1:23000', 'http://localhost:23000', 'http://10.0.0.5:23000',
+      'http://172.20.1.1', 'http://192.168.1.9:23000', 'http://100.101.102.103:23000', 'http://acme-host.tail1234.ts.net:23000',
+      'http://acme-mini.local:23000', 'http://acme-mini:23000', 'http://[::1]:23000', 'http://[fd7a:115c:a1e0::1]:23000']) {
+      assert.strictEqual(checkMaestroUrl(ok), ok, ok);
+    }
+    for (const bad of ['http://maestro.acme.example', 'http://8.8.8.8:23000', 'http://172.32.0.1', 'http://100.128.0.1',
+      'http://[2001:db8::1]', 'ftp://10.0.0.1', 'https://u:p@maestro.acme.example', 'https://maestro.acme.example/?k=1', 'not a url']) {
+      assert.throws(() => checkMaestroUrl(bad), /AMP_MAESTRO_URL/, bad);
+    }
+  });
+
+  it('a plain-http public AMP_MAESTRO_URL is refused at load', async () => {
+    files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'shadow');
+    process.env.AMP_MAESTRO_URL = 'http://maestro.acme.example';
+    await assert.rejects(loadConfig(), /outside the local network/);
+  });
+});

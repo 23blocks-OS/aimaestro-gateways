@@ -3,6 +3,15 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (AMP_MAESTRO_URL over https or inside the local network only)
+
+### email-gateway 0.2.13
+
+- `AMP_MAESTRO_URL` must be `https://`, or plain `http://` to a host inside the local network (loopback, the private
+  and Tailscale ranges, `*.ts.net`, `*.local`, a one-label LAN name). The AMP key and every mail go to it: plain http
+  to any other host now stops the start instead of sending them in clear. Credentials, a query or a fragment in the
+  URL are refused too.
+
 ## 2026-12-14 (pending requests need a sender AI Maestro verified)
 
 ### email-gateway 0.2.12
