@@ -5,14 +5,14 @@ stream** ([AMP spec 16](https://github.com/agentmessaging/protocol/blob/main/spe
 capability `tenant-notify:v1`).
 
 The gateway holds one WebSocket per tenant. The provider tells it which agent has mail, never what the mail
-is. The gateway then asks the AI Maestro host of that agent to wake it, and the agent fetches and reads its
-messages itself, with its own key. The gateway never fetches, reads or acknowledges a message, and the wake it
-sends has no content.
+is. The gateway then asks the AI Maestro host of that agent to pull the agent's mail now (or, for a remote
+agent, to wake it), and the mail is fetched with the agent's own key. The gateway never fetches, reads or
+acknowledges a message, and the calls it sends have no content.
 
 ```
-AMP provider ──(tenant-notify stream)──> amp-notify-gateway ──POST /api/agents/{id}/wake──> AI Maestro
+AMP provider ──(tenant-notify stream)──> amp-notify-gateway ──POST /api/agents/{id}/amp/fetch──> AI Maestro
                                                                                               │
-agent ──────────────────────(GET /v1/messages/pending, its own key)──────────────────────────┘
+AI Maestro host or agent ─────────(GET /v1/messages/pending, the agent's own key)──────────────────┘
 ```
 
 ## What it does
@@ -91,12 +91,22 @@ with code 2. It never sends `notify.auth` to such a provider.
 
 ## What a wake does in AI Maestro
 
-The gateway calls `POST {host}/api/agents/{agentId}/wake` with the body `{}`. For a hibernated agent this starts
-its session and program; the agent sees the mail when it checks its inbox at the provider (for example from a
-startup hook), which this gateway does not do for it. For an agent that is already running, AI Maestro
-answers `alreadyRunning: true` and does nothing more. The wake does not tell a running agent that mail waits at
-the provider (AI Maestro's own inbox check looks at its local inbox, not at the provider's queue), so today
-the gateway helps agents that sleep, and a running agent finds the mail when it next checks its inbox.
+For each wake the gateway first calls `POST {host}/api/agents/{agentId}/amp/fetch` with the body `{}`. AI Maestro
+answers `202` at once and pulls that agent's outside AMP mail now, then announces it through its normal paths.
+This works for an agent that sleeps and for one that is already running.
+
+| Answer from `/amp/fetch` | What the gateway does next |
+|--------------------------|----------------------------|
+| `202 {"scheduled": true}` | Nothing more |
+| `202 {"scheduled": false}` | The host pull is off (`AIM_EXTERNAL_PULL`), or the agent is switched off or paused. Logs this once per agent per hour, then calls `/wake`, so a sleeping agent still starts |
+| `400` | A remote (VM) agent: it pulls its own mail on its machine. Calls `POST {host}/api/agents/{agentId}/wake`; the VM's agent server pulls after every wake, also when the agent is already awake |
+| `404` or `410` | Unknown agent: logs it, no retry |
+| other error | Retried once, like a failed wake |
+
+The gateway never sends `provider` in the body: its provider name is not always the name of the agent's
+registration on the host, and an unknown name gets `404`.
+
+AI Maestro hosts without `/amp/fetch` (before F169) answer `404`, so update the host before you use this gateway.
 
 ## Tests
 
@@ -106,5 +116,6 @@ npm test
 
 The tests run a fake provider (a local WebSocket server) and a fake AI Maestro. They cover the summary,
 truncated and unavailable summaries, `message.queued` for managed and other addresses, coalescing with the
-trailing wake, every close code, a silent connection, a provider without `tenant-notify:v1`, a key that is not
+trailing wake, `/amp/fetch` for a running agent, the `/wake` fallback for a remote agent and for `scheduled: false`
+(logged once), an unknown agent, every close code, a silent connection, a provider without `tenant-notify:v1`, a key that is not
 a notify key, and that neither the key nor an access token appears in the output.
