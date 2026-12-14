@@ -170,6 +170,59 @@ so messages routed to it wait in that queue.
   `.env` or the gateway does not start. The key is never logged; a refused pull logs the HTTP status only, once per
   5 minutes.
 
+### Monitoring: `/health` and the platform heartbeat
+
+Spec: `docs/IMAP-SMTP-TIMERS-SPEC.md` 3.13. `/health` (no token) gains a `mail` object. It carries mailbox, folder and
+group names, config paths and error codes only: never an alias, an address, a subject or a configuration value.
+
+- `healthy` and `reasons` (the rules that fail, by code and name).
+- `errors`: configuration errors as `{ path, code }`.
+- `mailboxes.<name>`: `state` (`ok`, `off`, `shadow`, `config-error`, `state-error`, `login-backoff`, `stopped`),
+  `errors`, `lastLoginOkAt`, `deadLetters24h`, `deadLettersOpen` (dead-letter records kept in state), `heldOpen`,
+  `alarmsOpen`, and per cursor (`<folder>#<group>`, `#spam`): `lastPollOkAt`, `cursorAgeSeconds` (how long the
+  cursor has not moved while mail waits; 0 when caught up), `pendingUids` (highest UID seen minus the cursor; UIDs of
+  mail deleted before the poll do not count), `cursor`.
+- `outbound`: SMTP mode, `lastReadOkAt` (the AMP inbox or pending queue), `retryBacklog`, `oldestRetrySeconds`.
+- `heartbeat`: time and HTTP status of the last beat.
+
+**Healthy** means all of these (`heartbeat.healthy_poll_within`, default 15 minutes, is "the limit"):
+
+1. No configuration error: the routing file, a mailbox, a `send_as` entry, or the platform settings. Mailboxes are
+   validated whatever `MAIL_IMAP_MODE` is (a missing credential shows with IMAP off too).
+2. Every mailbox (IMAP not `off`) had a successful login within the limit. With no group due (outside business
+   hours) each mailbox still logs in and EXAMINEs every 5 minutes, without a fetch.
+3. Every cursor whose window is open polled within the limit or two of its own ticks, whichever is longer. A window
+   that opened less than that ago is not judged yet.
+4. No polling-failed, cursor-stuck, mailbox-stopped (a refused first run) or state-error condition is open.
+5. No delivery to AI Maestro (IMAP or Mandrill) has been failing for longer than the limit.
+6. With `MAIL_SMTP_MODE` not `off`: the outbound reader read within the limit, and no SMTP retry is older than 30
+   minutes (counted from its first attempt).
+
+A mailbox that is `off` counts as healthy. Dead letters and held mail do not make the gateway unhealthy.
+
+**Polling failed**: a cursor has had no good poll for `timers.watchdog.poll_stale_after` (default 3) of its ticks,
+counting only ticks inside its window and not the tick in progress (2 minutes of grace), or the mailbox is in the
+60-minute login pause. **Cursor stuck**: mail waits and the cursor has not moved for `cursor_stuck_after` (default 3)
+ticks. Ticks before this process started are not counted.
+
+**Platform heartbeat** (`PLATFORM_URL`, `COMPANY_ID`, `platform.gateway_token`): every `heartbeat.every` (default 5
+minutes), and **only while healthy**, the gateway sends `POST <PLATFORM_URL>/companies/<COMPANY_ID>/gateway-heartbeat`
+with no body and `Authorization: Bearer <gateway token>`; the platform answers `204`. `PLATFORM_URL` carries the
+platform's own path prefix (for example `https://platform.example/internal/v1`) and must be `https://`; `COMPANY_ID`
+is URL-encoded; the certificate is checked; redirects are not followed. Silence is the signal: an unhealthy gateway, a
+dead process and a dead VM all raise the platform's alarm. A `403` (wrong token or company id) is logged once as a
+configuration error and kept in `/health`; the gateway keeps trying at the normal rate. Other failures are logged
+once per outage. The token is never logged, never in `/health` or `/api/config`. A bad platform setting is logged by
+its key name; the gateway then runs unhealthy and sends no beat.
+
+```yaml
+# routing.yaml (optional; defaults shown)
+imap:
+  heartbeat:
+    every: 5m
+    healthy_poll_within: 15m
+```
+
 ### Duplicate Prevention
 
 - Messages are marked as read immediately before processing (not after)
@@ -396,6 +449,8 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `ADMIN_TOKEN` | (empty) | Bearer token for management API authentication. Required for config changes |
 | `BIND_ADDRESS` (or `HOST`) | `127.0.0.1` | Address the HTTP server binds to. The Docker image sets `0.0.0.0`; compose publishes on `127.0.0.1` only. Non-loopback with no `ADMIN_TOKEN` logs a security warning |
 | `DEBUG` | `false` | Enable debug logging |
+| `PLATFORM_URL` | (unset: no heartbeat) | The platform's base URL with its path prefix, `https://` only (heartbeat, see Monitoring) |
+| `COMPANY_ID` | (unset) | The company's id on the platform; required when `PLATFORM_URL` is set |
 
 ### Credentials file
 
@@ -406,6 +461,8 @@ mandrill:
     tenant1: "key1"
     tenant2: "key2"
     # one per tenant - used for Mandrill signature verification
+platform:                  # only with PLATFORM_URL: the company's gateway token for the heartbeat
+  gateway_token: "..."
 mailboxes:                 # IMAP mailbox credentials, by the mailbox's `credential` name
   acme-desk:
     username: desk@acme.example
@@ -432,6 +489,8 @@ file at mode `0600`; it is never served by `/api/config`.
 | `src/imap-trust.ts` | Sender trust from Authentication-Results (ported from AI Maestro's email bridge) |
 | `src/imap-state.ts` | IMAP state file (.bak, corrupt handling, pruning), seed file |
 | `src/imap-schedule.ts` | Wall-clock schedules, business hours, DST |
+| `src/health.ts` | The `/health` `mail` object, the healthy rule, alarm conditions |
+| `src/heartbeat.ts` | Platform heartbeat sender (only while healthy) |
 | `src/router.ts` | Email → agent routing (AI Maestro index + local fallback) |
 | `src/content-security.ts` | Trust model, content wrapping, injection detection |
 | `src/inbound-guard.ts` | Spam signals and drop, duplicate Mandrill retry store |

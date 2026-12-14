@@ -511,6 +511,8 @@ function removeFinished(filePath: string): void {
 interface RetryRecord {
   attempt: number;
   nextAt: number;
+  /** When the first attempt was queued (monitoring: no retry may be older than 30 minutes, spec 3.13) */
+  firstAt?: number;
   messageId: string;
   msg: AMPMessage;
 }
@@ -537,13 +539,13 @@ function failSubject(msg: AMPMessage): string {
  * Handle a request and queue it for a retry if it asks for one. Returns true when a retry was queued under `name`.
  * Anything that throws, or a retry that cannot be queued, ends in [EMAIL-FAILED]: never a silent drop.
  */
-async function handleAndQueue(config: GatewayConfig, msg: AMPMessage, name: string, attempt: number, messageId: string | undefined, now: number): Promise<boolean> {
+async function handleAndQueue(config: GatewayConfig, msg: AMPMessage, name: string, attempt: number, messageId: string | undefined, now: number, firstAt = now): Promise<boolean> {
   let reason: string;
   try {
     const out = await handleEmailReply(config, msg, { attempt, messageId });
     if (!out.retryMessageId) return false;
     reason = 'temporary error and the retry could not be queued';
-    writeRetry(config, name, { attempt: attempt + 1, nextAt: now + RETRY_DELAYS_MS[attempt - 1], messageId: out.retryMessageId, msg });
+    writeRetry(config, name, { attempt: attempt + 1, nextAt: now + RETRY_DELAYS_MS[attempt - 1], firstAt, messageId: out.retryMessageId, msg });
     return true;
   } catch (err) {
     console.error(`[OUTBOUND] Error handling ${name}: ${errLine(err)}`);
@@ -555,13 +557,28 @@ async function handleAndQueue(config: GatewayConfig, msg: AMPMessage, name: stri
   return false;
 }
 
+/**
+ * What monitoring reads (spec 3.13): when the inbox or pending queue was last read, and the queued retries (file name
+ * -> when its first attempt was queued) as the last retry scan found them.
+ */
+const outboundSeen = { lastReadOkAt: null as number | null, retries: new Map<string, number>() };
+
+export interface OutboundStatus { lastReadOkAt: number | null; retryBacklog: number; oldestRetryAt: number | null }
+
+export function outboundStatus(): OutboundStatus {
+  const firsts = [...outboundSeen.retries.values()];
+  return { lastReadOkAt: outboundSeen.lastReadOkAt, retryBacklog: firsts.length, oldestRetryAt: firsts.length ? Math.min(...firsts) : null };
+}
+
 async function processRetries(config: GatewayConfig, now: number): Promise<void> {
   let files: string[];
   try {
     files = fs.readdirSync(retryDir(config)).filter(f => f.endsWith('.json'));
   } catch {
+    outboundSeen.retries.clear();
     return;
   }
+  const seen = new Map<string, number>();
   for (const file of files) {
     const filePath = path.join(retryDir(config), file);
     let record: RetryRecord;
@@ -572,12 +589,17 @@ async function processRetries(config: GatewayConfig, now: number): Promise<void>
       try { fs.renameSync(filePath, `${filePath}.corrupt`); } catch { /* next poll tries again */ }
       continue;
     }
-    if (record.nextAt > now) continue;
+    // A record from before firstAt was kept: its file time is the best bound there is
+    const firstAt = record.firstAt ?? fs.statSync(filePath, { throwIfNoEntry: false })?.mtimeMs ?? now;
+    if (record.nextAt > now) { seen.set(file, firstAt); continue; }
     // A queued next attempt replaces this file by rename; otherwise the request is finished.
-    if (!(await handleAndQueue(config, record.msg, file, record.attempt, record.messageId, now))) {
+    if (await handleAndQueue(config, record.msg, file, record.attempt, record.messageId, now, firstAt)) {
+      seen.set(file, firstAt);
+    } else {
       removeFinished(filePath);
     }
   }
+  outboundSeen.retries = seen;
 }
 
 /**
@@ -602,6 +624,7 @@ export async function scanInbox(config: GatewayConfig, now = Date.now()): Promis
   } catch {
     return;
   }
+  outboundSeen.lastReadOkAt = now;
 
   for (const senderDir of senderDirs) {
     const senderPath = path.join(inboxDir, senderDir);
@@ -758,6 +781,7 @@ export async function scanPending(config: GatewayConfig, now = Date.now()): Prom
       logOnce('pending-answer-shape', '[OUTBOUND] Pending queue: unexpected answer');
       return;
     }
+    outboundSeen.lastReadOkAt = now;
     const messages = Array.isArray(data?.messages) ? data.messages : [];
     const ids: string[] = [];
     for (const raw of messages) {

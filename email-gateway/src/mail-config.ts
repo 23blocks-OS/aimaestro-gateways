@@ -110,10 +110,33 @@ export interface ImapConfig {
   sendAsErrors: Record<string, string>;
 }
 
+/** `imap.timers` (spec 3.6, 3.13). Agent names are bare names; the address is built as for every agent. */
+export interface TimersConfig {
+  /** Urgent watchdog; its `escalate_to` agents also get the alarms (3.13) */
+  watchdog: { ackWithinMs: number; escalateTo: string[]; pollStaleAfter: number; cursorStuckAfter: number } | null;
+  /** Daily postmaster digest at a local time (minutes after midnight in imap.timezone) */
+  digest: { atMin: number; to: string } | null;
+  /** Weekly sent report: day (0 = Sunday) and local time */
+  sentReport: { day: number; atMin: number; to: string } | null;
+}
+
+/** `imap.heartbeat` (spec 3.13): used only when PLATFORM_URL is set; healthyWithinMs is also the health window */
+export interface HeartbeatConfig { everyMs: number; healthyWithinMs: number }
+
+export const HEARTBEAT_DEFAULTS: HeartbeatConfig = { everyMs: 5 * 60_000, healthyWithinMs: 15 * 60_000 };
+export const WATCHDOG_DEFAULTS = { ackWithinMs: 15 * 60_000, pollStaleAfter: 3, cursorStuckAfter: 3 };
+
+/** The platform heartbeat (spec 3.9, 3.13): PLATFORM_URL, COMPANY_ID and the gateway token from the credentials file */
+export interface PlatformConfig { url: string; companyId: string; token: string }
+
 export interface RoutingConfig {
   routes: Record<string, RouteEntry>;
   defaults: Record<string, DefaultEntry>;
   imap: ImapConfig | null;
+  /** `imap.timers`; unset: no watchdog, digest or report, and alarms are logged only */
+  timers?: TimersConfig;
+  /** `imap.heartbeat`; unset: HEARTBEAT_DEFAULTS */
+  heartbeat?: HeartbeatConfig;
   /**
    * `imap.outbound.allowed_recipients`: when set, every To, Cc and Bcc of an outbound mail must match one entry
    * (address or @domain), on both transports. Unset: no restriction.
@@ -402,7 +425,7 @@ function parseImap(raw: unknown, routes: Record<string, RouteEntry>, defaults: R
   try {
     if (!isObj(raw)) throw new ConfigError('imap must be a map');
     // outbound and timers belong to the SMTP and timer parts (spec 3.6, 3.7), validated there
-    knownKeys(raw, ['timezone', 'business_hours', 'schedules', 'hold', 'mailboxes', 'outbound', 'timers'], 'imap');
+    knownKeys(raw, ['timezone', 'business_hours', 'schedules', 'hold', 'mailboxes', 'outbound', 'timers', 'heartbeat'], 'imap');
     out.timezone = raw.timezone === undefined ? 'UTC' : String(raw.timezone);
     try {
       new Intl.DateTimeFormat('en-US', { timeZone: out.timezone });
@@ -481,7 +504,98 @@ export function parseRouting(data: unknown): RoutingConfig {
   const defaults = parseDefaults(data.defaults);
   const imap = data.imap === undefined || data.imap === null ? null : parseImap(data.imap, routes, defaults);
   const allowedRecipients = parseAllowedRecipients(data.imap);
-  return { routes, defaults, imap, ...(allowedRecipients ? { allowedRecipients } : {}) };
+  const timers = parseTimers(isObj(data.imap) ? data.imap.timers : undefined);
+  const heartbeat = parseHeartbeat(isObj(data.imap) ? data.imap.heartbeat : undefined);
+  return { routes, defaults, imap, ...(allowedRecipients ? { allowedRecipients } : {}), ...(timers ? { timers } : {}), ...(heartbeat ? { heartbeat } : {}) };
+}
+
+/** One bare agent name (a timer target) */
+function oneAgent(raw: unknown, where: string): string {
+  if (typeof raw !== 'string') throw new ConfigError(`${where} must be one agent name`);
+  return agentList(raw, where)[0];
+}
+
+function localMinutes(raw: unknown, where: string): number {
+  const min = parseHhmm(raw);
+  if (min === null || min >= 1440) throw new ConfigError(`${where} must be a local time "HH:MM" (00:00 to 23:59)`);
+  return min;
+}
+
+/** `imap.timers` (spec 3.6, 3.9). A bad value refuses the file: a timer that silently does nothing is a missed alarm. */
+function parseTimers(raw: unknown): TimersConfig | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isObj(raw)) throw new ConfigError('imap.timers must be a map');
+  knownKeys(raw, ['watchdog', 'postmaster_digest', 'sent_report'], 'imap.timers');
+  const out: TimersConfig = { watchdog: null, digest: null, sentReport: null };
+  if (raw.watchdog !== undefined) {
+    const w = raw.watchdog;
+    const where = 'imap.timers.watchdog';
+    if (!isObj(w)) throw new ConfigError(`${where} must be { ack_within, escalate_to, poll_stale_after, cursor_stuck_after }`);
+    knownKeys(w, ['ack_within', 'escalate_to', 'poll_stale_after', 'cursor_stuck_after'], where);
+    const ackWithinMs = w.ack_within === undefined ? WATCHDOG_DEFAULTS.ackWithinMs : parseDuration(w.ack_within);
+    if (ackWithinMs === null) throw new ConfigError(`${where}.ack_within must be a duration of at least 1m ("15m")`);
+    const escalateTo = agentList(w.escalate_to, `${where}.escalate_to`);
+    if (escalateTo.length === 0) throw new ConfigError(`${where}.escalate_to is required (at least one agent)`);
+    out.watchdog = {
+      ackWithinMs,
+      escalateTo: [...new Set(escalateTo)],
+      pollStaleAfter: positiveInt(w.poll_stale_after, WATCHDOG_DEFAULTS.pollStaleAfter, `${where}.poll_stale_after`),
+      cursorStuckAfter: positiveInt(w.cursor_stuck_after, WATCHDOG_DEFAULTS.cursorStuckAfter, `${where}.cursor_stuck_after`),
+    };
+  }
+  if (raw.postmaster_digest !== undefined) {
+    const d = raw.postmaster_digest;
+    const where = 'imap.timers.postmaster_digest';
+    if (!isObj(d)) throw new ConfigError(`${where} must be { at, to }`);
+    knownKeys(d, ['at', 'to'], where);
+    out.digest = { atMin: localMinutes(d.at, `${where}.at`), to: oneAgent(d.to, `${where}.to`) };
+  }
+  if (raw.sent_report !== undefined) {
+    const r = raw.sent_report;
+    const where = 'imap.timers.sent_report';
+    if (!isObj(r)) throw new ConfigError(`${where} must be { day, at, to }`);
+    knownKeys(r, ['day', 'at', 'to'], where);
+    const day = DAYS.indexOf(String(r.day ?? '').toLowerCase());
+    if (day < 0) throw new ConfigError(`${where}.day must be a day name (mon, tue, ...)`);
+    out.sentReport = { day, atMin: localMinutes(r.at, `${where}.at`), to: oneAgent(r.to, `${where}.to`) };
+  }
+  return out;
+}
+
+/** `imap.heartbeat` (spec 3.13); a bad value refuses the file */
+function parseHeartbeat(raw: unknown): HeartbeatConfig | null {
+  if (raw === undefined || raw === null) return null;
+  const where = 'imap.heartbeat';
+  if (!isObj(raw)) throw new ConfigError(`${where} must be { every, healthy_poll_within }`);
+  knownKeys(raw, ['every', 'healthy_poll_within'], where);
+  const everyMs = raw.every === undefined ? HEARTBEAT_DEFAULTS.everyMs : parseDuration(raw.every);
+  if (everyMs === null) throw new ConfigError(`${where}.every must be a duration of at least 1m`);
+  const healthyWithinMs = raw.healthy_poll_within === undefined ? HEARTBEAT_DEFAULTS.healthyWithinMs : parseDuration(raw.healthy_poll_within);
+  if (healthyWithinMs === null) throw new ConfigError(`${where}.healthy_poll_within must be a duration of at least 1m`);
+  return { everyMs, healthyWithinMs };
+}
+
+/**
+ * PLATFORM_URL, COMPANY_ID and `platform.gateway_token` (spec 3.9, 3.13). Unset PLATFORM_URL: no heartbeat. A bad
+ * value is an error by its key name only (never the value, never the token); the gateway is then unhealthy and sends
+ * no beat, so the platform raises its alarm.
+ */
+export function parsePlatform(url: string | undefined, companyId: string | undefined, token: unknown): { platform: PlatformConfig | null; error: string | null } {
+  const u = (url ?? '').trim();
+  if (!u) return { platform: null, error: null };
+  let parsed: URL;
+  try {
+    parsed = new URL(u);
+  } catch {
+    return { platform: null, error: 'PLATFORM_URL: not a URL' };
+  }
+  // The token goes in the request: never over plain HTTP, never to a URL that carries its own credentials
+  if (parsed.protocol !== 'https:') return { platform: null, error: 'PLATFORM_URL: must be https://' };
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return { platform: null, error: 'PLATFORM_URL: no credentials, query or fragment' };
+  const id = (companyId ?? '').trim();
+  if (!id) return { platform: null, error: 'COMPANY_ID: required when PLATFORM_URL is set' };
+  if (typeof token !== 'string' || !token.trim()) return { platform: null, error: 'platform.gateway_token: required in the credentials file when PLATFORM_URL is set' };
+  return { platform: { url: u.replace(/\/+$/, ''), companyId: id, token: token.trim() }, error: null };
 }
 
 /**

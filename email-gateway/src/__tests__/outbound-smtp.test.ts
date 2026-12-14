@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import nodemailer from 'nodemailer';
 import { SMTPServer } from 'smtp-server';
-import { scanInbox, checkReply, isAgent, hideAddresses, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
+import { scanInbox, checkReply, isAgent, hideAddresses, outboundStatus, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
 import { setTransportFactoryForTests, sendViaSmtp, smtpMode, transportOptions, buildMail, SmtpSendError, isTransient } from '../smtp.js';
 import { parse as parseYaml } from 'yaml';
 import { parseRouting } from '../mail-config.js';
@@ -260,6 +260,11 @@ describe('SMTP send-as, live', () => {
     await scanInbox(config, t0 + RETRY_DELAYS_MS[0] - 1);
     assert.strictEqual(connections, 1, 'not retried before its time');
 
+    // Monitoring (spec 3.13 rule 6): the inbox was read, and the retry's age counts from its first attempt
+    assert.strictEqual(outboundStatus().lastReadOkAt, t0 + RETRY_DELAYS_MS[0] - 1);
+    assert.deepStrictEqual(outboundStatus().retryBacklog, 1);
+    assert.strictEqual(outboundStatus().oldestRetryAt, t0);
+
     let t = t0;
     for (const delay of RETRY_DELAYS_MS) {
       t += delay;
@@ -267,8 +272,12 @@ describe('SMTP send-as, live', () => {
       if (retryFiles().length) {
         const rec = JSON.parse(fs.readFileSync(path.join(stateDir, 'outbound-retry', retryFiles()[0]), 'utf-8'));
         assert.strictEqual(rec.messageId, first.messageId);
+        assert.strictEqual(rec.firstAt, t0, 'kept across attempts');
+        assert.strictEqual(outboundStatus().oldestRetryAt, t0);
       }
     }
+    await scanInbox(config, t + 1);
+    assert.strictEqual(outboundStatus().retryBacklog, 0);
     assert.strictEqual(connections, 4);
     assert.deepStrictEqual(retryFiles(), []);
     assert.strictEqual(routed.length, 1);

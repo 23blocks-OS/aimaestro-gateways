@@ -22,6 +22,10 @@ export interface CursorState {
   lastSlot: number | null;
   lastRunAt: string | null;
   lastPollOkAt: string | null;
+  /** The highest UID the last poll saw (pendingUids = highestUid - lastUid, spec 3.13) */
+  highestUid?: number;
+  /** When the cursor last moved or was caught up (cursor-stuck alarm, cursorAgeSeconds) */
+  cursorMovedAt?: string | null;
 }
 
 export interface HeldRecord {
@@ -58,7 +62,8 @@ export interface MailboxState {
   liveRefused: string[];
   /** urgent_rules: per alias and rule, the mails made urgent in the last hour (mail key, time) */
   urgentHits: Record<string, Array<{ key: string; at: number; urgent?: false }>>;
-  login: { failures: number; pausedUntil: string | null };
+  /** lastOkAt: the last successful login (spec 3.13 healthy rule 2) */
+  login: { failures: number; pausedUntil: string | null; lastOkAt?: string | null };
 }
 
 export interface ImapState {

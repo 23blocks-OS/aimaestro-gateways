@@ -19,7 +19,10 @@ import { resolveAgents } from './router.js';
 import { deliverInbound, deliverMandrillEvent } from './deliver.js';
 import { fromMandrill } from './inbound-email.js';
 import { ImapService } from './imap-service.js';
-import { startOutboundPoller } from './outbound.js';
+import { startOutboundPoller, outboundStatus } from './outbound.js';
+import { mailHealth, type HealthInput } from './health.js';
+import { Heartbeat } from './heartbeat.js';
+import { HEARTBEAT_DEFAULTS } from './mail-config.js';
 import { smtpMode } from './smtp.js';
 import { loadSecurityConfig, type SecurityConfig, type EmailAuthResult } from './content-security.js';
 import { logEvent } from './api/activity-log.js';
@@ -153,6 +156,7 @@ async function main(): Promise<void> {
         tenant: config.amp.tenant,
       },
       imap: imapService ? imapService.health() : { mode: 'off' },
+      mail: mailHealth(healthInput()),
       timestamp: new Date().toISOString(),
     });
   });
@@ -243,7 +247,16 @@ async function main(): Promise<void> {
         if (targets.length > 0) {
           const email = fromMandrill(msg, tenant, toEmail, authResult, securityConfig);
           const r = await deliverMandrillEvent(typeof event._id === 'string' ? event._id : '', email, targets, inboundDedup,
-            (route) => deliverInbound(email, route, { config, securityConfig }));
+            async (route) => {
+              try {
+                const out = await deliverInbound(email, route, { config, securityConfig });
+                mandrillFailingSince = null;
+                return out;
+              } catch (err) {
+                mandrillFailingSince ??= Date.now();
+                throw err;
+              }
+            });
           duplicates += r.duplicates;
           if (r.delivered > 0 && r.failed === 0) routed++;
         } else {
@@ -347,11 +360,25 @@ async function main(): Promise<void> {
   // IMAP inbound transport (MAIL_IMAP_MODE=shadow|live; off by default)
   const stopImap = imapService ? imapService.start() : () => {};
 
+  // Monitoring (spec 3.13): the platform heartbeat goes out only while the gateway is healthy
+  const heartbeat = config.platform
+    ? new Heartbeat({ platform: config.platform, everyMs: config.routing.heartbeat?.everyMs ?? HEARTBEAT_DEFAULTS.everyMs })
+    : null;
+  heartbeatRef = heartbeat;
+  if (heartbeat) console.log(`[HEARTBEAT] Every ${(config.routing.heartbeat?.everyMs ?? HEARTBEAT_DEFAULTS.everyMs) / 60_000} min while healthy`);
+  const monitorTick = () => {
+    void heartbeat?.tick(new Date(), mailHealth(healthInput()).healthy).catch((err) => console.error(`[HEARTBEAT] ${errLine(err)}`));
+  };
+  const monitorTimer = setInterval(monitorTick, MONITOR_TICK_MS);
+  monitorTimer.unref?.();
+  setTimeout(monitorTick, 15_000).unref?.();
+
   // Graceful shutdown
   const shutdown = async (signal: string) => {
     console.log(`\n[SHUTDOWN] Received ${signal}, shutting down...`);
     stopPoller();
     stopImap();
+    clearInterval(monitorTimer);
     server.close(() => {
       console.log('[SHUTDOWN] HTTP server closed');
       process.exit(0);
@@ -371,6 +398,25 @@ let config: GatewayConfig;
 let securityConfig: SecurityConfig;
 let inboundDedup: InboundDedupStore;
 let imapService: ImapService | null = null;
+/** Since when Mandrill deliveries to AI Maestro fail (health rule 5); null while the last one worked */
+let mandrillFailingSince: number | null = null;
+let heartbeatRef: Heartbeat | null = null;
+const startedAt = Date.now();
+const MONITOR_TICK_MS = 30_000;
+
+/** What /health and the heartbeat judge the gateway by (spec 3.13) */
+function healthInput(): HealthInput {
+  return {
+    now: Date.now(),
+    config,
+    smtpMode: smtpMode(),
+    imap: imapService ? imapService.status() : null,
+    outbound: outboundStatus(),
+    mandrillFailingSince,
+    heartbeat: heartbeatRef?.last ? { at: heartbeatRef.last.at, status: heartbeatRef.last.status } : null,
+    startedAt,
+  };
+}
 
 main().catch((err) => {
   console.error('Fatal error:', err);

@@ -18,6 +18,7 @@ import { deliverInbound } from './deliver.js';
 import { resolveImapAgents, type RouteResult } from './router.js';
 import { errLine } from './log-hygiene.js';
 import type { InboundEmail } from './inbound-email.js';
+import type { MailboxState } from './imap-state.js';
 import type { MailboxConfig, MailboxCredential } from './mail-config.js';
 import type { SecurityConfig } from './content-security.js';
 import type { GatewayConfig } from './types.js';
@@ -25,6 +26,8 @@ import type { GatewayConfig } from './types.js';
 export const LOGIN_FAILURES_BEFORE_PAUSE = 3;
 export const LOGIN_PAUSE_MS = 60 * 60_000;
 export const NETWORK_BACKOFF_MS = [1, 2, 5, 10].map((m) => m * 60_000);
+/** With no group due (outside business hours), each mailbox still logs in and EXAMINEs this often (spec 3.13 rule 2) */
+export const KEEPALIVE_MS = 5 * 60_000;
 
 export interface ServiceDeps {
   config: GatewayConfig;
@@ -35,6 +38,26 @@ export interface ServiceDeps {
   log?: (line: string) => void;
   tickMs?: number;
   seedFile?: string;
+}
+
+/** One mailbox as monitoring sees it (health.ts); the state is read, never changed */
+export interface MailboxStatus {
+  cfg: MailboxConfig;
+  st: MailboxState | null;
+  /** Why it is stopped until a restart (a refused first run) */
+  stopped: string | null;
+  loginPausedUntil: string | null;
+  backoffUntil: number | null;
+}
+
+export interface ImapStatus {
+  mode: 'shadow' | 'live';
+  /** The state file and its .bak are unreadable: IMAP is stopped */
+  stateError: boolean;
+  mailboxes: MailboxStatus[];
+  /** Since when every delivery to AI Maestro has failed (ms); null while the last one worked */
+  deliveryFailingSince: number | null;
+  startedAt: number;
 }
 
 export interface MailboxHealth {
@@ -62,6 +85,8 @@ export class ImapService {
   private now: () => Date;
   private log: (line: string) => void;
   private seed: ReturnType<typeof readSeedFile>;
+  private deliveryFailingSince: number | null = null;
+  private readonly startedAt: number;
 
   constructor(private d: ServiceDeps) {
     if (d.config.imapMode === 'off') throw new Error('IMAP is off');
@@ -69,6 +94,7 @@ export class ImapService {
     this.now = d.now ?? (() => new Date());
     this.log = d.log ?? ((l) => console.log(l));
     this.seed = readSeedFile(d.seedFile);
+    this.startedAt = this.now().getTime();
     try {
       this.store = new StateStore(this.stateDir());
       fs.rmSync(this.tmpDir(), { recursive: true, force: true });
@@ -137,7 +163,10 @@ export class ImapService {
     if (this.stopped.has(mb.name)) return;
 
     const due = this.due(mb, now);
-    if (due.groups.length === 0 && !due.spam) return;
+    const nothingDue = due.groups.length === 0 && !due.spam;
+    const lastOk = st.login.lastOkAt ? new Date(st.login.lastOkAt).getTime() : 0;
+    // Outside business hours no group may be due: log in and EXAMINE anyway, so a broken login shows (spec 3.13)
+    if (nothingDue && now.getTime() - lastOk < KEEPALIVE_MS) return;
     const cred = this.d.config.mailboxCredentials[mb.credential];
     if (!cred) return; // config validation already reported it
 
@@ -161,9 +190,12 @@ export class ImapService {
         }
         throw err;
       }
-      if (st.login.failures || st.login.pausedUntil) {
-        st.login = { failures: 0, pausedUntil: null };
-        store.save();
+      st.login = { failures: 0, pausedUntil: null, lastOkAt: now.toISOString() };
+      store.save();
+      if (nothingDue) {
+        await client.openFolder(mb.folder);
+        this.backoff.delete(mb.name);
+        return;
       }
       const seedFor = this.seed?.[mb.name];
       await new MailboxPoll({
@@ -174,7 +206,7 @@ export class ImapService {
         client, st,
         save: () => store.save(),
         resolve: (alias, from, tenant, authenticated) => resolveImapAgents(alias, from, tenant, this.d.config, authenticated),
-        deliver: this.d.deliver ?? ((email, target) => deliverInbound(email, target, { config: this.d.config, securityConfig: this.d.securityConfig() })),
+        deliver: (email, target) => this.deliver(email, target),
         shadow: this.mode === 'shadow',
         stageRoot: this.tmpDir(),
         // Spec 3.2: in live mode a mailbox with no state takes a first run only while none of its aliases is live
@@ -199,6 +231,34 @@ export class ImapService {
     } finally {
       await client.close().catch(() => {});
     }
+  }
+
+  /** One delivery to AI Maestro; tracks since when deliveries fail (spec 3.13 healthy rule 5). */
+  private async deliver(email: InboundEmail, target: RouteResult): Promise<unknown> {
+    try {
+      const r = await (this.d.deliver ?? ((e, t) => deliverInbound(e, t, { config: this.d.config, securityConfig: this.d.securityConfig() })))(email, target);
+      this.deliveryFailingSince = null;
+      return r;
+    } catch (err) {
+      this.deliveryFailingSince ??= this.now().getTime();
+      throw err;
+    }
+  }
+
+  /** What monitoring reads (health.ts): every valid mailbox with its state; nothing is copied or changed. */
+  status(): ImapStatus {
+    const imap = this.d.config.routing.imap;
+    return {
+      mode: this.mode,
+      stateError: this.error !== null,
+      mailboxes: (imap?.mailboxes ?? []).map((cfg) => {
+        const st = this.store?.state.mailboxes[cfg.name] ?? null;
+        const bo = this.backoff.get(cfg.name);
+        return { cfg, st, stopped: this.stopped.get(cfg.name) ?? null, loginPausedUntil: st?.login.pausedUntil ?? null, backoffUntil: bo ? bo.until : null };
+      }),
+      deliveryFailingSince: this.deliveryFailingSince,
+      startedAt: this.startedAt,
+    };
   }
 
   /** For /health: mode, why IMAP or a mailbox is stopped, last good poll per cursor. */

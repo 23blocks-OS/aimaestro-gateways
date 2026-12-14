@@ -166,8 +166,13 @@ export class MailboxPoll {
   private async pollCursor(folder: string, info: FolderInfo, key: string, schedule: Schedule, handle: (item: HeaderItem) => Promise<Outcome>): Promise<void> {
     const { st, mb } = this.d;
     const newest = Math.max(0, info.uidNext - 1);
-    const finish = (c: CursorState) => {
+    const before = st.cursors[key]?.lastUid;
+    // highest: the highest UID this poll saw. Monitoring reads pendingUids = highest - lastUid and alarms on a cursor
+    // that does not move while mail waits (spec 3.13); "caught up" counts as moved.
+    const finish = (c: CursorState, highest: number) => {
       const now = this.d.now();
+      c.highestUid = Math.max(highest, c.lastUid);
+      if (c.lastUid !== before || c.lastUid >= c.highestUid) c.cursorMovedAt = now.toISOString();
       Object.assign(c, markRun(schedule, now, this.d.imap.timezone), { lastPollOkAt: now.toISOString() });
       this.d.save();
     };
@@ -190,7 +195,7 @@ export class MailboxPoll {
         this.d.log(`${this.prefix()}: ${key} first run, cursor set to UID ${newest}, nothing announced`);
         // A fresh mailbox past the gate: the operator allowed the first-run skip (MAIL_ALLOW_FIRST_RUN), so its entries start here
         this.acceptLive(folder, key, c, info.uidValidity, this.hostChanged, this.fresh);
-        return finish(c);
+        return finish(c, newest);
       }
     }
     c = c!;
@@ -200,11 +205,15 @@ export class MailboxPoll {
       count(st, this.d.now(), 'uidvalidity-changed');
       Object.assign(c, { uidValidity: info.uidValidity, lastUid: newest, retries: {} });
       this.acceptLive(folder, key, c, info.uidValidity, true);
-      return finish(c);
+      return finish(c, newest);
     }
     this.acceptLive(folder, key, c, info.uidValidity, false);
 
-    const uids = await this.d.client.uidsAfter(c.lastUid, this.d.batchLimit ?? 200);
+    const limit = this.d.batchLimit ?? 200;
+    const uids = await this.d.client.uidsAfter(c.lastUid, limit);
+    // A full batch may have more behind it (UIDNEXT - 1 bounds it); otherwise the UIDs found are all there is (UIDs of
+    // deleted mail below UIDNEXT never come back, so they must not count as waiting)
+    const highest = Math.max(c.lastUid, ...uids, uids.length >= limit ? newest : 0);
     const items = new Map((await this.d.client.fetchHeaders(uids, mb.limits.maxHeaderBytes)).map((i) => [i.uid, i]));
     for (const uid of uids) {
       const item = items.get(uid);
@@ -238,7 +247,7 @@ export class MailboxPoll {
       this.d.save();
       break;
     }
-    finish(c);
+    finish(c, highest);
   }
 
   /**

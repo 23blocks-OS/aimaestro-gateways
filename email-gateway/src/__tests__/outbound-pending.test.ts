@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { scanPending, outboundSource, loadProcessed } from '../outbound.js';
+import { scanPending, outboundSource, loadProcessed, outboundStatus } from '../outbound.js';
 import { parseRouting } from '../mail-config.js';
 import type { GatewayConfig } from '../types.js';
 
@@ -84,7 +84,8 @@ beforeEach(() => {
 describe('OUTBOUND_SOURCE=amp-pending', () => {
   it('sends a queued request once, answers, and acknowledges it only after', async () => {
     reply('m-1');
-    await scanPending(config);
+    await scanPending(config, 4242);
+    assert.strictEqual(outboundStatus().lastReadOkAt, 4242, 'a good read of the queue is what monitoring sees (spec 3.13)');
     assert.deepStrictEqual(events, ['mandrill', `route:[EMAIL-SENT] ${SUBJECT}`, 'ack']);
     assert.strictEqual(queue.length, 0);
     assert.ok(authSeen.every(a => a === `Bearer ${KEY}`));
@@ -136,8 +137,9 @@ describe('OUTBOUND_SOURCE=amp-pending', () => {
     for (const [body, headers] of [['null', {}], ['{nope', {}], [full, { 'content-length': String(65 * 1024 * 1024) }]] as const) {
       pendingBody = body;
       pendingHeaders = headers as Record<string, string>;
-      await scanPending(config);
+      await scanPending(config, 777);
     }
+    assert.notStrictEqual(outboundStatus().lastReadOkAt, 777, 'a bad answer is not a good read');
     assert.deepStrictEqual(events, []);
     assert.strictEqual(queue.length, 1);
     assert.ok(logs.some(l => l.includes('unexpected answer')));

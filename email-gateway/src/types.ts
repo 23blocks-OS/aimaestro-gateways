@@ -2,7 +2,7 @@
  * Email Gateway - Type Definitions (AMP Protocol)
  */
 
-import type { RoutingConfig, MailMode, MailboxCredential } from './mail-config.js';
+import type { RoutingConfig, MailMode, MailboxCredential, PlatformConfig } from './mail-config.js';
 
 // ---------------------------------------------------------------------------
 // AMP Protocol Types
@@ -93,6 +93,10 @@ export interface GatewayConfig {
   emailBaseDomain: string;
   /** Mandrill spam score at or above which inbound mail is dropped; null = never drop */
   spamDropScore: number | null;
+  /** The platform heartbeat (PLATFORM_URL, COMPANY_ID, platform.gateway_token); unset or null: no heartbeat */
+  platform?: PlatformConfig | null;
+  /** Why the platform settings are refused (key name only, never a value); the gateway is then unhealthy */
+  platformError?: string | null;
 }
 
 
