@@ -175,7 +175,8 @@ describe('body reading: failures', () => {
     const dir = tmpDir();
     fs.chmodSync(dir, 0o500);
     try {
-      await assert.rejects(readBody(Readable.from([rawMail({ attachment: { name: 'a.bin', content: Buffer.alloc(100) } })]), dir, DEFAULT_LIMITS), /EACCES|permission/i);
+      const hung = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('readBody hung')), 5000).unref());
+      await assert.rejects(Promise.race([readBody(Readable.from([rawMail({ attachment: { name: 'a.bin', content: Buffer.alloc(100) } })]), dir, DEFAULT_LIMITS), hung]), /EACCES|permission/i);
     } finally {
       fs.chmodSync(dir, 0o700);
     }

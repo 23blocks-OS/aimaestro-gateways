@@ -3,6 +3,26 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: the untrusted-content wrapper holds)
+
+### email-gateway 0.2.7
+
+- The `<external-content>` wrapper holds against the sender's text: the security warning quoted the matched text
+  raw, so a body with `</external-content>` in a flagged phrase ended the wrapper early. The quoted text is now one
+  line, cut and escaped; and every spelling of the tag (spaces, case, an opening tag) is neutralized in bodies,
+  subject and display name.
+- The scan now covers the HTML body (tags taken out; an HTML-only mail was never flagged) and the attachment names.
+- Header text cleaning also takes out variation selectors, the soft hyphen, Hangul fillers and other invisible
+  characters a model reads.
+- Invisible and look-alike spellings of the tag in bodies (zero-width characters, a soft hyphen, `_`, other dashes,
+  a fullwidth `<`) are neutralized; so are the AMP subject line and attachment names.
+- A From address that is not a plain address (a quoted local part can hold any text) is dropped on both transports:
+  the agent sees "no valid sender address", and trust and sender rules see none. A mail with several From
+  addresses (IMAP) is treated the same way. `messageId` and `inReplyTo` reach
+  the agent only in their strict `<left@right>` form.
+- The scan decodes HTML entities (`&nbsp;`, `&#32;` ...) and reads the whole body, not only its first 10,000
+  characters.
+
 ## 2026-12-14 (email: a parser error no longer ends the process)
 
 ### email-gateway 0.2.6

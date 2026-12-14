@@ -65,9 +65,26 @@ export interface InboundEmail {
   copy?: boolean;
 }
 
+/** A plain address: no quotes, angle brackets or spaces (a quoted local part can carry any text) */
+const MAIL_ADDRESS = /^[\x21-\x7e]+$/;
+const MAIL_ADDRESS_SHAPE = /^[^@\s<>"]+@[^@\s<>"]+$/;
+
+/** The sender's address when it is a plain one, else "" (never sender text in a message or a log) */
+export function plainAddress(raw: unknown): string {
+  const a = String(raw ?? '').trim().toLowerCase();
+  // Printable ASCII only: a fullwidth '<' or a zero-width space is text a model reads (SMTPUTF8 local parts are lost)
+  return MAIL_ADDRESS.test(a) && MAIL_ADDRESS_SHAPE.test(a) ? a : '';
+}
+
+/** A Message-ID style value ("<left@right>") kept only in that strict form, else null */
+export function plainMessageId(raw: string | null | undefined): string | null {
+  return raw && /^<[\x21-\x3b\x3d\x3f-\x7e]{1,250}@[\x21-\x3b\x3d\x3f-\x7e]{1,250}>$/.test(raw.trim()) ? raw.trim() : null;
+}
+
 /** The Mandrill webhook's `msg` as an InboundEmail. Trust keeps the Mandrill rule (SPF pass and DKIM valid). */
 export function fromMandrill(msg: any, tenant: string, alias: string, authResult: EmailAuthResult, security: SecurityConfig): InboundEmail {
-  const trust = resolveTrust(msg.from_email, security, authResult);
+  const from = plainAddress(msg.from_email);
+  const trust = resolveTrust(from, security, authResult);
   const score = msg?.spam_report?.score;
   const attachments: InboundAttachment[] = Object.entries<any>(msg.attachments || {}).map(([key, att]) => {
     const content = att.base64 ? Buffer.from(att.content, 'base64') : Buffer.from(att.content ?? '');
@@ -78,7 +95,7 @@ export function fromMandrill(msg: any, tenant: string, alias: string, authResult
     transport: 'mandrill',
     tenant,
     alias,
-    from: msg.from_email,
+    from,
     fromName: msg.from_name || null,
     to: addrs(msg.to),
     cc: addrs(msg.cc),

@@ -540,19 +540,19 @@ const rows = [
     "fromName: fromName && markHeader(fromName, trust.level, 'from_name'),", 'fromName,',
     DELIVER, 'CR, LF and control characters out'],
   ['display name: scanned for injection with the subject and body', 'content-security.ts',
-    "const combinedText = `${fromName ?? ''}\\n${subject}\\n${msg.text || ''}`;", "const combinedText = `${subject}\\n${msg.text || ''}`;",
+    "const combinedText = `${fromName ?? ''}\\n${subject}\\n", "const combinedText = `${subject}\\n",
     DELIVER, 'injection in the display name'],
   ['display name: an outside sender\'s name is not in the AMP subject line', 'deliver.ts',
-    'From: ${(!external && fromName) || email.from} -', 'From: ${fromName || email.from} -',
+    'From: ${(!external && fromName) || fromAddress} -', 'From: ${fromName || fromAddress} -',
     DELIVER, 'CR, LF and control characters out'],
   ['header text: zero-width and tag characters removed', 'content-security.ts',
     '\\u200b-\\u200f', '\\u200c-\\u200f',
     DELIVER, 'CR, LF and control characters out'],
   ['subject: the AMP subject line is cleaned too', 'deliver.ts',
-    '- ${cleanHeaderText(email.subject)}`,', '- ${email.subject}`,',
+    '- ${neutralize(cleanHeaderText(email.subject))}`,', '- ${neutralize(email.subject)}`,',
     DELIVER, 'CR, LF and control characters out'],
   ['subject: a closing tag cannot end the marking', 'content-security.ts',
-    "${clean.replace(/<\\/external-content>/gi, '&lt;/external-content&gt;')}</external-content>", '${clean}</external-content>',
+    'trust="none">${neutralize(clean)}</external-content>`;', 'trust="none">${clean}</external-content>`;',
     DELIVER, 'closing tag in the subject'],
   ['attachments: dangerous content goes to quarantine', 'attachment-type.ts',
     'if (kind?.danger) return', 'if (false) return',
@@ -635,6 +635,60 @@ const rows = [
   ['attachments: the ZIP end record must close the file', 'attachment-type.ts',
     'if (i + 22 + tail.readUInt16LE(i + 20) !== tail.length || cdOff < 0', 'if (cdOff < 0',
     ATT, 'fake ZIP directory'],
+  ['wrapper: the warning lines are escaped', 'content-security.ts',
+    'escapeAttr(cleanHeaderText(f.match, 80))', 'f.match',
+    DELIVER, 'closing tag quoted in the security warning'],
+  ['wrapper: every spelling of the tag is neutralized', 'content-security.ts',
+    "return s.replace(/[<\\uff1c\\ufe64](?=[^>a-z0-9]{0,32}external[^>a-z0-9]{0,32}content)/giu, '&lt;');", "return s.replace(/<\\/external-content>/gi, '&lt;/external-content&gt;');",
+    DELIVER, 'other spellings of the tag'],
+  ['wrapper: invisible and look-alike spellings are neutralized', 'content-security.ts',
+    "return s.replace(/[<\\uff1c\\ufe64](?=[^>a-z0-9]{0,32}external[^>a-z0-9]{0,32}content)/giu, '&lt;');", "return s.replace(/<(?=\\s*\\/?\\s*external-content)/gi, '&lt;');",
+    DELIVER, 'look-alike spellings in a body'],
+  ['IMAP: a From address that is not plain is dropped', 'imap-mail.ts',
+    "bareAddress(from?.address ?? '') ?? '' : '',", "(from?.address ?? '').toLowerCase() : '',",
+    DELIVER, 'quoted local part'],
+  ['IMAP: several From addresses: none is the sender', 'imap-mail.ts',
+    'from: p.from?.value?.length === 1 ?', 'from: true ?',
+    DELIVER, 'quoted local part'],
+  ['Mandrill: a From address that is not plain is dropped', 'inbound-email.ts',
+    'const from = plainAddress(msg.from_email);', 'const from = msg.from_email;',
+    DELIVER, 'quoted local part'],
+  ['delivery: Message-ID only in its strict form', 'deliver.ts',
+    'messageId: plainMessageId(email.messageId),', 'messageId: email.messageId,',
+    DELIVER, 'quoted local part'],
+  ['delivery: the AMP subject is neutralized', 'deliver.ts',
+    '${neutralize(cleanHeaderText(email.subject))}', '${cleanHeaderText(email.subject)}',
+    DELIVER, 'AMP subject and attachment names'],
+  ['delivery: names of attachments not saved are neutralized', 'deliver.ts',
+    'dropped.map((a) => ({ name: neutralize(cleanHeaderText(a.name)), size', 'dropped.map((a) => ({ name: cleanHeaderText(a.name), size',
+    DELIVER, 'AMP subject and attachment names'],
+  ['scan: tag removal stays linear on a run of "<"', 'content-security.ts',
+    "html.replace(/<[^<>]*>/g, ' ')", "html.replace(/<[^>]*>/g, ' ')",
+    DELIVER, 'scanned in linear time'],
+  ['addresses: printable ASCII only', 'inbound-email.ts',
+    'return MAIL_ADDRESS.test(a) && MAIL_ADDRESS_SHAPE.test(a)', 'return MAIL_ADDRESS_SHAPE.test(a)',
+    DELIVER, 'non-ASCII text are not plain'],
+  ['scan: HTML entities are decoded', 'content-security.ts',
+    'scanForInjection(htmlToScanText(msg.html))', "scanForInjection(msg.html.replace(/<[^>]*>/g, ' '))",
+    DELIVER, 'scan reads HTML entities'],
+  ['scan: the whole body, not the first 10,000 characters', 'content-security.ts',
+    'const MAX_SCAN_LENGTH = 1_000_000;', 'const MAX_SCAN_LENGTH = 10000;',
+    DELIVER, 'scan reads HTML entities'],
+  ['scan: the soft hyphen is taken out before scanning', 'content-security.ts',
+    '\\uFEFF\\u00AD\\u034F', '\\uFEFF\\u034F',
+    DELIVER, 'scan reads HTML entities'],
+  ['header text: soft hyphen and fillers are taken out', 'content-security.ts',
+    '\\u00ad\\u034f\\u115f\\u1160\\u3164\\u180e', '',
+    DELIVER, 'invisible characters a model reads'],
+  ['scan: the HTML body is scanned', 'content-security.ts',
+    'if (msg.html) {', 'if (false) {',
+    DELIVER, 'HTML-only mail and an attachment name'],
+  ['scan: attachment names are scanned', 'content-security.ts',
+    '(msg.attachment_names ?? [])', '([] as string[])',
+    DELIVER, 'HTML-only mail and an attachment name'],
+  ['header text: variation selectors and fillers are taken out', 'content-security.ts',
+    '\\ufe00-\\ufe0f\\ufff9-\\ufffb\\u{e0100}-\\u{e01ef}]/gu', ']/gu',
+    DELIVER, 'invisible characters a model reads'],
 ];
 
 let failed = 0;
@@ -651,13 +705,14 @@ for (const [guard, file, text, replacement, testFile, pattern] of rows) {
       continue;
     }
     fs.writeFileSync(target, source.replace(text, () => replacement));
-    const run = spawnSync(process.execPath, ['--import', 'tsx', '--test', `--test-name-pattern=${pattern}`, path.join(tmp, 'src', testFile)],
-      { cwd: root, encoding: 'utf-8' });
+    // A mutation can make a test hang; a hang is a failing test, so it counts as caught and never stalls the run
+    const run = spawnSync(process.execPath, ['--import', 'tsx', '--test', '--test-timeout=60000', `--test-name-pattern=${pattern}`, path.join(tmp, 'src', testFile)],
+      { cwd: root, encoding: 'utf-8', timeout: 180_000, killSignal: 'SIGKILL' });
     if (run.status === 0) {
       console.error(`FAIL  ${guard}: the test "${pattern}" still passes without the guard`);
       failed++;
     } else {
-      console.log(`ok    ${guard}`);
+      console.log(`ok    ${guard}${run.error ? ' (the test hung and was stopped)' : ''}`);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
