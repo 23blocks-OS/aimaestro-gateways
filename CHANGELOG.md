@@ -3,6 +3,19 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (pending requests need a sender AI Maestro verified)
+
+### email-gateway 0.2.12
+
+- The AMP pending intake (`OUTBOUND_SOURCE=amp-pending`, the front desk) no longer trusts `envelope.from` alone: a
+  request is sent only when its pending entry carries AI Maestro's `verification` record with `state: verified`.
+  Any other request is acknowledged, never sent and never answered, and logged as a security event. Before this, a
+  message queued with a forged `from` passed the send-as check as that agent.
+- The files intake (`OUTBOUND_SOURCE=files`, the default) applies the same rule to the inbox file's
+  `local.verification`, which AI Maestro's inbox writer adds. **Upgrade note:** requests must be signed; an unsigned
+  `[EMAIL-REPLY]` is now refused with no answer.
+- A request that waited in the queue more than 24 hours is answered `[EMAIL-FAILED]` and not sent.
+
 ## 2026-12-14 (AMP routes signed with the key file, never retried unsigned)
 
 ### email-gateway 0.2.11

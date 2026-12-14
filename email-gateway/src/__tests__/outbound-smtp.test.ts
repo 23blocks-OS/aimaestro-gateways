@@ -113,13 +113,14 @@ imap:
 }
 
 let n = 0;
-function request(reply: Record<string, unknown>, sender = SALES): string {
+function request(reply: Record<string, unknown>, sender = SALES, local: Record<string, unknown> = { verification: { state: 'verified' } }): string {
   const dir = path.join(inboxDir, sender.replace(/[@.]/g, '_'));
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `msg-${++n}.json`);
   fs.writeFileSync(file, JSON.stringify({
     envelope: { version: '1', id: `amp-${n}`, from: sender, to: 'email-bot', subject: '[EMAIL-REPLY] x', priority: 'normal', timestamp: '' },
     payload: { type: 'emailReply', message: 'send', context: { emailReply: reply } },
+    local,
   }));
   return file;
 }
@@ -253,6 +254,17 @@ describe('SMTP send-as, live', () => {
     } finally {
       setSentListener(null);
     }
+  });
+
+  it('files intake: a request whose sender AI Maestro did not verify is never sent nor answered', async () => {
+    const before = routed.length;
+    const files = [request(sales(), SALES, {}), request(sales(), SALES, { verification: { state: 'unverified' } }), request(sales(), SALES, { verification: { state: 'bad' } })];
+    await scanInbox(config);
+    assert.strictEqual(received.length, 0);
+    assert.strictEqual(mandrill.length, 0);
+    assert.strictEqual(routed.length, before, 'no answer');
+    assert.ok(files.every((f) => !fs.existsSync(f)), 'removed, not read again');
+    assert.ok(logs.some(l => l.includes('did not verify')));
   });
 
   it('refuses an agent that is not in the alias agents, and a look-alike on another domain', async () => {

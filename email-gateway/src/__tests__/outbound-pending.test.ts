@@ -23,7 +23,7 @@ const config = {
   stateDir,
 } as unknown as GatewayConfig;
 
-interface Queued { id: string; envelope: Record<string, unknown>; payload: Record<string, unknown> }
+interface Queued { id: string; envelope: Record<string, unknown>; payload: Record<string, unknown>; [k: string]: unknown }
 let queue: Queued[] = [];
 let events: string[] = [];
 let ackFails = 0;
@@ -36,8 +36,8 @@ let logs: string[] = [];
 const realFetch = globalThis.fetch;
 const realConsole = { log: console.log, warn: console.warn, error: console.error };
 
-function enqueue(id: string, payload: Record<string, unknown>, subject = '[EMAIL-REPLY] x', from = FINANCE): void {
-  queue.push({ id, envelope: { version: '1', id, from, to: 'email-bot@acme.aimaestro.local', subject, priority: 'normal', timestamp: '' }, payload });
+function enqueue(id: string, payload: Record<string, unknown>, subject = '[EMAIL-REPLY] x', from = FINANCE, extra: Record<string, unknown> = { verification: { state: 'verified' } }): void {
+  queue.push({ id, envelope: { version: '1', id, from, to: 'email-bot@acme.aimaestro.local', subject, priority: 'normal', timestamp: '' }, payload, ...extra });
 }
 function reply(id: string): void {
   enqueue(id, { type: 'emailReply', message: 'send', context: { emailReply: { from: 'billing@acme-mail.example', to: 'buyer@outside.example', subject: SUBJECT, body: 'b' } } });
@@ -190,6 +190,26 @@ describe('OUTBOUND_SOURCE=amp-pending', () => {
     assert.strictEqual(sends(), 0);
     assert.ok(logs.some(l => l.includes('Pending queue: HTTP 401')));
     assert.ok(!logs.join('\n').includes(KEY));
+  });
+
+  it('a request whose sender AI Maestro did not verify is never sent nor answered, and is acknowledged', async () => {
+    const payload = { type: 'emailReply', message: 'send', context: { emailReply: { from: 'billing@acme-mail.example', to: 'buyer@outside.example', subject: SUBJECT, body: 'b' } } };
+    enqueue('u-1', payload, '[EMAIL-REPLY] x', FINANCE, {});
+    enqueue('u-2', payload, '[EMAIL-REPLY] x', FINANCE, { verification: { state: 'unverified', reason: 'no_signature' } });
+    enqueue('u-3', payload, '[EMAIL-REPLY] x', FINANCE, { verification: { state: 'bad' } });
+    await scanPending(config, 4242);
+    assert.deepStrictEqual(events, ['ack']);
+    assert.strictEqual(queue.length, 0);
+    assert.ok(logs.some((l) => l.includes('did not verify')));
+  });
+
+  it('a request that waited more than 24 hours is answered [EMAIL-FAILED], not sent', async () => {
+    const now = Date.parse('2026-12-14T12:00:00Z');
+    const payload = { type: 'emailReply', message: 'send', context: { emailReply: { from: 'billing@acme-mail.example', to: 'buyer@outside.example', subject: SUBJECT, body: 'b' } } };
+    enqueue('old-1', payload, '[EMAIL-REPLY] x', FINANCE, { verification: { state: 'verified' }, queued_at: '2026-12-13T11:00:00Z' });
+    enqueue('new-1', payload, '[EMAIL-REPLY] x', FINANCE, { verification: { state: 'verified' }, queued_at: '2026-12-14T11:00:00Z' });
+    await scanPending(config, now);
+    assert.deepStrictEqual(events, [`route:[EMAIL-FAILED] ${SUBJECT}`, 'mandrill', `route:[EMAIL-SENT] ${SUBJECT}`, 'ack']);
   });
 
   it('parses OUTBOUND_SOURCE: files by default, anything unknown is refused', () => {
