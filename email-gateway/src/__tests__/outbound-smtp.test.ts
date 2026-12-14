@@ -29,6 +29,8 @@ let port = 0;
 let connections = 0;
 let received: string[] = [];
 let rcptErrors: ({ code: number; text: string } | null)[] = [];
+let logins: string[] = [];
+const PASS2 = 'CANARY-SECRET-HR-987654';
 
 // --- Fake AI Maestro and Mandrill, through fetch ---
 let routed: { to: string; subject: string; payload: { message: string } }[] = [];
@@ -56,6 +58,7 @@ routes:
   "billing@acme-mail.example": { agent: acme-finance }
   "jobs@acme.example": { agent: acme-finance }
   "sales@acme.example": { agent: acme-sales }
+  "legal@acme-mail.example": { agents: [acme-legal, acme-counsel] }
 defaults:
   acme: { agent: acme-desk }
 imap:
@@ -81,6 +84,14 @@ imap:
       smtp: { host: 127.0.0.1, port: ${port} }
       groups: { all: { schedule: every-5m, default: true, aliases: [nocred@acme.example] } }
       live_aliases: [{ alias: nocred@acme.example, from_uid: 1 }]
+    acme-hr:
+      tenant: acme
+      host: imap.acme.example
+      authserv_id: mx.acme.example
+      credential: acme-hr-login
+      smtp: { host: 127.0.0.1, port: ${port} }
+      groups: { all: { schedule: every-5m, default: true, aliases: [people@acme.example] } }
+      live_aliases: [{ alias: people@acme.example, from_uid: 1 }]
     imap-only:
       tenant: acme
       host: imap.acme.example
@@ -94,7 +105,11 @@ imap:
       "rolled-back@acme.example": { mailbox: acme-desk, agents: [acme-sales] }
       "nocred@acme.example": { mailbox: other-desk, agents: [acme-sales] }
       "nosmtp@acme.example": { mailbox: imap-only, agents: [acme-sales] }
+      "people@acme.example": { mailbox: acme-hr, agents: [acme-people] }
+      "careers@acme.example": { mailbox: acme-desk, agents: [acme-people] }
 `));
+  // careers@ must be live on acme-desk to send by SMTP
+  config.routing.imap!.mailboxes.find(m => m.name === 'acme-desk')!.liveAliases.push({ alias: 'careers@acme.example', fromUid: 1, untilUid: null, folder: 'INBOX' });
 }
 
 let n = 0;
@@ -133,7 +148,9 @@ before(async () => {
     secure: true, key, cert, logger: false, authMethods: ['PLAIN', 'LOGIN'],
     onConnect(_s, cb) { connections++; cb(); },
     onAuth(auth, _s, cb) {
+      logins.push(auth.username ?? '');
       if (auth.username === 'desk@acme.example' && auth.password === PASS) return cb(null, { user: auth.username });
+      if (auth.username === 'people@acme.example' && auth.password === PASS2) return cb(null, { user: auth.username });
       cb(Object.assign(new Error('5.7.8 Username and Password not accepted'), { responseCode: 535 }));
     },
     onRcptTo(_a, _s, cb) {
@@ -182,10 +199,11 @@ after(async () => {
 beforeEach(() => {
   fs.rmSync(stateDir, { recursive: true, force: true });
   fs.rmSync(inboxDir, { recursive: true, force: true });
-  config.mailboxCredentials = { 'acme-desk-login': { username: 'desk@acme.example', password: PASS } };
+  config.mailboxCredentials = { 'acme-desk-login': { username: 'desk@acme.example', password: PASS }, 'acme-hr-login': { username: 'people@acme.example', password: PASS2 } };
+  delete config.routing.allowedRecipients;
   process.env.MAIL_SMTP_MODE = 'live';
   setTransportFactoryForTests(o => nodemailer.createTransport({ ...o, tls: { ...o.tls, ca: cert } }));
-  connections = 0; received = []; rcptErrors = []; routed = []; mandrill = []; logs = [];
+  connections = 0; received = []; rcptErrors = []; logins = []; routed = []; mandrill = []; logs = [];
   mandrillReply = async () => new Response(JSON.stringify([{ email: 'x', status: 'sent', _id: 'm1' }]));
 });
 
@@ -350,6 +368,83 @@ describe('SMTP send-as, live', () => {
     await scanInbox(config);
     assert.match(lastConfirmation().message, /no credential for mailbox other-desk/);
     assert.strictEqual(connections, 0);
+  });
+});
+
+describe('send-as per agent and per mailbox (company records)', () => {
+  const PEOPLE = 'acme-people@acme.aimaestro.local';
+  it('an agent sends from each of its own addresses, each through the SMTP account of the From\'s mailbox', async () => {
+    request({ from: 'people@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, PEOPLE);
+    await scanInbox(config);
+    request({ from: 'careers@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, PEOPLE);
+    await scanInbox(config);
+    assert.strictEqual(received.length, 2);
+    assert.match(received[0], /^From: people@acme\.example$/m);
+    assert.match(received[1], /^From: careers@acme\.example$/m);
+    assert.deepStrictEqual(logins, ['people@acme.example', 'desk@acme.example']);
+    assert.ok(!logs.join('\n').includes(PASS2));
+  });
+
+  it('another mailbox\'s alias stays closed to an agent not in its agents', async () => {
+    request({ from: 'people@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY });
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /not allowed to send as people@acme\.example/);
+    assert.strictEqual(connections, 0);
+  });
+
+  it('an agent with no send_as entry may not send: a copy-only agent is refused, the route\'s agent is not', async () => {
+    request({ from: 'legal@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-counsel@acme.aimaestro.local');
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /not allowed to send as legal@acme-mail\.example/);
+    assert.strictEqual(mandrill.length, 0);
+    request({ from: 'legal@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-legal@acme.aimaestro.local');
+    await scanInbox(config);
+    assert.strictEqual(mandrill.length, 1);
+  });
+});
+
+describe('outbound recipient allow-list (imap.outbound.allowed_recipients)', () => {
+  it('a To, Cc or Bcc outside the list is refused with [EMAIL-FAILED], on SMTP and on Mandrill', async () => {
+    config.routing.allowedRecipients = ['@partner.example', 'auditor@outside.example'];
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [sales(), SALES], // SMTP: to outside
+      [sales({ to: 'a@partner.example', cc: 'b@partner.example, x@evil.example' }), SALES],
+      [sales({ to: 'a@partner.example', bcc: 'a@partner.example.evil' }), SALES],
+      [{ from: 'billing@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local'], // Mandrill
+    ];
+    for (const [reply, sender] of cases) {
+      request(reply, sender);
+      await scanInbox(config);
+      assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/);
+      assert.match(lastConfirmation().message, /not on the company's allowed recipient list/);
+    }
+    assert.strictEqual(connections, 0);
+    assert.strictEqual(mandrill.length, 0);
+    assert.ok(logs.some(l => l.includes('AUDIT recipient refused')));
+    assertCleanLogs();
+  });
+
+  it('recipients all on the list are sent; no list means no restriction', async () => {
+    config.routing.allowedRecipients = ['@partner.example', 'auditor@outside.example'];
+    request(sales({ to: 'A@Partner.Example', cc: 'auditor@outside.example' }));
+    await scanInbox(config);
+    assert.strictEqual(received.length, 1);
+    delete config.routing.allowedRecipients;
+    request(sales());
+    await scanInbox(config);
+    assert.strictEqual(received.length, 2);
+  });
+
+  it('the list is validated with the file: a bad or empty list refuses the routing file', () => {
+    const base = { imap: { timezone: 'UTC', schedules: { s: { every: '5m' } }, mailboxes: {}, outbound: {} as Record<string, unknown> } };
+    base.imap.outbound.allowed_recipients = ['@partner.example', 'x@y.example'];
+    assert.deepStrictEqual(parseRouting(base).allowedRecipients, ['@partner.example', 'x@y.example']);
+    for (const bad of [[], ['partner.example'], ['@nodot'], 'x@y.example']) {
+      base.imap.outbound.allowed_recipients = bad;
+      assert.throws(() => parseRouting(base), /allowed_recipients/);
+    }
+    delete base.imap.outbound.allowed_recipients;
+    assert.strictEqual(parseRouting(base).allowedRecipients, undefined);
   });
 });
 

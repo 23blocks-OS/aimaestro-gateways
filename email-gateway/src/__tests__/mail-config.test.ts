@@ -230,3 +230,33 @@ describe('small parsers', () => {
     assert.throws(() => parseMailMode('on', 'MAIL_IMAP_MODE'), /off, shadow or live/);
   });
 });
+
+describe('routing.yaml schema: per-sender rules (urgent_rules, full_body_senders)', () => {
+  it('reads urgent_rules and full_body_senders', () => {
+    const f = acme();
+    f.routes['alerts@acme.example'] = { agent: 'acme-ops', urgent_rules: [{ from: '@Monitor.Example', subject_prefix: '[ALERT', max_per_hour: 5 }] };
+    f.imap.mailboxes['acme-desk'].full_body_senders = ['Forms@acme.example'];
+    const r = parseRouting(f);
+    assert.deepStrictEqual(r.routes['alerts@acme.example'].urgentRules, [{ from: '@monitor.example', subjectPrefix: '[alert', maxPerHour: 5 }]);
+    assert.deepStrictEqual(r.routes['sales@acme.example'].urgentRules, []);
+    assert.deepStrictEqual(r.imap!.mailboxes.find((m) => m.name === 'acme-desk')!.fullBodySenders, ['forms@acme.example']);
+  });
+  it('an urgent rule without a cap, prefix or valid sender, or with an unknown key, refuses the file', () => {
+    for (const rule of [
+      { from: '@monitor.example', subject_prefix: '[ALERT' },
+      { from: '@monitor.example', subject_prefix: '[ALERT', max_per_hour: 0 },
+      { from: '@monitor.example', max_per_hour: 5 },
+      { from: 'monitor', subject_prefix: '[ALERT', max_per_hour: 5 },
+      { from: '@monitor.example', subject_prefix: '[ALERT', max_per_hour: 5, priority: 'high' },
+    ]) {
+      const f = acme();
+      f.routes['alerts@acme.example'] = { agent: 'acme-ops', urgent_rules: [rule] };
+      assert.throws(() => parseRouting(f), ConfigError, JSON.stringify(rule));
+    }
+  });
+  it('a bad full_body_senders entry stops that mailbox', () => {
+    const f = acme();
+    f.imap.mailboxes['acme-desk'].full_body_senders = ['forms'];
+    assert.match(parseRouting(f).imap!.mailboxErrors['acme-desk'], /full_body_senders\[0\]/);
+  });
+});

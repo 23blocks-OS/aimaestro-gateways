@@ -35,7 +35,7 @@ import * as path from 'path';
 import type { GatewayConfig, AMPMessage, AMPRouteRequest } from './types.js';
 import { logEvent } from './api/activity-log.js';
 import { fetchRoute, signRoute } from './amp-sign.js';
-import { buildAddress, fetchEmailIndex } from './router.js';
+import { buildAddress, fetchEmailIndex, senderMatches } from './router.js';
 import {
   buildMail, newMessageId, sendViaSmtp, smtpCredential, smtpMode, type SmtpSendError,
 } from './smtp.js';
@@ -259,6 +259,18 @@ export function checkReply(reply: EmailReplyPayload): string | null {
   return null;
 }
 
+/**
+ * The domain of the first To, Cc or Bcc address outside `imap.outbound.allowed_recipients`, or null when all are
+ * allowed (or there is no list). Entries are exact addresses or @domain (exactly that domain).
+ */
+export function recipientOutsideAllowList(config: GatewayConfig, reply: EmailReplyPayload): string | null {
+  const allowed = config.routing.allowedRecipients;
+  if (!allowed) return null;
+  const all = [reply.to, ...[reply.cc, reply.bcc].flatMap(l => (l ? l.split(',') : []))].map(a => a.trim()).filter(Boolean);
+  const bad = all.find(a => !allowed.some(p => senderMatches(a, p)));
+  return bad ? domainOf(bad) : null;
+}
+
 /** Is the AMP sender this agent? Compared as full AMP addresses (spec 3.7), never by name or local part. */
 export function isAgent(sender: string, agent: string, tenant: string): boolean {
   return sender.toLowerCase() === buildAddress(agent, tenant).toLowerCase();
@@ -341,6 +353,13 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
     console.warn(`[OUTBOUND] Refused request from ${sender}: ${problem}`);
     logEvent('security', `Outbound refused: ${problem}`, { from: sender, error: problem });
     return fail(problem);
+  }
+
+  const outside = recipientOutsideAllowList(config, reply);
+  if (outside) {
+    console.warn(`[OUTBOUND] AUDIT recipient refused: agent ${sender}, a recipient at ${outside} is not on allowed_recipients`);
+    logEvent('security', `Outbound refused: recipient at ${outside} not on allowed_recipients`, { from: sender, error: 'recipient not allowed' });
+    return fail(`recipient at ${outside} is not on the company's allowed recipient list`);
   }
 
   const alias = reply.from.toLowerCase();

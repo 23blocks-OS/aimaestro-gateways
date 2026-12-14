@@ -261,6 +261,10 @@ routes:
     from_rules:                                            # this sender goes to another agent
       - { from: noreply@ci.example, agent: acme-ci }
       - { from: "@builds.example", agents: [acme-ci, acme-ops] }
+  "alerts@acme.example":
+    agent: acme-ops
+    urgent_rules:                                          # IMAP: urgent by authenticated sender and subject
+      - { from: "@monitor.example", subject_prefix: "[ALERT", max_per_hour: 6 }
 
 defaults:
   acme: { agent: acme-desk }
@@ -284,6 +288,7 @@ imap:                                    # read by the IMAP transport (MAIL_IMAP
       spam: { folder: auto, mode: count, every: 30m }   # ignore | count | deliver
       default_agent: acme-desk           # optional: unmatched mail (else the tenant default)
       operator_senders: ["@acme.example"]               # optional, added to OPERATOR_EMAILS
+      full_body_senders: [forms@acme.example]           # optional: whole body kept (no max_body_chars cut)
       alerts:                            # extra agents told about a bounce or complaint
         bounce: [acme-ops]
         complaint: [acme-ops, acme-counsel]
@@ -293,13 +298,34 @@ imap:                                    # read by the IMAP transport (MAIL_IMAP
         urgent: { schedule: fast-24x7, aliases: [support@acme.example] }
         sales:  { schedule: fast-business, aliases: [sales@acme.example, quotes@acme.example] }
         rest:   { schedule: slow-24x7, default: true, aliases: [] }
+  outbound:
+    send_as:                             # SMTP send-as: alias -> the mailbox whose SMTP account sends it, and who may
+      "sales@acme.example":  { mailbox: acme-desk, agents: [acme-sales] }
+    allowed_recipients: ["@acme.example", "@partner.example", auditor@outside.example]   # optional
 ```
+
+Per-sender rules. Each applies only when the receiving server authenticated the sender (the aligned rule,
+`Authentication-Results` with the mailbox's `authserv_id`); otherwise the mail is handled as if the rule did not
+exist:
+
+- `from_rules`: route the mail to another agent.
+- `urgent_rules` (IMAP): the mail is delivered with priority high when the subject starts with `subject_prefix`
+  (case-insensitive). `max_per_hour` is required: past it, the rule's mail is delivered at normal priority and
+  logged, so an alert storm cannot flood the agent.
+- `full_body_senders` (per mailbox, IMAP): the body is not cut at `max_body_chars` (the message cap still applies).
+  The mail is still external content: wrapped and scanned.
+
+Send-as: an agent may send only as the addresses listed for it under `send_as`, each through the SMTP account of the
+mailbox named there (several addresses per agent, on one or more mailboxes). An agent with no `send_as` entry and no
+route of its own (for example one that only gets copies) may not send. `allowed_recipients`, when set, refuses any
+To, Cc or Bcc outside it with `[EMAIL-FAILED]`, on SMTP and on Mandrill. A malformed list refuses the whole file, so
+the restriction never fails open.
 
 What is refused, and how much stops:
 
 | Error | Scope |
 |---|---|
-| A secret-like key anywhere in the file (`password`, `pass`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `private_key`, or any `*_password`, `*_secret`, `*_token`, ...); an unknown key (a typo such as `from_rule`); a malformed route or default; an agent name that is not letters, digits, `_` and `-` | The file: the gateway does not start (a reload or a `PATCH /api/config/routing` keeps the routing in use and answers 400) |
+| A bad `urgent_rules` entry (no `max_per_hour`) or `allowed_recipients` list; a secret-like key anywhere in the file (`password`, `pass`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `private_key`, or any `*_password`, `*_secret`, `*_token`, ...); an unknown key (a typo such as `from_rule`); a malformed route or default; an agent name that is not letters, digits, `_` and `-` | The file: the gateway does not start (a reload or a `PATCH /api/config/routing` keeps the routing in use and answers 400) |
 | Bad `timezone`, `business_hours`, schedule or `hold` | The `imap` section: no mailbox starts; Mandrill keeps working |
 | Inside one mailbox: a missing field, an alias in two groups, not exactly one `default: true` group, an unknown schedule, an alias with no route and no tenant default, unmatched mail with nowhere to go, a missing credential | That mailbox only, with one clear log line |
 
