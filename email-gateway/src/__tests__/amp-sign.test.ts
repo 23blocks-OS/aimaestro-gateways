@@ -131,6 +131,27 @@ describe('omitNulls', () => {
   });
 });
 
+describe('AMP_SIGNING_KEY_FILE', () => {
+  it('signs with the key file, as AMP_AGENT_ADDRESS, whatever the inbox dir holds', () => {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+    const keyFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'amp-key-')), 'signing.pem');
+    fs.writeFileSync(keyFile, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+    const other = agentDir('someone-else@acme.aimaestro.local');
+    const from = 'email-bot@acme.aimaestro.local';
+    const body = JSON.parse(JSON.stringify(signRoute(request, { agentAddress: from, inboxDir: other.inboxDir, signingKeyFile: keyFile })));
+    const publicHex = (publicKey.export({ type: 'spki', format: 'der' }) as Buffer).subarray(-32).toString('hex');
+    assert.ok(maestroVerify(body, from, publicHex));
+    assert.strictEqual(maestroVerify(body, from, other.publicHex), false);
+  });
+
+  it('a key that is not Ed25519 is no key', async () => {
+    const { hasSigningKey } = await import('../amp-sign.js');
+    const keyFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'amp-key-')), 'rsa.pem');
+    fs.writeFileSync(keyFile, crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }));
+    assert.strictEqual(hasSigningKey({ agentAddress: 'a@acme.aimaestro.local', inboxDir: '', signingKeyFile: keyFile }), false);
+  });
+});
+
 describe('fetchRoute', () => {
   function fakeFetch(answers: Response[]) {
     const bodies: Record<string, unknown>[] = [];
@@ -143,21 +164,12 @@ describe('fetchRoute', () => {
   const refused = () => new Response(JSON.stringify({ error: 'invalid_signature' }), { status: 403 });
   const signedInit = { method: 'POST', body: JSON.stringify({ ...request, signature: 'c2ln' }) };
 
-  it('retries once unsigned when AI Maestro refuses the signature', async () => {
+  it('never retries unsigned when AI Maestro refuses the signature (spec test 26)', async () => {
     const { impl, bodies } = fakeFetch([refused(), new Response('{"id":"msg_1"}', { status: 200 })]);
     const res = await fetchRoute('http://maestro.example.com/api/v1/route', signedInit, impl);
-    assert.strictEqual(res.status, 200);
-    assert.strictEqual(bodies.length, 2);
-    assert.strictEqual(bodies[0].signature, 'c2ln');
-    assert.strictEqual('signature' in bodies[1], false);
-    assert.deepStrictEqual({ ...bodies[1] }, JSON.parse(JSON.stringify(request)));
-  });
-
-  it('returns the refusal of the unsigned retry (strict mode), without a third try', async () => {
-    const { impl, bodies } = fakeFetch([refused(), refused()]);
-    const res = await fetchRoute('http://maestro.example.com/api/v1/route', signedInit, impl);
     assert.strictEqual(res.status, 403);
-    assert.strictEqual(bodies.length, 2);
+    assert.strictEqual(bodies.length, 1);
+    assert.strictEqual(bodies[0].signature, 'c2ln');
   });
 
   it('does not retry other answers, or an unsigned request', async () => {

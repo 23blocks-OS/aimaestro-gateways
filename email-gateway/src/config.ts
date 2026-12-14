@@ -15,6 +15,8 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { parse as parseYaml } from 'yaml';
 import { bootstrapAMP } from './amp-bootstrap.js';
+import { hasSigningKey } from './amp-sign.js';
+import { smtpMode } from './smtp.js';
 import { parseSpamDropScore } from './inbound-guard.js';
 import type { GatewayConfig } from './types.js';
 import { ConfigError, parseMailboxCredentials, parseMailMode, parsePlatform, parseRouting, requireCredentials, type MailMode, type RoutingConfig } from './mail-config.js';
@@ -83,6 +85,17 @@ export async function loadConfig(): Promise<GatewayConfig> {
   let ampTenant = process.env.AMP_TENANT || '';
   let ampInboxDir = process.env.AMP_INBOX_DIR || '';
 
+  // The front desk sets AMP_AUTO_BOOTSTRAP=false: a restart without an identity must not register a second one
+  // A set AMP_SIGNING_KEY_FILE means the identity already exists: never register another one over it
+  const autoBootstrap = parseFlag('AMP_AUTO_BOOTSTRAP', process.env.AMP_AUTO_BOOTSTRAP, true);
+  if (!ampApiKey && (!autoBootstrap || process.env.AMP_SIGNING_KEY_FILE)) {
+    throw new Error(`No AMP identity (AMP_API_KEY or amp.api_key in the credentials file) and ${autoBootstrap ? 'AMP_SIGNING_KEY_FILE is set' : 'AMP_AUTO_BOOTSTRAP=false'}: refusing to register a new one`);
+  }
+  // The key file signs as AMP_AGENT_ADDRESS: without it every route would be signed as nobody
+  if (process.env.AMP_SIGNING_KEY_FILE && !ampAgentAddress) {
+    throw new Error('AMP_SIGNING_KEY_FILE is set but AMP_AGENT_ADDRESS is not: set the address the key is registered under');
+  }
+
   if (!ampApiKey) {
     const envFile = envCandidates.find(p => existsSync(p)) || resolve(__dirname_local, '..', '.env');
     const result = await bootstrapAMP({
@@ -143,6 +156,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
       defaultAgent: process.env.AMP_DEFAULT_AGENT || null,
       tenant: ampTenant,
       inboxDir: ampInboxDir,
+      signingKeyFile: process.env.AMP_SIGNING_KEY_FILE || undefined,
     },
     mandrill: {
       apiKey: mandrill.api_key || '',
@@ -184,8 +198,24 @@ export async function loadConfig(): Promise<GatewayConfig> {
   if (!config.amp.apiKey) {
     throw new Error('AMP_API_KEY not available after bootstrap');
   }
+  // Live mail is never routed unsigned (spec 3.9): no key is a configuration error, not a warning
+  // A key file named on purpose must work in every mode, so it fails at the both-modes-off check, not at go-live
+  if (config.amp.signingKeyFile && !hasSigningKey(config.amp)) {
+    throw new Error('AMP_SIGNING_KEY_FILE is not a readable Ed25519 private key');
+  }
+  if ((config.imapMode === 'live' || smtpMode() === 'live') && !hasSigningKey(config.amp)) {
+    throw new Error(`No AMP signing key (${config.amp.signingKeyFile ? 'AMP_SIGNING_KEY_FILE' : 'the bootstrap key under AMP_INBOX_DIR'}) while MAIL_IMAP_MODE or MAIL_SMTP_MODE is live: live mail is never routed unsigned`);
+  }
 
   return config;
+}
+
+/** A true/false setting; unset or empty is the default; anything else stops the start, never read as either */
+export function parseFlag(name: string, raw: string | undefined, dflt: boolean): boolean {
+  const v = (raw ?? '').trim().toLowerCase();
+  if (v === '') return dflt;
+  if (v === 'true' || v === 'false') return v === 'true';
+  throw new Error(`${name} must be true or false, not "${raw}"`);
 }
 
 /** The heartbeat settings (spec 3.13). A bad one is logged by key name and keeps the gateway unhealthy; never the token. */

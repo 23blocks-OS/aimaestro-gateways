@@ -589,6 +589,10 @@ open http://localhost:3020
 ## AMP registration and tenant
 
 On first start (no `AMP_API_KEY`) the gateway registers itself with AI Maestro at `AMP_MAESTRO_URL` and writes the key to `.env`.
+`AMP_AUTO_BOOTSTRAP=false` (the front desk) turns this off: with no key the gateway refuses to start.
+Routes are signed with `AMP_SIGNING_KEY_FILE` (Ed25519 PEM, as `AMP_AGENT_ADDRESS`), else the bootstrap key. With
+`MAIL_IMAP_MODE` or `MAIL_SMTP_MODE` set to `live`, a missing key stops the start; a refused signature is never sent
+again unsigned.
 `AMP_TENANT` is optional: when unset, the gateway reads the organization from AI Maestro (`GET /api/organization`) and registers under it.
 Set `AMP_TENANT` only to force a specific tenant. If AI Maestro rejects the tenant and names the expected one, the gateway retries once with it.
 If AI Maestro has no organization yet, the gateway prints how to set it (dashboard, or `POST /api/organization {"organization":"<name>"}`) and

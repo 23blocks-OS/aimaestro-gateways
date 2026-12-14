@@ -3,6 +3,23 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (AMP routes signed with the key file, never retried unsigned)
+
+### email-gateway 0.2.11
+
+- AMP signing follows spec 3.9 (point 9 of the security review):
+  - `AMP_SIGNING_KEY_FILE` is read (it was documented and ignored); the key signs as `AMP_AGENT_ADDRESS`. Only an
+    Ed25519 key is used.
+  - A signature AI Maestro refuses (`403 invalid_signature`) is never sent again unsigned. Every route this gateway
+    sends carries mail or news about mail. **Upgrade note:** a gateway whose registered key differs from its key file
+    now has its routes refused instead of delivered unsigned; the warning names the address it signed as.
+  - With `MAIL_IMAP_MODE` or `MAIL_SMTP_MODE` set to `live`, a missing signing key stops the start.
+  - `AMP_AUTO_BOOTSTRAP=false` (the front desk) refuses to start without an AMP identity, so a restart never registers
+    a second one. A value other than `true` or `false` stops the start.
+  - A set `AMP_SIGNING_KEY_FILE` means the identity exists: the gateway never bootstraps over it, it needs
+    `AMP_AGENT_ADDRESS`, and a key file that is not a readable Ed25519 key stops the start in every mode.
+  - Known: a refused signature uses up a mail's send retries and dead-letters it (the mail stays in the mailbox).
+
 ## 2026-12-14 (SETTINGS_READ_ONLY turns runtime settings writes off)
 
 ### email-gateway 0.2.10
