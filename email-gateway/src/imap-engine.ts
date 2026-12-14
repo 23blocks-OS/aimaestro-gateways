@@ -173,6 +173,28 @@ export class MailboxPoll {
       if (mb.spam.mode === 'deliver') await this.replayHeld(folder, info);
       await this.pollCursor(folder, info, cursorKey(folder, SPAM_CURSOR), mb.spam.schedule, (item) => this.handle(item, folder, info, SPAM_CURSOR, true));
     }
+    this.pruneBodyTimeouts();
+  }
+
+  /**
+   * A body-read count lives until no reader needs the mail: kept while a cursor of its folder is below it or a
+   * held record points at it (so every group and the held replay see the same count), dropped once every cursor
+   * passed it, or when the folder's UIDs were renumbered.
+   */
+  private pruneBodyTimeouts(): void {
+    const { st } = this.d;
+    for (const k of Object.keys(st.bodyTimeouts)) {
+      const i = k.lastIndexOf('|');
+      const j = k.lastIndexOf('|', i - 1);
+      const folder = k.slice(0, j);
+      const uidValidity = Number(k.slice(j + 1, i));
+      const uid = Number(k.slice(i + 1));
+      const cursors = Object.values(st.cursors).filter((c) => c.folder === folder);
+      const waiting = cursors.some((c) => c.uidValidity === uidValidity && c.lastUid < uid)
+        || st.held.some((h) => h.folder === folder && h.uidValidity === uidValidity && h.uid === uid);
+      if (!waiting) delete st.bodyTimeouts[k];
+    }
+    this.d.save();
   }
 
   private async pollCursor(folder: string, info: FolderInfo, key: string, schedule: Schedule, handle: (item: HeaderItem) => Promise<Outcome>): Promise<void> {
@@ -448,7 +470,7 @@ export class MailboxPoll {
       for (const x of deliverNow) if (x.alias === alias) x.route = { ...x.route, urgent: true };
     }
 
-    return this.deliverMail(item, p, cls, folder, deliverNow, { group, spam, aliasLabel, header: t.hits[0]?.header ?? 'default', key });
+    return this.deliverMail(item, p, cls, folder, info.uidValidity, deliverNow, { group, spam, aliasLabel, header: t.hits[0]?.header ?? 'default', key });
   }
 
   /**
@@ -494,24 +516,47 @@ export class MailboxPoll {
 
   /** Read the body once, deliver to each agent, record each success. */
   private async deliverMail(
-    item: HeaderItem, p: ParsedHeaders, cls: Classification, folder: string,
+    item: HeaderItem, p: ParsedHeaders, cls: Classification, folder: string, uidValidity: number,
     targets: Array<{ alias: string; route: RouteResult }>,
     meta: { group: string; spam: boolean; aliasLabel: string; header: string; key: string },
   ): Promise<Outcome> {
     const { mb, st } = this.d;
     const stageDir = this.d.shadow ? null : path.join(this.d.stageRoot, randomUUID());
     try {
-      const headersOnly = item.size > mb.limits.maxFetchBytes;
+      // A body read that never finishes (a server that stalls or drops the connection, or a mail that brings the
+      // process down) would hold its group for good. The attempt is counted and saved before the read and cleared
+      // when it ends: after max_body_timeouts unfinished reads the mail goes out with its headers only, marked, and the
+      // cursor moves on (it stays in the mailbox)
+      const tk = `${folder}|${uidValidity}|${item.uid}`;
+      const unfinished = st.bodyTimeouts[tk] ?? 0;
+      const bodyTimedOut = unfinished >= mb.limits.maxBodyTimeouts;
+      const headersOnly = item.size > mb.limits.maxFetchBytes || bodyTimedOut;
       let body: Body = { textBody: null, htmlBody: null, attachments: [] };
       if (!headersOnly) {
-        const stream = await this.d.client.download(item.uid, mb.limits.maxFetchBytes);
-        if (!stream) {
-          this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} is gone from the mailbox; skipped`);
-          return 'done';
+        st.bodyTimeouts[tk] = unfinished + 1;
+        this.d.save();
+        try {
+          const stream = await this.d.client.download(item.uid, mb.limits.maxFetchBytes);
+          if (!stream) {
+            this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} is gone from the mailbox; skipped`);
+            return 'done';
+          }
+          // full_body_senders: only an authenticated (aligned) sender keeps its whole body; trust is unchanged
+          const fullBody = cls.via !== undefined && mb.fullBodySenders.some((s) => senderMatches(p.from, s));
+          body = await readBody(stream, stageDir, fullBody ? { ...mb.limits, maxBodyChars: Number.MAX_SAFE_INTEGER } : mb.limits, this.d.bodyTimeoutMs ?? BODY_TIMEOUT_MS);
+          delete st.bodyTimeouts[tk];
+          this.d.save();
+        } catch (err) {
+          // The connection's trouble (backoff) or the mail's own (a parser error: retried like a failed delivery);
+          // either way the read did not finish and stays counted, so the mail goes out headers only, never lost
+          count(st, this.d.now(), 'body-timeout');
+          this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} body read did not finish (${st.bodyTimeouts[tk]}/${mb.limits.maxBodyTimeouts}): ${errLine(err)}`);
+          this.d.save();
+          throw err;
         }
-        // full_body_senders: only an authenticated (aligned) sender keeps its whole body; trust is unchanged
-        const fullBody = cls.via !== undefined && mb.fullBodySenders.some((s) => senderMatches(p.from, s));
-        body = await readBody(stream, stageDir, fullBody ? { ...mb.limits, maxBodyChars: Number.MAX_SAFE_INTEGER } : mb.limits, this.d.bodyTimeoutMs ?? BODY_TIMEOUT_MS);
+      } else if (bodyTimedOut) {
+        count(st, this.d.now(), 'body-timeout-headers-only');
+        this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} body read did not finish on ${unfinished} polls: delivered with its headers only`);
       }
       const base: Omit<InboundEmail, 'alias'> = {
         transport: 'imap', tenant: mb.tenant, mailbox: mb.name, folder, uid: item.uid,
@@ -520,7 +565,7 @@ export class MailboxPoll {
         textBody: body.textBody, htmlBody: body.htmlBody, attachments: body.attachments,
         auth: { ...cls.auth, via: cls.via, authservId: mb.authservId },
         trust: cls.cls, trustReason: cls.reason, spamScore: null,
-        spamFolder: meta.spam || undefined, headersOnly: headersOnly || undefined,
+        spamFolder: meta.spam || undefined, headersOnly: headersOnly || undefined, bodyTimedOut: bodyTimedOut || undefined,
         truncated: headersOnly || body.truncated || undefined,
       };
 
@@ -592,7 +637,7 @@ export class MailboxPoll {
         // SEARCH HEADER matches a substring: it must be the same Message-ID (and, by UID, the same mail)
         if (!item || !p || (rec.messageId && p.messageId !== rec.messageId)) { drop('no longer in the mailbox; dropped'); count(st, this.d.now(), 'held-gone'); continue; }
         const cls = classifySender(p.from, p.headers, { allowlist: [...this.d.operatorEmails, ...mb.operatorSenders], authservId: mb.authservId });
-        outcome = await this.deliverMail(item, p, cls, folder, [{ alias: rec.alias, route: rec.target }],
+        outcome = await this.deliverMail(item, p, cls, folder, info.uidValidity, [{ alias: rec.alias, route: rec.target }],
           { group: 'held', spam: rec.spam, aliasLabel: rec.alias, header: 'held', key: rec.key.slice(0, rec.key.length - rec.target.agentAddress.length - 1) });
       } catch (err) {
         if (this.connectionTrouble(err)) throw err;

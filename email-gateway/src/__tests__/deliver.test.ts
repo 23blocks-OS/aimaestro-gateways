@@ -183,6 +183,14 @@ describe('IMAP mail through the shared delivery', () => {
     assert.strictEqual(p.context.email.headersOnly, true);
   });
 
+  it('a mail whose body timed out says so, not "too large", and context.email.bodyTimedOut is set', async () => {
+    await deliverInbound(imapMail({ headersOnly: true, bodyTimedOut: true, textBody: null }), target, deps());
+    const p = last().payload;
+    assert.match(p.message, /could not be read on several polls: only its headers were read/);
+    assert.doesNotMatch(p.message, /too large/);
+    assert.strictEqual(p.context.email.bodyTimedOut, true);
+  });
+
   it('logs carry no subject, body or outside address (console and activity log)', async () => {
     const all = () => getEvents({ limit: 100_000 });
     const n0 = all().length;

@@ -505,6 +505,104 @@ describe('IMAP engine: a stalled body read', () => {
     assert.ok(streams.every((s) => s.destroyed), 'every body stream was destroyed');
     assert.deepStrictEqual(h.deliveries, []);
   });
+
+  it('after max_body_timeouts polls the mail goes out headers only, marked, and the group moves on', async () => {
+    const { Readable } = await import('node:stream');
+    const { BodyTimeout } = await import('../imap-mail.js');
+    const h = await afterFirstRun(acmeRouting({ limits: { max_body_timeouts: 2 } }));
+    h.client.folders.INBOX.messages.push(m(1), m(2));
+    const real = h.client.download.bind(h.client);
+    h.client.download = async (uid, max) => uid === 1 ? new Readable({ read() {} }) : real(uid, max);
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(h.poll(undefined, { bodyTimeoutMs: 50 }), (err) => err instanceof BodyTimeout);
+      assert.strictEqual(h.st.cursors['INBOX#sales'].lastUid, 0, 'the group waits while the count is under the limit');
+    }
+    await h.poll(undefined, { bodyTimeoutMs: 50 });
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1', 'acme-sales<-2']);
+    const first = h.deliveries[0].email;
+    assert.strictEqual(first.headersOnly, true);
+    assert.strictEqual(first.bodyTimedOut, true);
+    assert.strictEqual(first.textBody, null);
+    assert.strictEqual(h.deliveries[1].email.bodyTimedOut, undefined);
+    assert.strictEqual(h.st.cursors['INBOX#sales'].lastUid, 2);
+    assert.deepStrictEqual(h.st.bodyTimeouts, {});
+    assert.deepStrictEqual(h.st.deadLetters, []);
+    assert.match(h.logs.join('\n'), /body read did not finish on 2 polls: delivered with its headers only/);
+  });
+
+  it('a read the process never came back from (a crash) counts as unfinished: headers only after the limit', async () => {
+    const h = await afterFirstRun(acmeRouting({ limits: { max_body_timeouts: 2 } }));
+    h.client.folders.INBOX.messages.push(m(1));
+    const real = h.client.download.bind(h.client);
+    // The process dies inside the read: the poll never returns, only the saved state is left. Each abandoned poll
+    // stays parked in its read for good (never let go), so it cannot deliver later
+    for (let i = 0; i < 2; i++) {
+      let reached!: () => void;
+      const inRead = new Promise<void>((r) => { reached = r; });
+      h.client.download = () => { reached(); return new Promise(() => {}); };
+      void h.poll();
+      await inRead;
+      h.restart();
+    }
+    h.client.download = real;
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1']);
+    assert.strictEqual(h.deliveries[0].email.bodyTimedOut, true);
+    assert.deepStrictEqual(h.st.bodyTimeouts, {});
+  });
+
+  it('a mail whose body cannot be parsed goes out headers only before the retries dead-letter it; a read that ends clears its count', async () => {
+    const h = await afterFirstRun(acmeRouting({ limits: { max_send_retries: 3, max_body_timeouts: 2 } }));
+    h.client.folders.INBOX.messages.push(m(1), m(2));
+    const real = h.client.download.bind(h.client);
+    h.client.download = async (uid, max) => { if (uid === 1) throw new Error('bad message'); return real(uid, max); };
+    for (let i = 0; i < 2; i++) await h.poll();
+    assert.strictEqual(h.deliveries.length, 0);
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1', 'acme-sales<-2']);
+    assert.strictEqual(h.deliveries[0].email.bodyTimedOut, true);
+    assert.strictEqual(h.deliveries[1].email.bodyTimedOut, undefined, 'the next mail read whole');
+    assert.deepStrictEqual(h.st.deadLetters, []);
+    assert.deepStrictEqual(h.st.bodyTimeouts, {});
+  });
+
+  it('the count is kept until every reader passed the mail, then pruned', async () => {
+    const { Readable } = await import('node:stream');
+    const h = await afterFirstRun(acmeRouting({ limits: { max_body_timeouts: 1 } }));
+    // One mail for two groups (sales and support): both must see the count reached by the first
+    h.client.folders.INBOX.messages.push(m(1, { to: 'sales@acme.example', cc: 'support@acme.example' }));
+    const real = h.client.download.bind(h.client);
+    h.client.download = async (uid, max) => uid === 1 ? new Readable({ read() {} }) : real(uid, max);
+    await assert.rejects(h.poll(undefined, { bodyTimeoutMs: 50 }));
+    await h.poll(undefined, { bodyTimeoutMs: 50 });
+    assert.strictEqual(h.deliveries.length, 2, JSON.stringify(h.to()));
+    assert.ok(h.deliveries.every((d) => d.email.bodyTimedOut === true));
+    assert.deepStrictEqual(h.st.bodyTimeouts, {}, 'pruned once every cursor passed it');
+    // A count from an old numbering, or for a mail every cursor passed, is pruned; one still ahead of a cursor stays
+    h.st.bodyTimeouts['INBOX|1|1'] = 1;
+    h.st.bodyTimeouts['INBOX|7|1'] = 1;
+    h.st.bodyTimeouts['INBOX|7|999'] = 1;
+    h.client.download = real;
+    await h.poll();
+    assert.deepStrictEqual(Object.keys(h.st.bodyTimeouts), ['INBOX|7|999']);
+  });
+
+  it('held mail whose body stalls every poll goes out headers only and never blocks the groups', async () => {
+    const { Readable } = await import('node:stream');
+    const { BodyTimeout } = await import('../imap-mail.js');
+    const h = await afterFirstRun();
+    h.client.folders.INBOX.messages.push(m(1, { to: 'jobs@acme.example' }));
+    await h.poll();
+    const lifted = engineHarness(acmeRouting({ hold: [] }), h.client.folders, { dir: h.dir });
+    lifted.client.folders.INBOX.messages.push(m(2));
+    const real = lifted.client.download.bind(lifted.client);
+    lifted.client.download = async (uid, max) => uid === 1 ? new Readable({ read() {} }) : real(uid, max);
+    for (let i = 0; i < 3; i++) await assert.rejects(lifted.poll(undefined, { bodyTimeoutMs: 50 }), (err) => err instanceof BodyTimeout);
+    await lifted.poll(undefined, { bodyTimeoutMs: 50 });
+    assert.deepStrictEqual(lifted.to(), ['acme-away<-1', 'acme-sales<-2']);
+    assert.strictEqual(lifted.deliveries[0].email.bodyTimedOut, true);
+    assert.strictEqual(lifted.st.held.length, 0);
+  });
 });
 
 describe('IMAP engine: size caps and attachments', () => {

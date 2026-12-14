@@ -161,9 +161,15 @@ Fields that are unknown are omitted, as `signRoute` already does.
     and fails the fetch with `NoConnection`), or a message body not read within 5 minutes (a server that stalls), ends
     the poll with a network backoff. The mail is not counted against `max_send_retries`, so network trouble never
     dead-letters a mail; the next poll reads it again. Every stream of the stopped read is destroyed, and LOGOUT on a
-    stalled connection waits 5 seconds at most. Known limit: a mail that cannot be read within 5 minutes on every
-    poll holds its group; the stale-poll and stuck-cursor alarms (3.13) show it. Open work: after a few timeouts in a
-    row on one UID, deliver it with headers only.
+    stalled connection waits 5 seconds at most. A body read is counted against that one mail (folder,
+    UIDVALIDITY, UID; in state as `bodyTimeouts`) and saved before it starts, and cleared when it ends, so a read
+    that never ends (a stalled or dropped connection, or a mail that brings the process down) stays counted. A mail
+    whose body cannot be parsed is counted the same way (and, being its own error, also against
+    `max_send_retries`; with the defaults the headers-only delivery comes first). After
+    `max_body_timeouts` (default 3) such reads the mail is delivered with
+    its headers only and marked (`context.email.bodyTimedOut`, a line in the message: open it in the mailbox), the
+    cursor moves on, and the postmaster digest counts it. Every group and the held replay of that mail see the same
+    count. A stall is never dead-lettered; the mail stays in the mailbox. Held mail is handled the same way, so a stalled held mail never blocks the groups.
   - **At-least-once delivery.** The state is saved after every mail and after every agent of a mail. A mail is never
     lost by a crash. A crash after AI Maestro took a mail and before that save sends it again at the next start, so
     an agent can, rarely, get the same mail twice. The gateway does not rely on AI Maestro to remove the repeat
@@ -421,7 +427,7 @@ On the gateway's data disk, `STATE_DIR` (default `./data`, the same key the Lark
 
 | File | Contents |
 |---|---|
-| `imap-state.json` | per mailbox, folder and group: `uidValidity`, `lastUid`, `retries`, `cursorMovedAt`; delivery keys `(Message-ID, agent) → time`; held records; spoofed records; dead letters |
+| `imap-state.json` | per mailbox, folder and group: `uidValidity`, `lastUid`, `retries`, `cursorMovedAt`; delivery keys `(Message-ID, agent) → time`; held records; spoofed records; dead letters; `bodyTimeouts` (body reads that did not finish, per folder, UIDVALIDITY and UID; kept while a cursor of the folder is below the UID or a held record points at it, then pruned) |
 | `timers.json` | pending acks; last digest and report dates; open alarms; dead letters and UIDVALIDITYs already alarmed; messages waiting for AI Maestro; last heartbeat result (the last successful poll per group is in `imap-state.json`) |
 | `sent-ledger.jsonl` | one line per send: time, alias, recipient domain, transport, status, AMP message id. Kept 35 days |
 | `outbound-retry/` | transient SMTP failures waiting for a retry |
@@ -563,6 +569,7 @@ imap:
       max_attachments: 50
       max_body_chars: 1000000       # each of the text and HTML bodies
       max_send_retries: 5           # failed deliveries before a dead letter
+      max_body_timeouts: 3          # polls whose body read stalls before the mail goes out headers only
       max_spoofed_records: 5000     # spoofed-mail records kept in state (3.8)
       groups:                       # required; exactly one has default: true
         urgent:          { schedule: fast-24x7,     aliases: [support@acme.example] }

@@ -237,7 +237,7 @@ describe('IMAP service with the real client against a fake IMAP server (TLS, loo
   async function midFetch(drop: 'dropMidFetch' | 'stallMidFetch') {
     const srv = await fakeImap({ folders: { INBOX: { uidValidity: 7, messages: [] } } });
     servers.push(srv);
-    const routing = acmeRouting({ limits: { max_send_retries: 2 } });
+    const routing = acmeRouting({ limits: { max_send_retries: 2, max_body_timeouts: 5 } });
     routing.imap.mailboxes['acme-desk'].host = 'localhost';
     routing.imap.mailboxes['acme-desk'].port = srv.port;
     const cfg = testConfig(routing, { mailboxCredentials: CREDS });
