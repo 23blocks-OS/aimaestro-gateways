@@ -79,6 +79,8 @@ export interface GatewayConfig {
   imapMode: MailMode;
   /** Where IMAP state lives (STATE_DIR) */
   stateDir: string;
+  /** MAIL_ALLOW_FIRST_RUN=true: a live mailbox with no state may take the first-run path (one start) */
+  allowFirstRun: boolean;
   /** Mailbox credentials by credential name; never served by the API */
   mailboxCredentials: Record<string, MailboxCredential>;
   outbound: {

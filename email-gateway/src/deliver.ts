@@ -151,6 +151,8 @@ export function buildRouteRequest(
             : undefined,
           attachmentsFailed: kept.length > 0 && savedAttachments.length === 0 ? true : undefined,
           headersOnly: email.headersOnly || undefined,
+          truncated: email.truncated || undefined,
+          copy: email.copy || undefined,
           messageId: email.messageId,
           inReplyTo: email.inReplyTo,
         },

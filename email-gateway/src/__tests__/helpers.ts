@@ -28,6 +28,7 @@ export function testConfig(routing: unknown, over: Partial<GatewayConfig> = {}):
     routing: parseRouting(routing),
     imapMode: 'live',
     stateDir: tmpDir('email-state-'),
+    allowFirstRun: true,
     mailboxCredentials: {},
     outbound: { pollIntervalMs: 30000 },
     storage: { attachmentsPath: tmpDir('email-att-') },

@@ -19,6 +19,10 @@ export interface RouteResult {
   matchType: 'email-index' | 'exact' | 'default' | 'from-rule' | 'mailbox-default';
   /** The alias is marked urgent in routing.yaml */
   urgent?: boolean;
+  /** One of several agents of the route: context.email.copy */
+  copy?: boolean;
+  /** A sender rule matched the From address, but the sender was not authenticated, so it was not applied */
+  fromRuleSkipped?: boolean;
 }
 
 interface EmailIndexEntry {
@@ -131,7 +135,8 @@ function local(agent: string, matchType: RouteResult['matchType'], config: Gatew
 
 /**
  * Every agent a mail to `alias` from `fromAddress` goes to, in this order:
- *   1. a from_rule of the alias's route that matches the sender (the sender only picks the route, never the trust)
+ *   1. a from_rule of the alias's route that matches the sender, only when the receiving server
+ *      authenticated the sender (spec 3.4: otherwise anyone picks the agent by writing a From)
  *   2. the route's `agents` list when it names more than one (a copy to each)
  *   3. resolveRoute: AI Maestro's email index, the route's agent, the tenant default
  * Empty when nothing routes it.
@@ -141,15 +146,15 @@ export async function resolveAgents(
   fromAddress: string,
   tenant: string,
   config: GatewayConfig,
+  senderAuthenticated: boolean,
 ): Promise<RouteResult[]> {
   const key = alias.trim().toLowerCase();
   const route = config.routing.routes[key];
   const urgent = route?.urgent === true;
-  if (route) {
-    const rule = route.fromRules.find((r) => senderMatches(fromAddress, r.from));
-    if (rule) return rule.agents.map((a) => local(a, 'from-rule', config, urgent));
-    if (route.agents.length > 1) return route.agents.map((a) => local(a, 'exact', config, urgent));
-  }
+  const rule = route?.fromRules.find((r) => senderMatches(fromAddress, r.from));
+  if (rule && senderAuthenticated) return rule.agents.map((a, i) => ({ ...local(a, 'from-rule', config, urgent), ...(i > 0 ? { copy: true } : {}) }));
+  const skipped = rule ? { fromRuleSkipped: true } : {};
+  if (route && route.agents.length > 1) return route.agents.map((a, i) => ({ ...local(a, 'exact', config, urgent), ...(i > 0 ? { copy: true } : {}), ...skipped }));
   const one = await resolveRoute(key, tenant, config);
-  return one ? [{ ...one, urgent }] : [];
+  return one ? [{ ...one, urgent, ...skipped }] : [];
 }

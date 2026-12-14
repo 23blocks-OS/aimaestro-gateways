@@ -3,6 +3,29 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: IMAP inbound)
+
+### email-gateway 0.2.0
+
+- IMAP as a second inbound transport beside Mandrill (spec `email-gateway/docs/IMAP-SMTP-TIMERS-SPEC.md` 3.2-3.5,
+  3.8, 3.10, 3.12), behind `MAIL_IMAP_MODE=off|shadow|live` (default `off`). Mail from `imap.mailboxes` is delivered
+  through the same `InboundEmail` path as Mandrill mail. EXAMINE and `BODY.PEEK` only: nothing is ever marked read,
+  moved or deleted.
+- Per folder and group cursors in `{STATE_DIR}/imap-state.json` (`.bak`, mode 0600, saved after every mail). A
+  corrupt file uses the `.bak` and never starts fresh; a live mailbox with no state while aliases are live stops
+  until `MAIL_ALLOW_FIRST_RUN=true` or `IMAP_SEED_FILE`. First run announces nothing; UIDVALIDITY change replays
+  nothing; Message-ID dedupe per agent; retry, then dead letter after `max_send_retries`.
+- In `live`, only aliases inside the mailbox's `live_aliases` (per folder, `from_uid` and `until_uid`) are
+  delivered; `live_aliases` entries take an optional `folder`.
+- Trust from the receiving server's `Authentication-Results` only (ported from AI Maestro's email bridge); spoofed
+  operator mail is quarantined. **Sender rules (`from_rules`) now apply only to an authenticated sender**, on both
+  transports (Mandrill: SPF pass and DKIM valid); otherwise the route's normal agent gets the mail.
+- Hold list with held records and delivery when the hold lifts; bounce and complaint alerts; spam folder
+  `ignore|count|deliver`; size caps, attachments streamed to disk; login pause and network backoff; shadow mode.
+- `context.email.copy` and `context.email.truncated` on delivered mail. `/health` gains an `imap` object.
+- New dependencies `imapflow` 2.12.2, `mailparser` 3.15.2, `tldts` 7.6.6 (pinned). Tests use a fake TLS IMAP server
+  and a fake mailbox; `test:guards` has a row per IMAP guard.
+
 ## 2026-12-14 (email: outbound from the AMP pending queue)
 
 ### email-gateway 0.1.12

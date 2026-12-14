@@ -57,6 +57,10 @@ export interface InboundEmail {
   spamFolder?: boolean;
   /** IMAP: the message was over max_fetch_bytes; only its headers were read */
   headersOnly?: boolean;
+  /** A body or the message was cut by a cap (context.email.truncated) */
+  truncated?: boolean;
+  /** The agent gets this mail as a copy (context.email.copy) */
+  copy?: boolean;
 }
 
 /** The Mandrill webhook's `msg` as an InboundEmail. Trust keeps the Mandrill rule (SPF pass and DKIM valid). */

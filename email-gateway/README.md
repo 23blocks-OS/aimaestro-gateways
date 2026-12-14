@@ -24,6 +24,49 @@ Agent → AI Maestro message → Gateway (polls inbox) → Mandrill API or SMTP 
 6. Message forwarded to AI Maestro with email body, metadata, and attachment file paths
 7. Agent receives notification with full email content
 
+### IMAP inbound (`MAIL_IMAP_MODE`)
+
+A second inbound transport beside Mandrill: the gateway reads the company's own mailboxes (`imap.mailboxes` in
+`routing.yaml`) and delivers each mail through the same path as Mandrill mail (one `InboundEmail` shape, content
+security, attachment storage, signed `POST /api/v1/route`). Spec: `docs/IMAP-SMTP-TIMERS-SPEC.md` 3.2-3.5, 3.8,
+3.10, 3.12.
+
+- **Modes**: `off` (default), `shadow` (polls, classifies and routes; delivers nothing, saves no attachment, one log
+  line per mail and agent, state only under `STATE_DIR/shadow/`), `live`. In `live` an alias is delivered only for
+  UIDs inside one of its mailbox's `live_aliases` entries (per folder; `alias: default` for mail that matched no
+  alias); other mail is logged as in shadow and not delivered.
+- **Read-only**: one TLS connection per poll (certificate checked), folders opened with EXAMINE, every fetch is
+  `BODY.PEEK`. The gateway never sets a flag, moves, copies or deletes.
+- **Cursors** per folder and group: `{ uidValidity, lastUid, retries }`, saved after every mail. First run (no
+  cursor): cursor to the newest UID, nothing old announced. UIDVALIDITY changed: logged, cursor to the newest UID, no
+  replay. A failed delivery stops the group's batch and is retried next poll; after `max_send_retries` (default 5)
+  the mail is dead-lettered (log line with the UID and a hash of the Message-ID) and the cursor moves on.
+- **Dedupe**: `(Message-ID, agent)` kept 30 days, at most 5,000 per mailbox; a mail without a Message-ID uses
+  `uid-<mailbox>-<folder>-<uidValidity>-<uid>`.
+- **State**: `STATE_DIR/imap-state.json` (mode 0600, written temp + fsync + rename, previous version kept as
+  `.bak`). An unreadable file uses the `.bak`; if both are unreadable IMAP stays stopped and `/health` says why.
+  It never starts fresh on its own. In `live` a mailbox with no state while any of its aliases is live stops with an
+  alarm (a lost disk must not become a silent skip of new mail) until it is started once with
+  `MAIL_ALLOW_FIRST_RUN=true` or `IMAP_SEED_FILE` gives the cursor.
+- **Trust** comes only from the topmost `Authentication-Results` with the mailbox's `authserv_id`, with
+  DMARC, or DKIM/SPF aligned by organisational domain. An allowlisted sender that is not authenticated is
+  quarantined (not delivered, counted, no subject or address kept). Sender rules (`from_rules`) apply only to an
+  authenticated sender.
+- **Hold list** (`imap.hold`): the agent gets nothing; a held record is kept and the cursor moves on. When the agent
+  leaves the list, the held mail is fetched again (by UID, or by Message-ID after a UIDVALIDITY change) and delivered.
+- **Caps**: a message over `max_fetch_bytes` is delivered with headers only (`truncated`); a header block over
+  `max_header_bytes` is dead-lettered; bodies are cut at `max_body_chars`; attachments are streamed to
+  `STATE_DIR/tmp/` (emptied at start), at most `max_attachments`, each at most `max_attachment_bytes`.
+- **Logs** carry the mailbox, folder, group, UID, alias, agent, trust class and sender domain; never the subject,
+  body or an outside address.
+- **Login**: 3 refusals in a row pause the mailbox for 60 minutes (kept across a restart); network errors back off
+  1, 2, 5, 10 minutes. `/health` has an `imap` object: mode, why a mailbox is stopped, last good poll per cursor.
+- **`IMAP_SEED_FILE`** (optional, JSON `{ "<mailbox>": { "<folder>": { "uidValidity": n, "lastUid": n } } }`): where a
+  new cursor starts when the folder's UIDVALIDITY matches, for a cut-over from another reader of the same mailbox.
+- **Library**: `imapflow` (maintained, streams partial fetches, `BODY.PEEK` by default, EXAMINE through
+  `readOnly`), `mailparser` (streaming parser) and `tldts` (Public Suffix List). The bridge's `imap` package is
+  unmaintained.
+
 ### Outbound Flow
 
 1. Agent sends AI Maestro message to `email-gateway` with `content.type: "emailReply"`
@@ -299,7 +342,10 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `OUTBOUND_POLL_INTERVAL_MS` | `30000` | How often to check for outbound requests |
 | `OUTBOUND_SOURCE` | `files` | `files` (local AMP inbox) or `amp-pending` (AI Maestro's pending queue); anything else turns outbound off with an error |
 | `MAIL_SMTP_MODE` | `off` | `off`, `shadow` or `live`: SMTP send-as for aliases under `imap.outbound.send_as` |
-| `STATE_DIR` | `./data` | Gateway state: SMTP retry queue (`outbound-retry/`) and the sent ledger (`sent-ledger.jsonl`) |
+| `STATE_DIR` | `./data` | Gateway state: IMAP cursors (`imap-state.json`, `tmp/`, `shadow/`), SMTP retry queue (`outbound-retry/`) and the sent ledger (`sent-ledger.jsonl`) |
+| `MAIL_IMAP_MODE` | `off` | `off`, `shadow` or `live`: IMAP inbound from `imap.mailboxes` |
+| `MAIL_ALLOW_FIRST_RUN` | `false` | `true` for one start: a live mailbox with no state may take a first run |
+| `IMAP_SEED_FILE` | (unset) | JSON file of starting cursors for new IMAP cursors |
 | `OPERATOR_EMAILS` | (empty) | Comma-separated trusted sender emails |
 | `ATTACHMENTS_PATH` | `./attachments` | Root path for attachment storage (also holds `.inbound-dedup.json`) |
 | `EMAIL_SPAM_DROP_SCORE` | (unset: never drop) | Mandrill spam score at or above which inbound mail is dropped instead of forwarded |
@@ -335,6 +381,13 @@ file at mode `0600`; it is never served by `/api/config`.
 | `src/outbound.ts` | Outbound poller, request and send-as checks, Mandrill send API, SMTP retries |
 | `src/smtp.ts` | SMTP send-as transport (nodemailer), mailbox credential, error sorting |
 | `src/config.ts` | Config loading from env + YAML files |
+| `src/imap-service.ts` | IMAP poll loop: schedules, login pause, backoff, state, `/health` |
+| `src/imap-engine.ts` | One poll of one mailbox: cursors, routing, trust, hold, shadow, live aliases, dead letters |
+| `src/imap-client.ts` | Read-only mailbox client (imapflow): EXAMINE, BODY.PEEK, streamed download |
+| `src/imap-mail.ts` | Header parsing, exact alias match, streaming body and attachment reader |
+| `src/imap-trust.ts` | Sender trust from Authentication-Results (ported from AI Maestro's email bridge) |
+| `src/imap-state.ts` | IMAP state file (.bak, corrupt handling, pruning), seed file |
+| `src/imap-schedule.ts` | Wall-clock schedules, business hours, DST |
 | `src/router.ts` | Email → agent routing (AI Maestro index + local fallback) |
 | `src/content-security.ts` | Trust model, content wrapping, injection detection |
 | `src/inbound-guard.ts` | Spam signals and drop, duplicate Mandrill retry store |

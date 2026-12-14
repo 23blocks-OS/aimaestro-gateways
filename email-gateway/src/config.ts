@@ -150,6 +150,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
     routing,
     imapMode,
     stateDir: process.env.STATE_DIR || './data',
+    allowFirstRun: process.env.MAIL_ALLOW_FIRST_RUN === 'true',
     mailboxCredentials,
     outbound: {
       pollIntervalMs: parseInt(process.env.OUTBOUND_POLL_INTERVAL_MS || '30000', 10),

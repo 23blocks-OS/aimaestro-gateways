@@ -1,0 +1,415 @@
+/**
+ * One poll of one IMAP mailbox (spec 3.2, 3.4, 3.4.1, 3.5): the due groups of its folder, held mail
+ * whose agent left the hold list, and the spam folder. No sockets or timers in here: the mailbox
+ * client, the delivery, the state store and the clock are passed in, so every rule is testable.
+ *
+ * Per group cursor { uidValidity, lastUid, retries }:
+ *  - first run (no cursor): cursor to the newest UID, nothing announced;
+ *  - UIDVALIDITY changed: logged loudly, cursor to the newest UID, no replay (the delivery keys still hold);
+ *  - a failed delivery stops the group's batch at that mail and the cursor stays below it; after
+ *    max_send_retries the mail is dead-lettered and the cursor moves on;
+ *  - state is saved after every mail.
+ * Mail for an agent on the hold list is recorded (not delivered, not dead-lettered, flags untouched)
+ * and delivered when the agent leaves the list; the cursor moves past it.
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { randomUUID, createHash } from 'crypto';
+import type { MailboxClient, FolderInfo, HeaderItem } from './imap-client.js';
+import { classifySender, type Classification } from './imap-trust.js';
+import { matchAliases, parseHeaders, readBody, type ParsedHeaders, type AliasHit, type Body } from './imap-mail.js';
+import { markRun } from './imap-schedule.js';
+import { count, emptyCursor, type CursorState, type HeldRecord, type MailboxState } from './imap-state.js';
+import { domainOf, type InboundEmail } from './inbound-email.js';
+import { errLine } from './log-hygiene.js';
+import type { ImapConfig, MailboxConfig, RouteEntry, DefaultEntry, Schedule } from './mail-config.js';
+import type { RouteResult } from './router.js';
+
+export interface EngineDeps {
+  mb: MailboxConfig;
+  imap: ImapConfig;
+  routes: Record<string, RouteEntry>;
+  defaults: Record<string, DefaultEntry>;
+  /** <agent>@<tenant>.aimaestro.local */
+  addressOf: (agent: string) => string;
+  client: MailboxClient;
+  st: MailboxState;
+  save: () => void;
+  /** senderAuthenticated: our server vouched for the From domain (sender rules need it) */
+  resolve: (alias: string, from: string, tenant: string, senderAuthenticated: boolean) => Promise<RouteResult[]>;
+  deliver: (email: InboundEmail, target: RouteResult) => Promise<unknown>;
+  /** Shadow mode: classify, route and log; deliver nothing, save no attachment */
+  shadow: boolean;
+  /** Where attachments are staged while a mail is delivered */
+  stageRoot: string;
+  operatorEmails: string[];
+  now: () => Date;
+  log: (line: string) => void;
+  batchLimit?: number;
+  /** IMAP_SEED_FILE: the cursor a new cursor of this folder starts at, when its UIDVALIDITY matches */
+  seed?: (folder: string) => { uidValidity: number; lastUid: number } | undefined;
+  /**
+   * May a mailbox with no cursor at all take the first-run path (cursor to the newest UID)? False in
+   * live mode unless MAIL_ALLOW_FIRST_RUN=true: a lost state disk must never become a silent skip (spec 3.2, 3.8).
+   */
+  firstRunAllowed: boolean;
+  /**
+   * Live mode: deliver a target only when its alias (or "default" for unmatched mail) has a live_aliases
+   * entry for this folder covering the UID (spec 3.4 step 6, section 8). Others are logged as in shadow mode.
+   */
+  liveOnly: boolean;
+}
+
+type Target = { alias: string; route: RouteResult; live: string };
+
+/** A live mailbox with no state refused the first run; it stays stopped until an operator decides. */
+export class FirstRunRefused extends Error {}
+
+export interface Due { groups: string[]; spam: boolean }
+
+type Outcome = 'done' | 'retry';
+
+export const SPAM_CURSOR = '#spam';
+
+/** Group cursors are per folder and group; the spam cursor is one per mailbox (its folder may be found by flag). */
+export function cursorKey(folder: string, name: string): string {
+  return name === SPAM_CURSOR ? SPAM_CURSOR : `${folder}#${name}`;
+}
+
+/** The delivery key: the Message-ID, or (none) one unique per mailbox, folder and UID (spec 3.2). */
+function mailKey(p: ParsedHeaders | null, mb: string, folder: string, uidValidity: number, uid: number): string {
+  return p?.messageId || `uid-${mb}-${folder}-${uidValidity}-${uid}`;
+}
+
+/** What logs and records keep of a Message-ID: the sender wrote it, so only a short hash. */
+export function idHash(messageId: string | null): string {
+  return messageId ? createHash('sha256').update(messageId).digest('hex').slice(0, 12) : '-';
+}
+
+export class MailboxPoll {
+  private aliasSet: Set<string>;
+  private groupOf = new Map<string, string>();
+  private defaultGroup: string;
+  private hold: Set<string>;
+  /** UID -> Message-ID of mail handled in this poll (for the dead-letter line) */
+  private messageIds = new Map<number, string | null>();
+  /** No cursor at all when the poll started (after a host reset): the first-run gate applies */
+  private fresh = false;
+
+  constructor(private d: EngineDeps) {
+    for (const g of d.mb.groups) for (const a of g.aliases) this.groupOf.set(a, g.name);
+    this.defaultGroup = d.mb.groups.find((g) => g.isDefault)!.name;
+    this.aliasSet = new Set([...this.groupOf.keys(), ...Object.keys(d.routes)]);
+    this.hold = new Set(d.imap.hold);
+  }
+
+  private prefix(): string {
+    return `${this.d.shadow ? '[SHADOW] ' : ''}[IMAP] ${this.d.mb.name}`;
+  }
+
+  private onHold(t: RouteResult): boolean {
+    return this.hold.has(t.agentName) || this.hold.has(t.agentAddress);
+  }
+
+  /** Run the due work. Throws on a connection or protocol error (the caller backs off). */
+  async run(due: Due, schedules: Record<string, Schedule>): Promise<void> {
+    const { mb, st } = this.d;
+    if (st.host !== mb.host) {
+      if (st.host !== null) this.d.log(`${this.prefix()}: host changed (${st.host} -> ${mb.host}); cursors reset, first-run rule applies`);
+      st.host = mb.host;
+      st.cursors = {};
+      this.d.save();
+    }
+    this.fresh = Object.keys(st.cursors).length === 0;
+
+    const groups = mb.groups.filter((g) => due.groups.includes(g.name));
+    if (groups.length > 0) {
+      const info = await this.d.client.openFolder(mb.folder);
+      await this.replayHeld(mb.folder, info);
+      for (const g of groups) {
+        await this.pollCursor(mb.folder, info, cursorKey(mb.folder, g.name), schedules[g.schedule], (item) => this.handle(item, mb.folder, info, g.name, false));
+      }
+    }
+
+    if (due.spam && mb.spam.mode !== 'ignore') {
+      const folder = mb.spam.folder === 'auto' ? await this.d.client.specialUse('\\Junk') : mb.spam.folder;
+      if (!folder) {
+        this.d.log(`${this.prefix()}: no folder has the \\Junk flag; set spam.folder by name`);
+        const c = (st.cursors[SPAM_CURSOR] ??= emptyCursor());
+        Object.assign(c, { folder: null, uidValidity: null }, markRun(mb.spam.schedule, this.d.now(), this.d.imap.timezone));
+        this.d.save();
+        return;
+      }
+      const info = await this.d.client.openFolder(folder);
+      if (mb.spam.mode === 'deliver') await this.replayHeld(folder, info);
+      await this.pollCursor(folder, info, cursorKey(folder, SPAM_CURSOR), mb.spam.schedule, (item) => this.handle(item, folder, info, SPAM_CURSOR, true));
+    }
+  }
+
+  private async pollCursor(folder: string, info: FolderInfo, key: string, schedule: Schedule, handle: (item: HeaderItem) => Promise<Outcome>): Promise<void> {
+    const { st, mb } = this.d;
+    const newest = Math.max(0, info.uidNext - 1);
+    const finish = (c: CursorState) => {
+      const now = this.d.now();
+      Object.assign(c, markRun(schedule, now, this.d.imap.timezone), { lastPollOkAt: now.toISOString() });
+      this.d.save();
+    };
+    let c = st.cursors[key];
+    if (!c || c.uidValidity === null || (c.folder != null && c.folder !== folder)) {
+      const seed = this.d.seed?.(folder);
+      if (seed && seed.uidValidity === info.uidValidity) {
+        c = st.cursors[key] = { ...emptyCursor(), folder, uidValidity: info.uidValidity, lastUid: Math.min(seed.lastUid, newest) };
+        this.d.log(`${this.prefix()}: ${key} first run, cursor seeded at UID ${c.lastUid} from IMAP_SEED_FILE`);
+        // Not finished: the mail after the seed is read in this same poll
+      } else {
+        if (this.fresh && !this.d.firstRunAllowed) {
+          throw new FirstRunRefused(`${mb.name}: ALARM no IMAP state for this mailbox while aliases are live. A first run would skip ` +
+            'every mail that arrived since the last good cursor. Restore the state file, set IMAP_SEED_FILE, or start once with MAIL_ALLOW_FIRST_RUN=true');
+        }
+        if (seed) this.d.log(`${this.prefix()}: ${key} IMAP_SEED_FILE UIDVALIDITY ${seed.uidValidity} does not match the folder's ${info.uidValidity}; first-run rule applies`);
+        c = st.cursors[key] = { ...emptyCursor(), folder, uidValidity: info.uidValidity, lastUid: newest };
+        this.d.log(`${this.prefix()}: ${key} first run, cursor set to UID ${newest}, nothing announced`);
+        return finish(c);
+      }
+    }
+    c.folder = folder;
+    if (c.uidValidity !== info.uidValidity) {
+      this.d.log(`${this.prefix()}: ${key} UIDVALIDITY CHANGED (${c.uidValidity} -> ${info.uidValidity}): the folder was rebuilt. Cursor moved to UID ${newest}, no replay`);
+      count(st, this.d.now(), 'uidvalidity-changed');
+      Object.assign(c, { uidValidity: info.uidValidity, lastUid: newest, retries: {} });
+      return finish(c);
+    }
+
+    const uids = await this.d.client.uidsAfter(c.lastUid, this.d.batchLimit ?? 200);
+    const items = new Map((await this.d.client.fetchHeaders(uids, mb.limits.maxHeaderBytes)).map((i) => [i.uid, i]));
+    for (const uid of uids) {
+      const item = items.get(uid);
+      const outcome: Outcome = item ? await handle(item) : 'done'; // gone between SEARCH and FETCH
+      const r = String(uid);
+      if (outcome === 'done') {
+        c.lastUid = uid;
+        delete c.retries[r];
+        this.d.save();
+        continue;
+      }
+      c.retries[r] = (c.retries[r] ?? 0) + 1;
+      count(st, this.d.now(), 'delivery-retry');
+      if (c.retries[r] >= mb.limits.maxSendRetries) {
+        this.deadLetter(folder, uid, this.messageIds.get(uid) ?? null, `delivery failed ${c.retries[r]} times`);
+        c.lastUid = uid;
+        delete c.retries[r];
+        this.d.save();
+        continue;
+      }
+      this.d.log(`${this.prefix()}: ${key} UID ${uid} delivery failed (attempt ${c.retries[r]}/${mb.limits.maxSendRetries}); retried next poll`);
+      this.d.save();
+      break;
+    }
+    finish(c);
+  }
+
+  private deadLetter(folder: string, uid: number, messageId: string | null, reason: string): void {
+    const { st } = this.d;
+    this.d.log(`${this.prefix()}: DEAD-LETTER ${folder} UID ${uid} Message-ID hash ${idHash(messageId)}: ${reason}`);
+    st.deadLetters.push({ folder, uid, messageIdHash: idHash(messageId), reason, at: this.d.now().toISOString() });
+    count(st, this.d.now(), 'dead-letter');
+  }
+
+  /** The agents one mail goes to, for the group (or the spam folder) being polled. */
+  private async targets(p: ParsedHeaders, group: string, spam: boolean, authenticated: boolean): Promise<{ hits: AliasHit[]; list: Target[] } | null> {
+    const { mb } = this.d;
+    const all = matchAliases(p, this.aliasSet);
+    const hits = spam ? all : all.filter((h) => (this.groupOf.get(h.alias) ?? this.defaultGroup) === group);
+    const unmatched = all.length === 0 && (spam || group === this.defaultGroup);
+    if (hits.length === 0 && !unmatched) return null; // another group's mail
+    const list: Target[] = [];
+    for (const h of hits) {
+      for (const route of await this.d.resolve(h.alias, p.from, mb.tenant, authenticated)) {
+        if (route.fromRuleSkipped) this.d.log(`${this.prefix()}: sender rule of ${h.alias} not applied: sender (domain ${domainOf(p.from)}) not authenticated`);
+        list.push({ alias: h.alias, route, live: h.alias });
+      }
+    }
+    const fallbackAlias = hits[0]?.alias ?? p.deliveredTo[0] ?? p.to[0] ?? '';
+    if (unmatched) {
+      const agent = mb.defaultAgent ?? this.d.defaults[mb.tenant]?.agent;
+      if (agent) list.push({ alias: fallbackAlias, route: this.local(agent, mb.defaultAgent ? 'mailbox-default' : 'default'), live: 'default' });
+    }
+    if (p.report) {
+      for (const agent of mb.alerts[p.report]) list.push({ alias: fallbackAlias, route: this.local(agent, 'default'), live: hits[0]?.alias ?? 'default' });
+    }
+    const seen = new Set<string>();
+    return { hits, list: list.filter((t) => !seen.has(t.route.agentAddress) && !!seen.add(t.route.agentAddress)) };
+  }
+
+  /** Is this alias live on the gateway for this folder and UID? */
+  private isLive(alias: string, folder: string, uid: number): boolean {
+    return this.d.mb.liveAliases.some((l) => l.alias === alias && l.folder === folder && uid >= l.fromUid && (l.untilUid === null || uid < l.untilUid));
+  }
+
+  private local(agent: string, matchType: RouteResult['matchType']): RouteResult {
+    return { agentAddress: this.d.addressOf(agent), agentName: agent, displayName: agent, matchType, urgent: false };
+  }
+
+  private async handle(item: HeaderItem, folder: string, info: FolderInfo, group: string, spam: boolean): Promise<Outcome> {
+    const { mb, st } = this.d;
+    const now = this.d.now();
+    const where = `${folder} UID ${item.uid}`;
+    if (!item.header) {
+      this.deadLetter(folder, item.uid, null, `header block over ${mb.limits.maxHeaderBytes} bytes, skipped`);
+      return 'done';
+    }
+    const p = await parseHeaders(item.header);
+    if (!p) {
+      this.d.log(`${this.prefix()}: ${where} header unparseable, skipped`);
+      count(st, now, 'unparseable');
+      return 'done';
+    }
+    const key = mailKey(p, mb.name, folder, info.uidValidity, item.uid);
+    this.messageIds.set(item.uid, p.messageId);
+
+    if (spam && mb.spam.mode === 'count') {
+      const hits = matchAliases(p, this.aliasSet);
+      for (const a of hits.length ? hits.map((h) => h.alias) : ['none']) count(st, now, `spam:${a}:${domainOf(p.from)}`);
+      return 'done';
+    }
+
+    const cls = classifySender(p.from, p.headers, { allowlist: [...this.d.operatorEmails, ...mb.operatorSenders], authservId: mb.authservId });
+    const t = await this.targets(p, group, spam, cls.via !== undefined);
+    if (!t) return 'done';
+
+    for (const id of cls.seenIds) count(st, now, `authserv:${id}`);
+
+    const aliasLabel = t.hits.map((h) => h.alias).join(',') || 'default';
+    if (cls.cls === 'spoofed') {
+      // Quarantined: nothing the sender wrote goes anywhere; a record for the postmaster digest
+      st.spoofed.push({ folder, uid: item.uid, messageIdHash: idHash(p.messageId), alias: aliasLabel, senderDomain: domainOf(p.from), reason: cls.reason, at: now.toISOString() });
+      count(st, now, `spoofed:${aliasLabel}`);
+      this.d.log(`${this.prefix()}: ${where} QUARANTINED spoofed sender (domain ${domainOf(p.from)}, alias ${aliasLabel}): ${cls.reason}`);
+      return 'done';
+    }
+
+    let list = t.list;
+    if (this.d.liveOnly) {
+      // Not live: one shadow-style line, nothing delivered, nothing recorded (a later from_uid may still take it)
+      for (const x of list.filter((y) => !this.isLive(y.live, folder, item.uid))) {
+        this.d.log(`${this.prefix()}: ${folder} group=${group} UID=${item.uid} alias=${x.live} agent=${x.route.agentName} rule=${x.route.matchType} ` +
+          `trust=${cls.cls} sender-domain=${domainOf(p.from)} not live: logged, not delivered`);
+        count(st, now, `not-live:${x.live}`);
+      }
+      list = list.filter((y) => this.isLive(y.live, folder, item.uid));
+    }
+    const pending = list.filter((x) => st.delivered[`${key}|${x.route.agentAddress}`] === undefined);
+    const deliverNow = pending.filter((x) => !this.onHold(x.route));
+    for (const x of pending.filter((y) => this.onHold(y.route))) {
+      if (!st.held.some((h) => h.key === `${key}|${x.route.agentAddress}`)) {
+        const rec: HeldRecord = {
+          key: `${key}|${x.route.agentAddress}`, folder, uidValidity: info.uidValidity, uid: item.uid, messageId: p.messageId,
+          alias: x.alias, target: x.route, heldAt: now.toISOString(), attempts: 0, spam,
+        };
+        st.held.push(rec);
+        count(st, now, `held:${x.route.agentName}`);
+        this.d.log(`${this.prefix()}: ${where} held for ${x.route.agentName} (on the hold list)`);
+      }
+    }
+    if (deliverNow.length === 0) return 'done';
+
+    return this.deliverMail(item, p, cls, folder, deliverNow, { group, spam, aliasLabel, header: t.hits[0]?.header ?? 'default', key });
+  }
+
+  /** Read the body once, deliver to each agent, record each success. */
+  private async deliverMail(
+    item: HeaderItem, p: ParsedHeaders, cls: Classification, folder: string,
+    targets: Array<{ alias: string; route: RouteResult }>,
+    meta: { group: string; spam: boolean; aliasLabel: string; header: string; key: string },
+  ): Promise<Outcome> {
+    const { mb, st } = this.d;
+    const stageDir = this.d.shadow ? null : path.join(this.d.stageRoot, randomUUID());
+    try {
+      const headersOnly = item.size > mb.limits.maxFetchBytes;
+      let body: Body = { textBody: null, htmlBody: null, attachments: [] };
+      if (!headersOnly) {
+        const stream = await this.d.client.download(item.uid, mb.limits.maxFetchBytes);
+        if (!stream) {
+          this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} is gone from the mailbox; skipped`);
+          return 'done';
+        }
+        body = await readBody(stream, stageDir, mb.limits);
+      }
+      const base: Omit<InboundEmail, 'alias'> = {
+        transport: 'imap', tenant: mb.tenant, mailbox: mb.name, folder, uid: item.uid,
+        from: p.from, fromName: p.fromName, to: p.to, cc: p.cc, subject: p.subject,
+        messageId: p.messageId, inReplyTo: p.inReplyTo, references: p.references,
+        textBody: body.textBody, htmlBody: body.htmlBody, attachments: body.attachments,
+        auth: { ...cls.auth, via: cls.via, authservId: mb.authservId },
+        trust: cls.cls, trustReason: cls.reason, spamScore: null,
+        spamFolder: meta.spam || undefined, headersOnly: headersOnly || undefined,
+        truncated: headersOnly || body.truncated || undefined,
+      };
+
+      if (this.d.shadow) {
+        // One line per mail; no subject, no body, no outside address
+        // One line per mail and target (spec 3.10); no subject, no body, no outside address
+        for (const x of targets) {
+          this.d.log(`${this.prefix()}: ${folder} group=${meta.group} UID=${item.uid} alias=${x.alias || 'default'} via=${meta.header} agent=${x.route.agentName} ` +
+            `rule=${x.route.matchType}${x.route.copy ? ' copy' : ''} held=no trust=${cls.cls} sender-domain=${domainOf(p.from)} authserv-ids=[${cls.seenIds.join(',')}] ` +
+            `size=${item.size} attachments=${body.attachments.length}` +
+            `${p.report ? ` report=${p.report}` : ''}${meta.spam ? ' spam-folder' : ''}${headersOnly ? ' headers-only' : ''}`);
+        }
+        for (const x of targets) st.delivered[`${meta.key}|${x.route.agentAddress}`] = this.d.now().getTime();
+        this.d.save();
+        return 'done';
+      }
+
+      let failed = 0;
+      for (const x of targets) {
+        try {
+          await this.d.deliver({ ...base, alias: x.alias, copy: x.route.copy }, x.route);
+          st.delivered[`${meta.key}|${x.route.agentAddress}`] = this.d.now().getTime();
+          count(st, this.d.now(), `delivered:${x.alias || 'default'}:${cls.cls}`);
+          this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} -> ${x.route.agentName} (${x.route.matchType}, ${cls.cls})`);
+          this.d.save();
+        } catch (err) {
+          failed++;
+          this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} -> ${x.route.agentName} failed: ${errLine(err)}`);
+        }
+      }
+      return failed > 0 ? 'retry' : 'done';
+    } finally {
+      if (stageDir) await fs.promises.rm(stageDir, { recursive: true, force: true });
+    }
+  }
+
+  /** Deliver held mail whose agent is no longer on the hold list. */
+  private async replayHeld(folder: string, info: FolderInfo): Promise<void> {
+    const { st, mb } = this.d;
+    for (const rec of st.held.filter((h) => h.folder === folder && !this.onHold(h.target))) {
+      const drop = (why: string) => {
+        st.held = st.held.filter((h) => h !== rec);
+        this.d.log(`${this.prefix()}: held ${folder} UID ${rec.uid} for ${rec.target.agentName}: ${why}`);
+        this.d.save();
+      };
+      if (st.delivered[rec.key] !== undefined) { drop('already delivered'); continue; }
+      let uid: number | undefined = rec.uidValidity === info.uidValidity ? rec.uid : undefined;
+      // After a UIDVALIDITY change: the lowest UID with that Message-ID (a sender chooses its Message-ID)
+      if (uid === undefined && rec.messageId) {
+        const found = await this.d.client.searchMessageId(rec.messageId);
+        if (found.length > 0) uid = Math.min(...found);
+      }
+      const [item] = uid === undefined ? [] : await this.d.client.fetchHeaders([uid], mb.limits.maxHeaderBytes);
+      const p = item?.header ? await parseHeaders(item.header) : null;
+      if (!item || !p) { drop('no longer in the mailbox; dropped'); count(st, this.d.now(), 'held-gone'); continue; }
+      const cls = classifySender(p.from, p.headers, { allowlist: [...this.d.operatorEmails, ...mb.operatorSenders], authservId: mb.authservId });
+      const outcome = await this.deliverMail(item, p, cls, folder, [{ alias: rec.alias, route: rec.target }],
+        { group: 'held', spam: rec.spam, aliasLabel: rec.alias, header: 'held', key: rec.key.slice(0, rec.key.length - rec.target.agentAddress.length - 1) });
+      if (outcome === 'done') { drop('delivered after the hold'); continue; }
+      rec.attempts++;
+      if (rec.attempts >= mb.limits.maxSendRetries) {
+        this.deadLetter(folder, item.uid, p.messageId, `held mail: delivery failed ${rec.attempts} times`);
+        drop('dead-lettered');
+        continue;
+      }
+      this.d.save();
+    }
+  }
+}

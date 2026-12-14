@@ -537,7 +537,7 @@ ${outbound}
     const imap = base('      smtp: { host: smtp.acme.example }\n      live_aliases: [{ alias: sales@acme.example, from_uid: 7 }]',
       '    send_as: { "Sales@Acme.Example": { mailbox: m, agents: [acme-sales] } }');
     assert.deepStrictEqual(imap.mailboxes[0].smtp, { host: 'smtp.acme.example', port: 465 });
-    assert.deepStrictEqual(imap.mailboxes[0].liveAliases, [{ alias: 'sales@acme.example', fromUid: 7, untilUid: null }]);
+    assert.deepStrictEqual(imap.mailboxes[0].liveAliases, [{ alias: 'sales@acme.example', fromUid: 7, untilUid: null, folder: 'INBOX' }]);
     assert.deepStrictEqual(imap.sendAs, { 'sales@acme.example': { mailbox: 'm', agents: ['acme-sales'] } });
   });
 

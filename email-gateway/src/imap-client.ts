@@ -1,0 +1,131 @@
+/**
+ * The mailbox, read-only. Every folder is opened with EXAMINE and every fetch is BODY.PEEK, so
+ * nothing the gateway does can set \Seen, store a flag, move, copy or delete. One TLS connection
+ * per poll, certificate checked.
+ *
+ * Library: imapflow (maintained; streams partial fetches, so a message is never held whole in
+ * memory). The bridge's `imap` package is unmaintained since 2017.
+ */
+
+import { ImapFlow } from 'imapflow';
+import type { Readable } from 'stream';
+
+export interface FolderInfo { uidValidity: number; uidNext: number }
+
+export interface HeaderItem {
+  uid: number;
+  /** RFC822.SIZE */
+  size: number;
+  /** The raw header block; null when it is larger than the header cap */
+  header: Buffer | null;
+}
+
+export interface MailboxClient {
+  connect(): Promise<void>;
+  /** EXAMINE (read-only) */
+  openFolder(folder: string): Promise<FolderInfo>;
+  /** The folder with this special-use flag (\Junk), or null */
+  specialUse(flag: string): Promise<string | null>;
+  /** UIDs above `sinceUid`, ascending, at most `limit` */
+  uidsAfter(sinceUid: number, limit: number): Promise<number[]>;
+  /** Headers (BODY.PEEK[HEADER], at most maxHeaderBytes) and size for these UIDs, ascending */
+  fetchHeaders(uids: number[], maxHeaderBytes: number): Promise<HeaderItem[]>;
+  /** UIDs whose Message-ID header is this (for held mail after a UIDVALIDITY change) */
+  searchMessageId(messageId: string): Promise<number[]>;
+  /** The whole message as a stream (BODY.PEEK[] in chunks), at most maxBytes; null when gone */
+  download(uid: number, maxBytes: number): Promise<Readable | null>;
+  close(): Promise<void>;
+}
+
+export interface ImapAccount {
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+}
+
+/** Test seam: extra TLS options (a test CA). Never set from configuration: TLS is always verified. */
+export interface ImapTestOptions { ca?: string | Buffer; servername?: string }
+
+export class ImapFlowMailbox implements MailboxClient {
+  private client: ImapFlow | null = null;
+
+  constructor(private account: ImapAccount, private test: ImapTestOptions = {}) {}
+
+  private get c(): ImapFlow {
+    if (!this.client) throw new Error('not connected');
+    return this.client;
+  }
+
+  async connect(): Promise<void> {
+    this.client = new ImapFlow({
+      host: this.account.host,
+      port: this.account.port,
+      secure: true,
+      auth: { user: this.account.username, pass: this.account.password },
+      tls: { rejectUnauthorized: true, minVersion: 'TLSv1.2', ...(this.test.ca ? { ca: this.test.ca } : {}), ...(this.test.servername ? { servername: this.test.servername } : {}) },
+      logger: false,
+      disableAutoIdle: true,
+      connectionTimeout: 30_000,
+      greetingTimeout: 15_000,
+      socketTimeout: 120_000,
+    });
+    // An idle socket error must not crash the process; the poll sees the failure on its next command
+    this.client.on('error', () => {});
+    await this.client.connect();
+  }
+
+  async openFolder(folder: string): Promise<FolderInfo> {
+    const box = await this.c.mailboxOpen(folder, { readOnly: true });
+    if (!box.readOnly) throw new Error(`folder ${folder} did not open read-only`);
+    return { uidValidity: Number(box.uidValidity), uidNext: box.uidNext };
+  }
+
+  async specialUse(flag: string): Promise<string | null> {
+    const list = await this.c.list();
+    return list.find((f) => f.specialUse === flag)?.path ?? null;
+  }
+
+  async uidsAfter(sinceUid: number, limit: number): Promise<number[]> {
+    const found = await this.c.search({ uid: `${sinceUid + 1}:*` }, { uid: true });
+    // "n:*" always includes the newest message even when its UID is below n
+    return (found || []).filter((u) => u > sinceUid).sort((a, b) => a - b).slice(0, limit);
+  }
+
+  async fetchHeaders(uids: number[], maxHeaderBytes: number): Promise<HeaderItem[]> {
+    if (uids.length === 0) return [];
+    const out: HeaderItem[] = [];
+    // One byte over the cap tells "too large" from "exactly the cap"
+    for await (const m of this.c.fetch(uids.join(','), { uid: true, size: true, bodyParts: [{ key: 'header', start: 0, maxLength: maxHeaderBytes + 1 }] }, { uid: true })) {
+      const h = m.headers ?? m.bodyParts?.get('header') ?? null;
+      out.push({ uid: m.uid, size: m.size ?? 0, header: h && h.length <= maxHeaderBytes ? h : null });
+    }
+    return out.sort((a, b) => a.uid - b.uid);
+  }
+
+  async searchMessageId(messageId: string): Promise<number[]> {
+    const found = await this.c.search({ header: { 'message-id': messageId } }, { uid: true });
+    return (found || []).sort((a, b) => a - b);
+  }
+
+  async download(uid: number, maxBytes: number): Promise<Readable | null> {
+    const d = await this.c.download(String(uid), undefined, { uid: true, maxBytes });
+    return d?.content ?? null;
+  }
+
+  async close(): Promise<void> {
+    const c = this.client;
+    this.client = null;
+    if (!c) return;
+    try {
+      await c.logout();
+    } catch {
+      c.close();
+    }
+  }
+}
+
+/** imapflow marks a refused login; used for the login backoff (spec 3.2). */
+export function isAuthFailure(err: unknown): boolean {
+  return !!(err && typeof err === 'object' && (err as { authenticationFailed?: boolean }).authenticationFailed);
+}

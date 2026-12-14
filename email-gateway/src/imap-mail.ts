@@ -1,0 +1,171 @@
+/**
+ * Reading one IMAP mail: its header block (addresses, ids, bounce or complaint), and its body as a
+ * stream, with attachments written straight to disk (never held whole in memory) under size caps.
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { once } from 'events';
+import type { Readable } from 'stream';
+import { MailParser, simpleParser, type AddressObject } from 'mailparser';
+import { parseHeaderBlock, type Header } from './imap-trust.js';
+import type { InboundAttachment } from './inbound-email.js';
+import type { MailLimits } from './mail-config.js';
+
+export interface ParsedHeaders {
+  headers: Header[];
+  from: string;
+  fromName: string | null;
+  to: string[];
+  cc: string[];
+  /** Delivered-To and X-Original-To, in header order */
+  deliveredTo: string[];
+  subject: string;
+  messageId: string | null;
+  inReplyTo: string | null;
+  references: string | null;
+  /** A delivery status report (bounce) or a feedback report (complaint) */
+  report: 'bounce' | 'complaint' | null;
+}
+
+const ADDRESS = /^[^@\s<>"]+@[^@\s<>"]+$/;
+
+function addresses(a: AddressObject | AddressObject[] | undefined): string[] {
+  const list = Array.isArray(a) ? a : a ? [a] : [];
+  const out: string[] = [];
+  const walk = (v: { address?: string; group?: any[] }[]) => {
+    for (const x of v) {
+      if (x.group) walk(x.group);
+      else if (x.address && ADDRESS.test(x.address)) out.push(x.address.toLowerCase());
+    }
+  };
+  for (const o of list) walk(o.value);
+  return out;
+}
+
+function bareAddress(value: string): string | null {
+  const v = value.trim().replace(/^<|>$/g, '').trim().toLowerCase();
+  return ADDRESS.test(v) ? v : null;
+}
+
+/** Parse a header block; null when it cannot be parsed (the mail is skipped by UID). */
+export async function parseHeaders(raw: Buffer): Promise<ParsedHeaders | null> {
+  try {
+    const text = raw.toString('utf8');
+    const headers = parseHeaderBlock(text);
+    if (headers.length === 0) return null;
+    // The block alone, with its blank line, so the parser reads no body
+    const p = await simpleParser(Buffer.concat([raw, Buffer.from('\r\n\r\n')]), { skipHtmlToText: true, skipTextToHtml: true, skipImageLinks: true });
+    const from = p.from?.value?.[0];
+    const ct = p.headers.get('content-type') as { value?: string; params?: Record<string, string> } | undefined;
+    const reportType = ct?.value?.toLowerCase() === 'multipart/report' ? (ct.params?.['report-type'] ?? '').toLowerCase() : '';
+    const report = reportType === 'feedback-report' ? 'complaint'
+      : reportType === 'delivery-status' || headers.some((h) => h.name === 'x-failed-recipients') ? 'bounce' : null;
+    const refs = p.references;
+    return {
+      headers,
+      from: (from?.address ?? '').toLowerCase(),
+      fromName: from?.name || null,
+      to: addresses(p.to),
+      cc: addresses(p.cc),
+      deliveredTo: headers.filter((h) => h.name === 'delivered-to' || h.name === 'x-original-to').map((h) => bareAddress(h.value)).filter((a): a is string => !!a),
+      subject: p.subject ?? '',
+      messageId: p.messageId ?? null,
+      inReplyTo: p.inReplyTo ?? null,
+      references: Array.isArray(refs) ? refs.join(' ') : refs ?? null,
+      report,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface AliasHit { alias: string; header: 'to' | 'cc' | 'delivered-to' }
+
+/**
+ * Every configured alias found in To, then Cc, then Delivered-To / X-Original-To. Exact address
+ * match, case-insensitive; never a substring. These headers are the sender's: they pick the route,
+ * never the trust.
+ */
+export function matchAliases(p: ParsedHeaders, aliases: Set<string>): AliasHit[] {
+  const hits: AliasHit[] = [];
+  const seen = new Set<string>();
+  const add = (list: string[], header: AliasHit['header']) => {
+    for (const a of list) {
+      if (aliases.has(a) && !seen.has(a)) { seen.add(a); hits.push({ alias: a, header }); }
+    }
+  };
+  add(p.to, 'to');
+  add(p.cc, 'cc');
+  add(p.deliveredTo, 'delivered-to');
+  return hits;
+}
+
+export interface Body {
+  textBody: string | null;
+  htmlBody: string | null;
+  attachments: InboundAttachment[];
+  /** The text or HTML body was cut at maxBodyChars */
+  truncated?: boolean;
+}
+
+function cut(s: string | false | undefined, max: number): string | null {
+  if (!s) return null;
+  return s.length > max ? `${s.slice(0, max)}\n[... cut at ${max} characters]` : s;
+}
+
+const longer = (s: string | false | undefined, max: number) => typeof s === 'string' && s.length > max;
+
+/**
+ * Parse a message stream. Attachments are piped to files in `stageDir` (null: shadow mode, counted
+ * and thrown away), each stopped at maxAttachmentBytes, and none past maxAttachments.
+ */
+export async function readBody(source: Readable, stageDir: string | null, limits: MailLimits): Promise<Body> {
+  if (stageDir) await fs.promises.mkdir(stageDir, { recursive: true, mode: 0o700 });
+  const parser = new MailParser({ skipHtmlToText: true, skipTextToHtml: true, skipImageLinks: true });
+  const body: Body = { textBody: null, htmlBody: null, attachments: [] };
+  const writes: Promise<void>[] = [];
+
+  parser.on('data', (data: any) => {
+    if (data.type === 'text') {
+      body.textBody = cut(data.text, limits.maxBodyChars);
+      body.htmlBody = cut(data.html, limits.maxBodyChars);
+      if (longer(data.text, limits.maxBodyChars) || longer(data.html, limits.maxBodyChars)) body.truncated = true;
+      return;
+    }
+    if (data.type !== 'attachment') return;
+    const content: Readable = data.content;
+    const att: InboundAttachment = { name: String(data.filename || 'attachment'), type: String(data.contentType || 'application/octet-stream'), size: 0 };
+    body.attachments.push(att);
+    if (body.attachments.length > limits.maxAttachments) att.dropped = 'too-many';
+    const file = stageDir && !att.dropped ? path.join(stageDir, `${body.attachments.length}`) : null;
+    const out = file ? fs.createWriteStream(file, { mode: 0o600 }) : null;
+    writes.push((async () => {
+      try {
+        for await (const chunk of content) {
+          att.size += (chunk as Buffer).length;
+          if (att.size > limits.maxAttachmentBytes && !att.dropped) att.dropped = 'too-large';
+          if (out && !att.dropped && !out.write(chunk)) await once(out, 'drain');
+        }
+      } finally {
+        if (out) {
+          out.end();
+          await once(out, 'close').catch(() => {});
+          if (att.dropped) await fs.promises.rm(file!, { force: true });
+          else att.stagedPath = file!;
+        }
+        data.release();
+      }
+    })());
+  });
+
+  const done = new Promise<void>((resolve, reject) => {
+    parser.once('end', resolve);
+    parser.once('error', reject);
+    source.once('error', (err) => { parser.destroy(err); reject(err); });
+  });
+  source.pipe(parser);
+  await done;
+  await Promise.all(writes);
+  return body;
+}

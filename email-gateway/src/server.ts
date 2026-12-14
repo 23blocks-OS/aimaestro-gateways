@@ -18,6 +18,7 @@ import { resolveBindAddress, formatHttpUrl, exposureWarning, refusesToStart } fr
 import { resolveAgents } from './router.js';
 import { deliverInbound, deliverMandrillEvent } from './deliver.js';
 import { fromMandrill } from './inbound-email.js';
+import { ImapService } from './imap-service.js';
 import { startOutboundPoller } from './outbound.js';
 import { smtpMode } from './smtp.js';
 import { loadSecurityConfig, type SecurityConfig, type EmailAuthResult } from './content-security.js';
@@ -101,6 +102,12 @@ async function main(): Promise<void> {
   securityConfig = secConfigLoaded;
   inboundDedup = new InboundDedupStore(path.join(config.storage.attachmentsPath, '.inbound-dedup.json'));
 
+  imapService = config.imapMode === 'off' ? null : new ImapService({
+    config: configLoaded,
+    securityConfig: () => securityConfig,
+    seedFile: process.env.IMAP_SEED_FILE,
+  });
+
   const ALLOWED_TENANTS = new Set(Object.keys(config.mandrill.webhookKeys));
 
   const app = express();
@@ -145,6 +152,7 @@ async function main(): Promise<void> {
         maestro: config.amp.maestroUrl,
         tenant: config.amp.tenant,
       },
+      imap: imapService ? imapService.health() : { mode: 'off' },
       timestamp: new Date().toISOString(),
     });
   });
@@ -229,7 +237,8 @@ async function main(): Promise<void> {
           continue;
         }
 
-        const targets = await resolveAgents(toEmail, msg.from_email || '', tenant, config);
+        const targets = await resolveAgents(toEmail, msg.from_email || '', tenant, config,
+          authResult.spf === 'pass' && authResult.dkim?.valid === true);
 
         if (targets.length > 0) {
           const email = fromMandrill(msg, tenant, toEmail, authResult, securityConfig);
@@ -335,10 +344,14 @@ async function main(): Promise<void> {
     ? startOutboundPoller(config)
     : (console.warn('[OUTBOUND] No Mandrill key and MAIL_SMTP_MODE=off: outbound replies are not polled (they wait in the AMP inbox)'), () => {});
 
+  // IMAP inbound transport (MAIL_IMAP_MODE=shadow|live; off by default)
+  const stopImap = imapService ? imapService.start() : () => {};
+
   // Graceful shutdown
   const shutdown = async (signal: string) => {
     console.log(`\n[SHUTDOWN] Received ${signal}, shutting down...`);
     stopPoller();
+    stopImap();
     server.close(() => {
       console.log('[SHUTDOWN] HTTP server closed');
       process.exit(0);
@@ -357,6 +370,7 @@ async function main(): Promise<void> {
 let config: GatewayConfig;
 let securityConfig: SecurityConfig;
 let inboundDedup: InboundDedupStore;
+let imapService: ImapService | null = null;
 
 main().catch((err) => {
   console.error('Fatal error:', err);
