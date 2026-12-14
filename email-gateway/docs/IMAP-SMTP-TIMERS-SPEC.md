@@ -1065,9 +1065,7 @@ Reviewer: an independent agent that did not write the code. Reviewed: `email-gat
 (clean), `npm run lint` at the repository root (0 errors, warnings only), `npm audit` (0 vulnerabilities),
 `node scripts/guard-mutations.mjs` (273 of 273 guards caught; 1 Linux-only row skipped on macOS, run in CI).
 
-**Verdict: FAIL on one point (15).** Points 1 to 14 pass. Point 15 fails on its letter: two added dependencies are
-not pinned in `package.json`. Shadow may start only when the operator fixes it or accepts it as a written exception
-(the lock file pins both, and every install path runs `npm ci`).
+**Verdict: PASS.** Points 1 to 14 passed on 0.2.16. Point 15 failed there (two dependencies were ranges) and was fixed in 0.2.17 (#46, `b063a7a`): `nodemailer` 10.6.7 and `smtp-server` 3.21.12 are now exact. Shadow may start.
 
 | # | Result | Evidence (code, test) |
 |---|---|---|
@@ -1085,7 +1083,7 @@ not pinned in `package.json`. Shadow may start only when the operator fixes it o
 | 12 | PASS | EXAMINE with a read-only check, PEEK fetches (`imap-client.ts:82-85`, 99-118); the fake server answers NO and records a violation for SELECT, STORE, MOVE, non-PEEK fetches (`__tests__/fake-imap.ts:37`, 58). Test: `imap-service.test.ts` 206 "read-only end to end". |
 | 13 | PASS | 273 of 273 guard rows caught by their tests in this run; the one Linux-only row (names compared in lower case) runs in CI. CI runs it after the tests (`.github/workflows`). |
 | 14 | PASS | `/health` has counts, states, mailbox and group names and config paths only (`health.ts:236-247`, `imap-service.ts:287-303`); the heartbeat is `node:https` only and `PLATFORM_URL` must be `https://` (`heartbeat.ts:84`, `mail-config.ts:613`). Tests: `health.test.ts` 284 and 311, `heartbeat.test.ts` 65 and 74. |
-| 15 | **FAIL** | `imapflow`, `mailparser`, `tldts` are exact; `nodemailer` is `^10.6.7` and `smtp-server` is `^3.21.12` in `email-gateway/package.json`. The 0.2.14 CHANGELOG says "pinned to exact versions", but that change is not in `package.json`. The lock file pins both (10.6.7, 3.21.12) and `npm audit` is clean. Fix: set both to the exact version, or accept in writing. |
+| 15 | PASS (0.2.17) | `imapflow`, `mailparser`, `tldts` were exact. `nodemailer` (`^10.6.7`) and `smtp-server` (`^3.21.12`) were ranges on 0.2.16, although the 0.2.14 CHANGELOG said pinned; #46 (`b063a7a`) sets both to the exact versions the lock file already held (10.6.7, 3.21.12). `npm ci` clean, `npm audit` 0 vulnerabilities. |
 
 The three merges asked about:
 
