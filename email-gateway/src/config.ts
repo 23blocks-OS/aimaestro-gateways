@@ -102,6 +102,12 @@ export async function loadConfig(): Promise<GatewayConfig> {
     ampInboxDir = result.inboxDir;
   }
 
+  // A key from the credentials file comes without the identity bootstrap writes to .env. Without AMP_TENANT every
+  // agent address would be built as <name>@.aimaestro.local and every send-as check would fail: refuse to start.
+  if (!process.env.AMP_API_KEY && !ampTenant) {
+    throw new Error('amp.api_key is in the credentials file but AMP_TENANT is not set: set the gateway\'s AMP identity (AMP_TENANT, AMP_AGENT_ADDRESS) in .env');
+  }
+
   // Resolve inbox dir if not set
   if (!ampInboxDir && ampAgentAddress) {
     ampInboxDir = resolveInboxDir(ampAgentAddress);

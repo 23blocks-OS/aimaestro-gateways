@@ -28,6 +28,9 @@ let queue: Queued[] = [];
 let events: string[] = [];
 let ackFails = 0;
 let pendingStatus = 200;
+let pendingBody: string | null = null;
+let pendingHeaders: Record<string, string> = {};
+let ackedCount: number | null = null;
 let authSeen: string[] = [];
 let logs: string[] = [];
 const realFetch = globalThis.fetch;
@@ -51,9 +54,10 @@ before(() => {
         if (ackFails > 0) { ackFails--; return new Response('{}', { status: 500 }); }
         const ids: string[] = JSON.parse(String(init?.body)).ids;
         queue = queue.filter(m => !ids.includes(m.id));
-        return new Response(JSON.stringify({ acknowledged: ids.length }));
+        return new Response(JSON.stringify({ acknowledged: ackedCount ?? ids.length }));
       }
       if (pendingStatus !== 200) return new Response('{}', { status: pendingStatus });
+      if (pendingBody !== null) return new Response(pendingBody, { headers: pendingHeaders });
       const limit = Number(new URL(u).searchParams.get('limit'));
       return new Response(JSON.stringify({ messages: queue.slice(0, limit), count: Math.min(limit, queue.length), remaining: Math.max(0, queue.length - limit) }));
     }
@@ -74,6 +78,7 @@ after(() => {
 beforeEach(() => {
   fs.rmSync(stateDir, { recursive: true, force: true });
   queue = []; events = []; ackFails = 0; pendingStatus = 200; authSeen = []; logs = [];
+  pendingBody = null; pendingHeaders = {}; ackedCount = null;
 });
 
 describe('OUTBOUND_SOURCE=amp-pending', () => {
@@ -105,6 +110,46 @@ describe('OUTBOUND_SOURCE=amp-pending', () => {
     assert.strictEqual(sends(), 0);
     assert.ok(events.includes(`route:[EMAIL-FAILED] ${SUBJECT}`));
     assert.strictEqual(queue.length, 0);
+  });
+
+  it('a request queued for an SMTP retry before a crash is left to the retry, not answered [EMAIL-FAILED]', async () => {
+    const { createHash } = await import('node:crypto');
+    const name = `pending-${createHash('sha256').update('m-1').digest('hex').slice(0, 32)}.json`;
+    fs.mkdirSync(path.join(stateDir, 'outbound-retry'), { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'outbound-retry', name), JSON.stringify({ attempt: 2, nextAt: Date.now() + 3_600_000, messageId: '<x@acme-mail.example>', msg: {} }));
+    fs.writeFileSync(path.join(stateDir, 'outbound-processed.json'), JSON.stringify({ 'm-1': { state: 'started', at: Date.now() } }));
+    reply('m-1');
+    await scanPending(config);
+    assert.deepStrictEqual(events, ['ack']);
+  });
+
+  it('the same id twice in one page is sent once', async () => {
+    reply('m-1');
+    reply('m-1');
+    await scanPending(config);
+    assert.strictEqual(sends(), 1);
+  });
+
+  it('an answer of the wrong shape, unreadable or too large takes nothing', async () => {
+    reply('m-1');
+    const full = JSON.stringify({ messages: queue, remaining: 0 });
+    for (const [body, headers] of [['null', {}], ['{nope', {}], [full, { 'content-length': String(65 * 1024 * 1024) }]] as const) {
+      pendingBody = body;
+      pendingHeaders = headers as Record<string, string>;
+      await scanPending(config);
+    }
+    assert.deepStrictEqual(events, []);
+    assert.strictEqual(queue.length, 1);
+    assert.ok(logs.some(l => l.includes('unexpected answer')));
+    assert.ok(logs.some(l => l.includes('unreadable answer')));
+  });
+
+  it('a short acknowledged count is logged', async () => {
+    reply('m-1');
+    ackedCount = 0;
+    await scanPending(config);
+    assert.ok(logs.some(l => l.includes('acknowledged 0 of 1')));
+    assert.strictEqual(sends(), 1);
   });
 
   it('acknowledges a message that is not an email request without sending anything', async () => {

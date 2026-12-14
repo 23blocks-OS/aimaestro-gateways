@@ -14,7 +14,8 @@ gateway versions they changed.
 - An id is acknowledged only after its request was sent, queued for a retry or answered. A ledger,
   `{STATE_DIR}/outbound-processed.json`, makes a redelivered id (crash before the ack, failed ack) an ack without a
   second send, and answers a request cut off mid-send with `[EMAIL-FAILED]` instead of sending it again.
-- The gateway's AMP key may come from `amp.api_key` in the credentials file (`AMP_API_KEY` still wins).
+- The gateway's AMP key may come from `amp.api_key` in the credentials file (`AMP_API_KEY` still wins); then
+  `AMP_TENANT` is required at start.
 - The outbound poller now also starts when there is no Mandrill key but `MAIL_SMTP_MODE` is not `off`.
 
 ## 2026-12-14 (email: SMTP send-as outbound)

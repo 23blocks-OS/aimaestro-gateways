@@ -28,7 +28,7 @@
  * }
  */
 
-import { errLine } from './log-hygiene.js';
+import { errLine, logOnce } from './log-hygiene.js';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -638,6 +638,8 @@ export function outboundSource(value = process.env.OUTBOUND_SOURCE): OutboundSou
  */
 type Processed = Record<string, { state: 'started' | 'done'; at: number }>;
 
+// AI Maestro drops a queued message after AMP_RELAY_TTL_DAYS (7 by default); an id still queued is re-stamped on every
+// poll, so pruning after 7 quiet days cannot forget an id the queue can still hand out.
 const PROCESSED_KEEP_MS = 7 * 24 * 60 * 60_000;
 const PROCESSED_MAX = 5000;
 
@@ -671,8 +673,28 @@ function saveProcessed(config: GatewayConfig, processed: Processed, now: number)
   fs.renameSync(`${file}.tmp`, file);
 }
 
-const PENDING_LIMIT = 10;
-const PENDING_ROUNDS = 10;
+// Few per page: one request may be ~20 MB and the front desk VM is small (spec 3.14).
+const PENDING_LIMIT = 3;
+const PENDING_ROUNDS = 20;
+/** One page is never read past this many bytes. */
+const PENDING_MAX_BYTES = 64 * 1024 * 1024;
+
+/** The body as text, never more than maxBytes read (as AI Maestro's own client, lib/amp-pending-pull.mjs). */
+async function readBounded(res: Response, maxBytes: number): Promise<string> {
+  if (Number(res.headers.get('content-length')) > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error('answer too large');
+  }
+  if (!res.body) return res.text();
+  const chunks: Buffer[] = [];
+  let n = 0;
+  for await (const c of res.body as unknown as AsyncIterable<Uint8Array>) {
+    n += c.length;
+    if (n > maxBytes) throw new Error('answer too large');
+    chunks.push(Buffer.from(c));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 /**
  * Read outbound requests from AI Maestro's pending queue for the gateway's own AMP identity (standard AMP pickup:
@@ -693,17 +715,28 @@ export async function scanPending(config: GatewayConfig, now = Date.now()): Prom
   const headers = { Authorization: `Bearer ${config.amp.apiKey}`, Accept: 'application/json' };
 
   for (let round = 0; round < PENDING_ROUNDS; round++) {
-    let data: { messages?: unknown[]; remaining?: number };
+    let res: Response;
     try {
-      const res = await fetch(`${base}?limit=${PENDING_LIMIT}`, { headers, redirect: 'error', signal: AbortSignal.timeout(15_000) });
-      if (!res.ok) {
-        // The status only: never the URL's query or a header.
-        console.error(`[OUTBOUND] Pending queue: HTTP ${res.status}`);
-        return;
-      }
-      data = await res.json() as typeof data;
+      res = await fetch(`${base}?limit=${PENDING_LIMIT}`, { headers, redirect: 'error', signal: AbortSignal.timeout(60_000) });
     } catch (err) {
-      console.error(`[OUTBOUND] Pending queue unreachable: ${(err as Error)?.name === 'TimeoutError' ? 'timed out' : 'network error'}`);
+      logOnce('pending-net', `[OUTBOUND] Pending queue unreachable: ${(err as Error)?.name === 'TimeoutError' ? 'timed out' : 'network error'}`);
+      return;
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      // The status only: never the URL's query or a header.
+      logOnce(`pending-${res.status}`, `[OUTBOUND] Pending queue: HTTP ${res.status}`);
+      return;
+    }
+    let data: { messages?: unknown[]; remaining?: number } | null;
+    try {
+      data = JSON.parse(await readBounded(res, PENDING_MAX_BYTES));
+    } catch (err) {
+      logOnce('pending-answer-read', `[OUTBOUND] Pending queue: unreadable answer (${errLine(err)})`);
+      return;
+    }
+    if (!data || typeof data !== 'object') {
+      logOnce('pending-answer-shape', '[OUTBOUND] Pending queue: unexpected answer');
       return;
     }
     const messages = Array.isArray(data?.messages) ? data.messages : [];
@@ -711,10 +744,16 @@ export async function scanPending(config: GatewayConfig, now = Date.now()): Prom
     for (const raw of messages) {
       const m = raw as { id?: unknown; envelope?: AMPMessage['envelope']; payload?: AMPMessage['payload'] };
       const id = typeof m?.id === 'string' && m.id ? m.id : m?.envelope?.id;
-      if (typeof id !== 'string' || !id || id.length > 256) continue;
+      if (typeof id !== 'string' || !id || id.length > 256) {
+        logOnce('pending-noid', '[OUTBOUND] Pending queue: a message without a usable id was skipped (it cannot be acknowledged)');
+        continue;
+      }
       const msg = { envelope: m.envelope, payload: m.payload } as AMPMessage;
       const seen = processed[id];
-      if (seen?.state === 'started') {
+      const name = `pending-${createHash('sha256').update(id).digest('hex').slice(0, 32)}.json`;
+      if (seen?.state === 'started' && fs.existsSync(path.join(retryDir(config), name))) {
+        // It was queued for an SMTP retry before the crash: the retry answers it.
+      } else if (seen?.state === 'started') {
         console.error(`[OUTBOUND] Request ${id} was cut off mid-send by a restart: answered, not sent again`);
         if (msg.envelope?.from) {
           await sendConfirmation(config, msg.envelope.from, `[EMAIL-FAILED] ${failSubject(msg)}`,
@@ -723,7 +762,6 @@ export async function scanPending(config: GatewayConfig, now = Date.now()): Prom
       } else if (!seen && isEmailReplyMessage(msg)) {
         processed[id] = { state: 'started', at: now };
         saveProcessed(config, processed, now);
-        const name = `pending-${createHash('sha256').update(id).digest('hex').slice(0, 32)}.json`;
         await handleAndQueue(config, msg, name, 1, undefined, now);
       }
       processed[id] = { state: 'done', at: now };
@@ -737,6 +775,10 @@ export async function scanPending(config: GatewayConfig, now = Date.now()): Prom
           body: JSON.stringify({ ids }), redirect: 'error', signal: AbortSignal.timeout(15_000),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const acked = Number(((await res.json().catch(() => null)) as { acknowledged?: unknown } | null)?.acknowledged);
+        if (Number.isFinite(acked) && acked < ids.length) {
+          logOnce('pending-ack-short', `[OUTBOUND] Pending ack: AI Maestro acknowledged ${acked} of ${ids.length}; the rest come back and are acknowledged again`);
+        }
       } catch (err) {
         // The ledger says done: the next poll acknowledges them without sending again.
         console.error(`[OUTBOUND] Pending ack failed: ${errLine(err)}`);

@@ -129,6 +129,12 @@ const rows = [
   ['pending: an unreadable ledger is not an empty one', 'outbound.ts',
     '  throw new Error(`${path.basename(file)} and its .bak are unreadable', '  return {}; throw new Error(`${path.basename(file)} and its .bak are unreadable',
     PEND, 'unreadable ledger'],
+  ['pending: a queued SMTP retry is not answered [EMAIL-FAILED] after a crash', 'outbound.ts',
+    "if (seen?.state === 'started' && fs.existsSync(path.join(retryDir(config), name))) {", 'if (false) {',
+    PEND, 'left to the retry'],
+  ['pending: the answer size is bounded', 'outbound.ts',
+    "if (Number(res.headers.get('content-length')) > maxBytes) {", 'if (false) {',
+    PEND, 'wrong shape, unreadable or too large'],
 ];
 
 let failed = 0;

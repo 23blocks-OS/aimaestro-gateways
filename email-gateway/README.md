@@ -96,7 +96,8 @@ mailboxes:
 ### Outbound from the pending queue (`OUTBOUND_SOURCE=amp-pending`)
 
 A gateway on its own machine (a front desk VM) has no local AMP inbox. It reads its requests with the standard AMP
-pickup on the AI Maestro at `AMP_MAESTRO_URL`: `GET /api/v1/messages/pending?limit=10` with its own AMP key, then
+pickup on the AI Maestro at `AMP_MAESTRO_URL`: `GET /api/v1/messages/pending?limit=3` with its own AMP key (a page
+is never read past 64 MB), then
 `POST /api/v1/messages/pending/ack` with the ids. The gateway must be registered on that AI Maestro as a remote agent,
 so messages routed to it wait in that queue.
 
@@ -106,8 +107,10 @@ so messages routed to it wait in that queue.
   acknowledged without a second send. One cut off mid-send is answered `[EMAIL-FAILED]` ("may or may not have gone
   out") instead of being sent again blind. If the file and its `.bak` are both unreadable, the queue is not read
   until the operator deletes them.
-- The key is `AMP_API_KEY`, else `amp.api_key` in the credentials file. It is never logged; a refused pull logs the
-  HTTP status only.
+- An id that was queued for an SMTP retry before a crash is left to that retry (no second answer).
+- The key is `AMP_API_KEY`, else `amp.api_key` in the credentials file; with the latter, `AMP_TENANT` must be set in
+  `.env` or the gateway does not start. The key is never logged; a refused pull logs the HTTP status only, once per
+  5 minutes.
 
 ### Duplicate Prevention
 
