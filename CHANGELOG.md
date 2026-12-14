@@ -3,6 +3,24 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (the Mandrill path under the same rules)
+
+### email-gateway 0.2.15
+
+- The Mandrill path follows the same rules as IMAP (security review points 1, 5, 7 and 10; open question 6):
+  - Operator trust and from rules need a DMARC pass, not only SPF pass and a valid DKIM signature (both pass for any
+    domain that sends its own mail). **Upgrade note:** Mandrill's inbound webhook carries no DMARC result today, so
+    mail through Mandrill is always treated as outside content, and **from rules no longer match Mandrill mail**: it
+    goes to the route's agents or the tenant default instead.
+  - Mandrill mail is routed (and logged) on `msg.email`, the address Mandrill received it at, not the first `To` the
+    sender wrote (with the alias in Cc, that was someone else's address).
+  - An event without `from_email` no longer fails the whole batch.
+  - A webhook post for a tenant whose key is empty is refused (it was taken unchecked); so is one without a signature.
+  - Console and activity log lines carry the sender's domain only: no subject, flagged text or outside address.
+  - A send-as alias is never sent through Mandrill: with `MAIL_SMTP_MODE=off` it is refused (spec 3.7: a `send_as`
+    address goes out by SMTP).
+  - The From address used for routing is the one `fromMandrill` keeps (one plain address), not the raw field.
+
 ## 2026-12-14 (secret file modes, no secret in error text, a quieter /health)
 
 ### email-gateway 0.2.14

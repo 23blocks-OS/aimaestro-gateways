@@ -10,13 +10,13 @@
 
 import { errLine, clip } from './log-hygiene.js';
 import express, { Request, Response, NextFunction } from 'express';
-import crypto, { timingSafeEqual } from 'crypto';
+import { timingSafeEqual } from 'crypto';
 import path from 'path';
 import { loadConfig, UI_DIST_PATH } from './config.js';
 import { resolveBindAddress, formatHttpUrl, exposureWarning, refusesToStart } from './bind-address.js';
 import { resolveAgents } from './router.js';
 import { deliverInbound, deliverMandrillEvent } from './deliver.js';
-import { fromMandrill } from './inbound-email.js';
+import { domainOf, fromMandrill, mandrillRecipient, mandrillSenderAuthenticated } from './inbound-email.js';
 import { ImapService } from './imap-service.js';
 import { startOutboundPoller, outboundStatus, setSentListener } from './outbound.js';
 import { Timers, timersMode } from './timers.js';
@@ -27,7 +27,7 @@ import { HEARTBEAT_DEFAULTS } from './mail-config.js';
 import { smtpMode } from './smtp.js';
 import { loadSecurityConfig, type SecurityConfig, type EmailAuthResult } from './content-security.js';
 import { logEvent } from './api/activity-log.js';
-import { spamSignals, shouldDropSpam, InboundDedupStore } from './inbound-guard.js';
+import { spamSignals, shouldDropSpam, InboundDedupStore, checkWebhook } from './inbound-guard.js';
 import { createConfigRouter } from './api/config-api.js';
 import { createActivityRouter } from './api/activity-api.js';
 import { createStatsRouter } from './api/stats-api.js';
@@ -47,32 +47,6 @@ function authMiddleware(adminToken: string) {
     }
     res.status(401).json({ error: 'Unauthorized' });
   };
-}
-
-/**
- * Verify Mandrill webhook signature
- */
-function verifyMandrillSignature(
-  webhookKey: string,
-  url: string,
-  params: Record<string, string>,
-  signature: string
-): boolean {
-  let signedData = url;
-  const sortedKeys = Object.keys(params).sort();
-  for (const key of sortedKeys) {
-    signedData += key + params[key];
-  }
-
-  const expectedSignature = crypto
-    .createHmac('sha1', webhookKey)
-    .update(signedData)
-    .digest('base64');
-
-  const sigBuf = Buffer.from(signature);
-  const expectedBuf = Buffer.from(expectedSignature);
-  if (sigBuf.length !== expectedBuf.length) return false;
-  return timingSafeEqual(sigBuf, expectedBuf);
 }
 
 function extractTenant(hostname: string): string {
@@ -182,20 +156,14 @@ async function main(): Promise<void> {
       const webhookKey = config.mandrill.webhookKeys[tenant];
       const webhookUrl = `https://email.${tenant}.${config.emailBaseDomain}/inbound`;
 
-      if (signature && webhookKey) {
-        const isValid = verifyMandrillSignature(webhookKey, webhookUrl, req.body, signature);
-        if (!isValid) {
-          console.warn(`[SECURITY] Signature mismatch for tenant: ${tenant}`);
-          logEvent('security', `Webhook signature mismatch for tenant ${tenant}`, { tenant });
-          return res.status(403).json({ error: 'Invalid webhook signature' });
-        }
-        console.log(`[${tenant}] Signature verified`);
-      } else if (!signature && webhookKey) {
-        console.warn(`[SECURITY] No signature provided for tenant ${tenant}`);
-        return res.status(403).json({ error: 'Missing webhook signature' });
-      } else if (!signature && !webhookKey) {
-        console.warn(`[${tenant}] Warning: No webhook key configured`);
+      const check = checkWebhook(webhookKey, webhookUrl, req.body, signature);
+      if (check !== 'ok') {
+        // No key (an empty one too), no signature or a wrong one: never taken unchecked
+        console.warn(`[SECURITY] Webhook refused for tenant ${tenant}: ${check}`);
+        logEvent('security', `Webhook refused for tenant ${tenant}: ${check}`, { tenant });
+        return res.status(403).json({ error: check === 'bad signature' ? 'Invalid webhook signature' : check === 'no signature' ? 'Missing webhook signature' : 'Webhook not configured' });
       }
+      console.log(`[${tenant}] Signature verified`);
 
       const events = JSON.parse(eventsRaw);
       console.log(`[${tenant}] Received ${events.length} email event(s)`);
@@ -209,7 +177,7 @@ async function main(): Promise<void> {
         if (event.event !== 'inbound') continue;
 
         const msg = event.msg;
-        const toEmail = msg.to?.[0]?.[0] || '';
+        const toEmail = mandrillRecipient(msg);
 
         const authResult: EmailAuthResult = {
           spf: msg.spf?.result || 'none',
@@ -217,13 +185,13 @@ async function main(): Promise<void> {
           dmarc: msg.dmarc?.result || 'none',
         };
 
-        console.log(`[${tenant}] Email received: ${clip(msg.from_email, 80)} -> ${clip(toEmail, 80)} (SPF=${authResult.spf}, DKIM=${authResult.dkim?.valid ?? 'none'}, DMARC=${authResult.dmarc})`);
+        console.log(`[${tenant}] Email received: ${domainOf(String(msg.from_email ?? ''))} -> ${clip(toEmail, 80)} (SPF=${authResult.spf}, DKIM=${authResult.dkim?.valid ?? 'none'}, DMARC=${authResult.dmarc})`);
 
         const { spam_score: spamScore } = spamSignals(msg, authResult);
         if (shouldDropSpam(spamScore, config.spamDropScore)) {
-          console.log(`  [SECURITY] Dropped spam (score ${spamScore} >= ${config.spamDropScore}) from ${clip(msg.from_email, 80)}`);
-          logEvent('security', `Dropped spam (score ${spamScore}) from ${clip(msg.from_email, 80)}`, {
-            from: clip(msg.from_email, 80),
+          console.log(`  [SECURITY] Dropped spam (score ${spamScore} >= ${config.spamDropScore}) from ${domainOf(String(msg.from_email ?? ''))}`);
+          logEvent('security', `Dropped spam (score ${spamScore}) from ${domainOf(String(msg.from_email ?? ''))}`, {
+            from: domainOf(String(msg.from_email ?? '')),
             to: toEmail,
             tenant,
             error: `spam_score ${spamScore} >= ${config.spamDropScore}`,
@@ -232,11 +200,12 @@ async function main(): Promise<void> {
           continue;
         }
 
-        const targets = await resolveAgents(toEmail, msg.from_email || '', tenant, config,
-          authResult.spf === 'pass' && authResult.dkim?.valid === true);
+        // Mandrill's SPF and DKIM results are not aligned with the From address (any domain can pass its own):
+        // a from rule needs a DMARC pass, as operator trust does (content-security resolveTrust)
+        const email = fromMandrill(msg, tenant, toEmail, authResult, securityConfig);
+        const targets = await resolveAgents(toEmail, email.from, tenant, config, mandrillSenderAuthenticated(authResult));
 
         if (targets.length > 0) {
-          const email = fromMandrill(msg, tenant, toEmail, authResult, securityConfig);
           const r = await deliverMandrillEvent(typeof event._id === 'string' ? event._id : '', email, targets, inboundDedup,
             async (route) => {
               const out = await mandrillDelivery.track(Date.now, () => deliverInbound(email, route, { config, securityConfig }));
@@ -249,9 +218,8 @@ async function main(): Promise<void> {
           console.log(`  No route found for ${toEmail}`);
           unroutable++;
           logEvent('error', `No route found for ${toEmail}`, {
-            from: msg.from_email,
+            from: domainOf(email.from),
             to: toEmail,
-            subject: msg.subject,
             tenant,
             error: 'unroutable',
           });

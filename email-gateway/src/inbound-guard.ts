@@ -4,6 +4,7 @@
  * forwarded (or still being forwarded).
  */
 
+import crypto, { timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { EmailAuthResult } from './content-security.js';
@@ -95,3 +96,20 @@ export class InboundDedupStore {
     }
   }
 }
+
+/** Mandrill's webhook signature: HMAC-SHA1 over the URL and the sorted POST fields, base64 */
+export function verifyMandrillSignature(webhookKey: string, url: string, params: Record<string, string>, signature: string): boolean {
+  let signedData = url;
+  for (const key of Object.keys(params).sort()) signedData += key + params[key];
+  const expected = Buffer.from(crypto.createHmac('sha1', webhookKey).update(signedData).digest('base64'));
+  const got = Buffer.from(signature);
+  return got.length === expected.length && timingSafeEqual(got, expected);
+}
+
+/** A webhook post is taken only with a configured key and its valid signature; an empty key is no key */
+export function checkWebhook(webhookKey: unknown, url: string, params: Record<string, string>, signature: unknown): 'ok' | 'no webhook key' | 'no signature' | 'bad signature' {
+  if (typeof webhookKey !== 'string' || !webhookKey) return 'no webhook key';
+  if (typeof signature !== 'string' || !signature) return 'no signature';
+  return verifyMandrillSignature(webhookKey, url, params, signature) ? 'ok' : 'bad signature';
+}
+
