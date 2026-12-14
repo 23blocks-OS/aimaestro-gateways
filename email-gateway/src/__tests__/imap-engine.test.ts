@@ -305,6 +305,23 @@ describe('IMAP engine: per-sender rules (company records)', () => {
     assert.deepStrictEqual(urgency(h).at(-1), [7, true]);
   });
 
+  it('a retried alert over the cap stays normal priority, even once the cap frees up', async () => {
+    let clock = new Date('2026-12-14T15:00:00Z');
+    const h = engineHarness(alertsRouting(), inbox([]), { now: () => clock });
+    await h.poll();
+    const alert = (uid: number) => m(uid, { to: 'alerts@acme.example', from: 'alarm@monitor.example', subject: '[ALERT] x', ar: MON });
+    h.client.folders.INBOX.messages.push(alert(1), alert(2));
+    await h.poll();
+    clock = new Date('2026-12-14T15:30:00Z');
+    h.client.folders.INBOX.messages.push(alert(3));
+    const failing = { deliver: async (email: any, target: any) => { if (email.uid === 3) throw new Error('500'); h.deliveries.push({ email, target }); } };
+    await h.poll(undefined, failing);
+    clock = new Date('2026-12-14T16:01:00Z'); // 1 and 2 have left the window; 3's decision has not
+    await h.poll();
+    assert.deepStrictEqual(urgency(h), [[1, true], [2, true], [3, false]]);
+    assert.strictEqual(h.logs.filter((l) => l.includes('over its cap')).length, 1);
+  });
+
   it('a retried alert keeps its urgency and does not use the cap twice', async () => {
     const h = engineHarness(alertsRouting(), inbox([]));
     await h.poll();

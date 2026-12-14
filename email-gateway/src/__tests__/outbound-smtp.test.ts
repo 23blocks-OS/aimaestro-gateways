@@ -445,6 +445,11 @@ describe('outbound recipient allow-list (imap.outbound.allowed_recipients)', () 
     }
     delete base.imap.outbound.allowed_recipients;
     assert.strictEqual(parseRouting(base).allowedRecipients, undefined);
+    // A misspelt key or a list-shaped outbound must not drop the list silently for Mandrill
+    base.imap.outbound = { allowed_recipient: ['@partner.example'] };
+    assert.throws(() => parseRouting(base), /imap.outbound: unknown key "allowed_recipient"/);
+    (base.imap as any).outbound = [{ allowed_recipients: ['@partner.example'] }];
+    assert.throws(() => parseRouting(base), /imap.outbound must be a map/);
   });
 });
 

@@ -489,7 +489,12 @@ export function parseRouting(data: unknown): RoutingConfig {
  * open. (An error inside the imap section only stops IMAP and SMTP; Mandrill would still send.)
  */
 function parseAllowedRecipients(imap: unknown): string[] | null {
-  const raw = isObj(imap) && isObj(imap.outbound) ? imap.outbound.allowed_recipients : undefined;
+  const outbound = isObj(imap) ? imap.outbound : undefined;
+  if (outbound === undefined || outbound === null) return null;
+  // A misspelt key or a list-shaped outbound would otherwise drop the allow-list for Mandrill
+  if (!isObj(outbound)) throw new ConfigError('imap.outbound must be a map');
+  knownKeys(outbound, ['send_as', 'allowed_recipients'], 'imap.outbound');
+  const raw = outbound.allowed_recipients;
   if (raw === undefined) return null;
   const where = 'imap.outbound.allowed_recipients';
   if (!Array.isArray(raw) || raw.length === 0) throw new ConfigError(`${where} must be a list of addresses or @domains (leave it out for no restriction)`);

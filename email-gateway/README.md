@@ -311,15 +311,18 @@ exist:
 - `from_rules`: route the mail to another agent.
 - `urgent_rules` (IMAP): the mail is delivered with priority high when the subject starts with `subject_prefix`
   (case-insensitive). `max_per_hour` is required: past it, the rule's mail is delivered at normal priority and
-  logged, so an alert storm cannot flood the agent.
+  logged, so an alert storm cannot flood the agent. A retried mail keeps its first decision (within the hour). Held
+  mail released later is delivered at normal priority.
 - `full_body_senders` (per mailbox, IMAP): the body is not cut at `max_body_chars` (the message cap still applies).
-  The mail is still external content: wrapped and scanned.
+  The mail is still external content: wrapped and scanned (unless the sender is also in `operator_senders`).
+- Both rules need an authenticated sender: DMARC-aligned at the organisational domain, so any authenticated sender
+  of that domain (subdomains included) can match a pattern on it.
 
 Send-as: an agent may send only as the addresses listed for it under `send_as`, each through the SMTP account of the
 mailbox named there (several addresses per agent, on one or more mailboxes). An agent with no `send_as` entry and no
 route of its own (for example one that only gets copies) may not send. `allowed_recipients`, when set, refuses any
-To, Cc or Bcc outside it with `[EMAIL-FAILED]`, on SMTP and on Mandrill. A malformed list refuses the whole file, so
-the restriction never fails open.
+To, Cc or Bcc outside it with `[EMAIL-FAILED]`, on SMTP and on Mandrill. A malformed list, an unknown key under
+`imap.outbound` or an `outbound` that is not a map refuses the whole file, so the restriction never fails open.
 
 What is refused, and how much stops:
 

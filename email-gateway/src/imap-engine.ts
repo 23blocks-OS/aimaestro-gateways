@@ -319,10 +319,13 @@ export class MailboxPoll {
       if (!senderMatches(p.from, r.from) || !subject.startsWith(r.subjectPrefix)) continue;
       const hits = (this.d.st.urgentHits[`${alias}#${i}`] ??= []).filter((h) => now - h.at < 3_600_000);
       this.d.st.urgentHits[`${alias}#${i}`] = hits;
-      if (hits.some((h) => h.key === key)) return true;
-      if (hits.length >= r.maxPerHour) {
+      // shortcut: a decision is kept for the 1-hour window only; a mail retried after that is judged again
+      const seen = hits.find((h) => h.key === key);
+      if (seen) return seen.urgent !== false;
+      if (hits.filter((h) => h.urgent !== false).length >= r.maxPerHour) {
         this.d.log(`${this.prefix()}: urgent rule ${i} of ${alias} over its cap (${r.maxPerHour} an hour); delivered at normal priority`);
         count(this.d.st, this.d.now(), `urgent-capped:${alias}`);
+        hits.push({ key, at: now, urgent: false });
         return false;
       }
       hits.push({ key, at: now });

@@ -57,7 +57,7 @@ export interface MailboxState {
   liveAccepted: string[];
   liveRefused: string[];
   /** urgent_rules: per alias and rule, the mails made urgent in the last hour (mail key, time) */
-  urgentHits: Record<string, Array<{ key: string; at: number }>>;
+  urgentHits: Record<string, Array<{ key: string; at: number; urgent?: false }>>;
   login: { failures: number; pausedUntil: string | null };
 }
 
