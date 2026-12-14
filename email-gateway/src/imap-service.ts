@@ -17,6 +17,7 @@ import { StateStore, StateCorruptError, emptyCursor, readSeedFile, count } from 
 import { deliverInbound } from './deliver.js';
 import { resolveImapAgents, type RouteResult } from './router.js';
 import { errLine } from './log-hygiene.js';
+import { FailureTracker } from './failure-tracker.js';
 import type { InboundEmail } from './inbound-email.js';
 import type { MailboxState } from './imap-state.js';
 import type { MailboxConfig, MailboxCredential } from './mail-config.js';
@@ -55,8 +56,8 @@ export interface ImapStatus {
   /** The state file and its .bak are unreadable: IMAP is stopped */
   stateError: boolean;
   mailboxes: MailboxStatus[];
-  /** Since when every delivery to AI Maestro has failed (ms); null while the last one worked */
-  deliveryFailingSince: number | null;
+  /** Deliveries to AI Maestro failing (since, last failure); null while the last one worked or nothing waits */
+  deliveryFailing: { since: number; lastAt: number } | null;
   startedAt: number;
 }
 
@@ -85,7 +86,7 @@ export class ImapService {
   private now: () => Date;
   private log: (line: string) => void;
   private seed: ReturnType<typeof readSeedFile>;
-  private deliveryFailingSince: number | null = null;
+  private delivery = new FailureTracker();
   private readonly startedAt: number;
 
   constructor(private d: ServiceDeps) {
@@ -137,6 +138,12 @@ export class ImapService {
           this.log(`[IMAP] ${mb.name}: unexpected error: ${errLine(err)}`);
         }
       }
+      // Nothing waits for a retry (delivered or dead-lettered): deliveries are not failing any more
+      const waiting = imap.mailboxes.some((mb) => {
+        const st = this.store!.state.mailboxes[mb.name];
+        return !!st && (Object.values(st.cursors).some((c) => Object.keys(c.retries).length > 0) || st.held.some((h) => h.attempts > 0));
+      });
+      if (!waiting) this.delivery.ok();
     } finally {
       this.running = false;
     }
@@ -235,14 +242,8 @@ export class ImapService {
 
   /** One delivery to AI Maestro; tracks since when deliveries fail (spec 3.13 healthy rule 5). */
   private async deliver(email: InboundEmail, target: RouteResult): Promise<unknown> {
-    try {
-      const r = await (this.d.deliver ?? ((e, t) => deliverInbound(e, t, { config: this.d.config, securityConfig: this.d.securityConfig() })))(email, target);
-      this.deliveryFailingSince = null;
-      return r;
-    } catch (err) {
-      this.deliveryFailingSince ??= this.now().getTime();
-      throw err;
-    }
+    const send = this.d.deliver ?? ((e, t) => deliverInbound(e, t, { config: this.d.config, securityConfig: this.d.securityConfig() }));
+    return this.delivery.track(() => this.now().getTime(), () => send(email, target));
   }
 
   /** What monitoring reads (health.ts): every valid mailbox with its state; nothing is copied or changed. */
@@ -256,7 +257,7 @@ export class ImapService {
         const bo = this.backoff.get(cfg.name);
         return { cfg, st, stopped: this.stopped.get(cfg.name) ?? null, loginPausedUntil: st?.login.pausedUntil ?? null, backoffUntil: bo ? bo.until : null };
       }),
-      deliveryFailingSince: this.deliveryFailingSince,
+      deliveryFailing: this.delivery.snapshot(),
       startedAt: this.startedAt,
     };
   }

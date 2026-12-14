@@ -10,6 +10,7 @@
  */
 
 import https from 'node:https';
+import { mailHealth, type HealthInput } from './health.js';
 import type { PlatformConfig } from './mail-config.js';
 
 export interface HeartbeatResult { at: string; status: number | null; error?: string }
@@ -21,6 +22,11 @@ export interface HeartbeatDeps {
   /** Tests only: the fake platform's certificate authority */
   ca?: string | Buffer;
   timeoutMs?: number;
+}
+
+/** The monitoring tick: judge the gateway by the healthy rule (spec 3.13), and beat only when it holds. */
+export function beatIfHealthy(hb: Heartbeat, input: HealthInput): Promise<void> {
+  return hb.tick(new Date(input.now), mailHealth(input).healthy);
 }
 
 export function heartbeatUrl(p: PlatformConfig): string {

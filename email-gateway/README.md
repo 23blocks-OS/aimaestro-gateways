@@ -194,7 +194,8 @@ group names, config paths and error codes only: never an alias, an address, a su
 3. Every cursor whose window is open polled within the limit or two of its own ticks, whichever is longer. A window
    that opened less than that ago is not judged yet.
 4. No polling-failed, cursor-stuck, mailbox-stopped (a refused first run) or state-error condition is open.
-5. No delivery to AI Maestro (IMAP or Mandrill) has been failing for longer than the limit.
+5. No delivery to AI Maestro (IMAP or Mandrill) has been failing for longer than the limit (and failed again within
+   it). A mail that is dead-lettered no longer counts as failing.
 6. With `MAIL_SMTP_MODE` not `off`: the outbound reader read within the limit, and no SMTP retry is older than 30
    minutes (counted from its first attempt).
 
@@ -222,6 +223,9 @@ imap:
     every: 5m
     healthy_poll_within: 15m
 ```
+
+A bad `imap.timers` or `imap.heartbeat` value refuses the `imap` section (IMAP and SMTP stop; the process and the
+Mandrill path keep running, and `/health` shows the path). `/api/config` shows `platform.error` (never the token).
 
 ### Duplicate Prevention
 

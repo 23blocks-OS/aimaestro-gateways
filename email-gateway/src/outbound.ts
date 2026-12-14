@@ -609,7 +609,9 @@ export async function scanInbox(config: GatewayConfig, now = Date.now()): Promis
   await processRetries(config, now);
 
   const inboxDir = config.amp.inboxDir;
-  if (!inboxDir || !fs.existsSync(inboxDir)) return;
+  if (!inboxDir) return;
+  // No inbox folder yet (nothing ever arrived): a good read of nothing
+  if (!fs.existsSync(inboxDir)) { outboundSeen.lastReadOkAt = now; return; }
 
   // Same convention as the Slack gateway: files we can't process are parked
   // next to the inbox instead of being re-read and re-logged forever.

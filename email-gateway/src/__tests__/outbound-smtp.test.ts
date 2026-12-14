@@ -285,6 +285,11 @@ describe('SMTP send-as, live', () => {
     assert.match(lastConfirmation().message, /try later/);
   });
 
+  it('an AMP inbox folder that does not exist yet is a good read of nothing (monitoring, spec 3.13)', async () => {
+    await scanInbox({ ...config, amp: { ...config.amp, inboxDir: path.join(tmp, 'no-such-inbox') } } as GatewayConfig, 98765);
+    assert.strictEqual(outboundStatus().lastReadOkAt, 98765);
+  });
+
   it('a retry that succeeds sends the Message-ID it was given the first time', async () => {
     rcptErrors = [{ code: 451, text: '4.3.0 busy' }];
     request(sales());

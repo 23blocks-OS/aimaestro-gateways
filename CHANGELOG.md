@@ -17,8 +17,9 @@ gateway versions they changed.
 - Each mailbox logs in and EXAMINEs at least every 5 minutes when no group is due (outside business hours), so a
   broken login shows. The IMAP state keeps the last good login and, per cursor, the highest UID seen and when the
   cursor last moved. SMTP retries keep the time of their first attempt.
-- `imap.timers` and `imap.heartbeat` are validated (a bad value refuses the file); `PLATFORM_URL`, `COMPANY_ID` and
-  the gateway token are checked at start (a bad one runs the gateway unhealthy, so no beat goes out).
+- `imap.timers` and `imap.heartbeat` are validated (a bad value refuses the imap section; the process stays up);
+  `PLATFORM_URL`, `COMPANY_ID` and the gateway token are checked at start (a bad one runs the gateway unhealthy, so
+  no beat goes out; `/api/config` shows the error by key name).
 - Mailbox credentials are checked whatever `MAIL_IMAP_MODE` is (spec 3.9): a missing credential shows in `/health`
   with IMAP off too.
 

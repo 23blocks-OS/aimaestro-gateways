@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ImapService } from '../imap-service.js';
 import { mailHealth, conditions, ticksBetween, type HealthInput } from '../health.js';
-import { Heartbeat } from '../heartbeat.js';
+import { FailureTracker } from '../failure-tracker.js';
+import { Heartbeat, beatIfHealthy } from '../heartbeat.js';
 import { rawMail } from './fake-imap.js';
 import { FakeMailbox, acmeRouting } from './imap-fakes.js';
 import { testConfig } from './helpers.js';
@@ -59,7 +60,7 @@ describe('/health mail object and the healthy rule (spec 3.13)', () => {
   async function beatsWhen(input: HealthInput): Promise<number> {
     const p = await fakePlatform();
     closers.push(p.close);
-    await new Heartbeat({ platform: platformFor(p.url), everyMs: 5 * 60_000, ca: PLATFORM_CA, log: () => {} }).tick(new Date(input.now), mailHealth(input).healthy);
+    await beatIfHealthy(new Heartbeat({ platform: platformFor(p.url), everyMs: 5 * 60_000, ca: PLATFORM_CA, log: () => {} }), input);
     return p.beats.length;
   }
 
@@ -241,7 +242,14 @@ describe('/health mail object and the healthy rule (spec 3.13)', () => {
     assert.ok(!mailHealth(s.input()).reasons.includes('delivery-failing'), 'one good delivery clears it');
 
     const md = setup(acmeRouting(), { imapMode: 'off' });
-    assert.ok(mailHealth(md.input({ imap: null, mandrillFailingSince: T0 - 16 * 60_000 })).reasons.includes('delivery-failing'));
+    const tracker = new FailureTracker();
+    await assert.rejects(tracker.track(() => T0 - 16 * 60_000, async () => { throw new Error('AMP route failed (500)'); }));
+    await assert.rejects(tracker.track(() => T0 - 60_000, async () => { throw new Error('AMP route failed (500)'); }));
+    assert.ok(mailHealth(md.input({ imap: null, mandrillFailing: tracker.snapshot() })).reasons.includes('delivery-failing'), 'Mandrill failing for 16 min');
+    const later = T0 + 20 * 60_000;
+    assert.ok(!mailHealth(md.input({ imap: null, now: later, mandrillFailing: tracker.snapshot() })).reasons.includes('delivery-failing'), 'no failure in the last 15 min: not failing now');
+    await tracker.track(() => T0, async () => 'ok');
+    assert.strictEqual(tracker.snapshot(), null);
   });
 
   it('rule 6: with SMTP on, outbound not read within the limit or an SMTP retry older than 30 minutes is unhealthy', async () => {
@@ -258,15 +266,16 @@ describe('/health mail object and the healthy rule (spec 3.13)', () => {
   });
 
   it('dead letters and held mail are shown but do not make the gateway unhealthy', async () => {
-    const s = setup(acmeRouting({ limits: { max_send_retries: 1 } }));
+    const s = setup(acmeRouting({ limits: { max_send_retries: 3 } }));
     await s.svc!.tick();
     s.box.folders.INBOX.messages.push(m(1), m(2, 'jobs@acme.example')); // jobs -> acme-away is on hold
     s.failDeliver.on = true;
-    await s.runTo(5);
-    s.failDeliver.on = false;
+    // Failures at about 5, 10 and 15 min, then the dead letter; at 21 min the first failure is 16 min old, the last 6
+    await s.runTo(21); // quiet mailbox: no later delivery ever works
     const h = mailHealth(s.input());
     const mb = h.mailboxes['acme-desk'] as any;
     assert.strictEqual(mb.deadLetters24h, 1);
+    assert.strictEqual(h.reasons.includes('delivery-failing'), false, 'a dead-lettered mail no longer counts as failing');
     assert.strictEqual(mb.deadLettersOpen, 1);
     assert.strictEqual(mb.heldOpen, 1);
     assert.strictEqual(h.healthy, true, h.reasons.join());

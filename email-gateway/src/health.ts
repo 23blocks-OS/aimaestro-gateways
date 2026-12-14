@@ -26,8 +26,8 @@ export interface HealthInput {
   /** null: MAIL_IMAP_MODE=off */
   imap: ImapStatus | null;
   outbound: OutboundStatus;
-  /** Since when Mandrill deliveries to AI Maestro have failed; null while the last one worked */
-  mandrillFailingSince?: number | null;
+  /** Mandrill deliveries to AI Maestro failing (FailureTracker); null while the last one worked */
+  mandrillFailing?: { since: number; lastAt: number } | null;
   heartbeat: { at: string; status: number | null } | null;
   /** When this process started (a value never seen is counted from here) */
   startedAt: number;
@@ -193,7 +193,8 @@ export function mailHealth(i: HealthInput, conds = conditions(i)): MailHealth {
     const backoff = m.backoffUntil !== null && m.backoffUntil > i.now;
     mailboxes[m.cfg.name] = {
       state: m.stopped ? 'stopped' : paused || backoff ? 'login-backoff' : i.imap!.mode === 'shadow' ? 'shadow' : 'ok',
-      errors: m.stopped ? [{ path: 'state', code: 'first-run-refused' }] : [],
+      errors: m.stopped ? [{ path: 'state', code: 'first-run-refused' }]
+        : paused ? [{ path: 'login', code: 'login-refused' }] : backoff ? [{ path: 'connection', code: 'network-error' }] : [],
       lastLoginOkAt: st?.login.lastOkAt ?? null,
       deadLetters24h: dead24,
       deadLettersOpen: st?.deadLetters.length ?? 0,
@@ -208,9 +209,10 @@ export function mailHealth(i: HealthInput, conds = conditions(i)): MailHealth {
     if (c.kind === 'cursor-stuck' || c.kind === 'polling-failed' || (c.kind === 'mailbox-stopped' && !c.detail.startsWith('config-error'))) reasons.push(c.key);
   }
 
-  // Rule 5: no delivery to AI Maestro failing for longer than healthy_poll_within
-  const failing = [i.imap?.deliveryFailingSince, i.mandrillFailingSince].filter((x): x is number => typeof x === 'number');
-  if (failing.some((since) => i.now - since > within)) reasons.push('delivery-failing');
+  // Rule 5: no delivery to AI Maestro failing for longer than healthy_poll_within (and still failing: a failure no
+  // retry follows, such as one Mandrill mail, stops counting once it is older than the limit)
+  const failing = [i.imap?.deliveryFailing, i.mandrillFailing].filter((x): x is { since: number; lastAt: number } => !!x);
+  if (failing.some((f) => i.now - f.since > within && i.now - f.lastAt <= within)) reasons.push('delivery-failing');
 
   // Rule 6: outbound read recently, no SMTP retry older than 30 minutes (only when SMTP is not off)
   if (conds.some((c) => c.kind === 'outbound-stalled')) reasons.push('outbound-stalled');

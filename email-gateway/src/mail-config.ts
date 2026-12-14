@@ -504,8 +504,19 @@ export function parseRouting(data: unknown): RoutingConfig {
   const defaults = parseDefaults(data.defaults);
   const imap = data.imap === undefined || data.imap === null ? null : parseImap(data.imap, routes, defaults);
   const allowedRecipients = parseAllowedRecipients(data.imap);
-  const timers = parseTimers(isObj(data.imap) ? data.imap.timers : undefined);
-  const heartbeat = parseHeartbeat(isObj(data.imap) ? data.imap.heartbeat : undefined);
+  // A bad timers or heartbeat value refuses the imap section (IMAP and SMTP stop, the process and Mandrill keep
+  // running, /health shows the path): a timer that silently does nothing would be a missed alarm (spec 3.9)
+  let timers: TimersConfig | null = null;
+  let heartbeat: HeartbeatConfig | null = null;
+  try {
+    timers = parseTimers(isObj(data.imap) ? data.imap.timers : undefined);
+    heartbeat = parseHeartbeat(isObj(data.imap) ? data.imap.heartbeat : undefined);
+  } catch (err) {
+    if (!(err instanceof ConfigError) || !imap) throw err;
+    imap.error ??= err.message;
+    timers = null;
+    heartbeat = null;
+  }
   return { routes, defaults, imap, ...(allowedRecipients ? { allowedRecipients } : {}), ...(timers ? { timers } : {}), ...(heartbeat ? { heartbeat } : {}) };
 }
 
@@ -521,7 +532,7 @@ function localMinutes(raw: unknown, where: string): number {
   return min;
 }
 
-/** `imap.timers` (spec 3.6, 3.9). A bad value refuses the file: a timer that silently does nothing is a missed alarm. */
+/** `imap.timers` (spec 3.6, 3.9). Throws ConfigError for a bad value. */
 function parseTimers(raw: unknown): TimersConfig | null {
   if (raw === undefined || raw === null) return null;
   if (!isObj(raw)) throw new ConfigError('imap.timers must be a map');
@@ -562,7 +573,7 @@ function parseTimers(raw: unknown): TimersConfig | null {
   return out;
 }
 
-/** `imap.heartbeat` (spec 3.13); a bad value refuses the file */
+/** `imap.heartbeat` (spec 3.13). Throws ConfigError for a bad value. */
 function parseHeartbeat(raw: unknown): HeartbeatConfig | null {
   if (raw === undefined || raw === null) return null;
   const where = 'imap.heartbeat';

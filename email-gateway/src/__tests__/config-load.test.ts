@@ -107,6 +107,15 @@ describe('reloadRouting', () => {
   });
 });
 
+describe('loadConfig: a bad timers value', () => {
+  it('stops IMAP and SMTP, not the process: Mandrill keeps running and /health can show the path', async () => {
+    files(ROUTING + '  timers:\n    postmaster_digest: { at: "25:00", to: acme-postmaster }\n', CREDS_MANDRILL + CREDS_MAILBOX, 'live');
+    const c = await loadConfig();
+    assert.match(c.routing.imap!.error!, /imap\.timers\.postmaster_digest\.at/);
+    assert.strictEqual(c.mandrill.apiKey, 'md-test');
+  });
+});
+
 describe('loadConfig: platform heartbeat settings', () => {
   const TOKEN_CREDS = CREDS_MANDRILL + 'platform:\n  gateway_token: CANARY-TOKEN-77\n';
   it('PLATFORM_URL, COMPANY_ID and platform.gateway_token make the heartbeat target', async () => {

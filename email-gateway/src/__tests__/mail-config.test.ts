@@ -293,7 +293,7 @@ describe('routing.yaml schema: timers and heartbeat (spec 3.6, 3.13)', () => {
     assert.strictEqual(none.heartbeat, undefined);
   });
 
-  it('every bad timers or heartbeat value refuses the file, with its path', () => {
+  it('every bad timers or heartbeat value refuses the imap section (IMAP and SMTP stop; the process stays up), with its path', () => {
     const cases: Array<[unknown, unknown, RegExp]> = [
       [{ watchdog: { escalate_to: [] } }, undefined, /imap\.timers\.watchdog\.escalate_to is required/],
       [{ watchdog: {} }, undefined, /imap\.timers\.watchdog\.escalate_to is required/],
@@ -316,7 +316,9 @@ describe('routing.yaml schema: timers and heartbeat (spec 3.6, 3.13)', () => {
       const r = acme();
       if (timers !== undefined) r.imap.timers = timers;
       if (heartbeat !== undefined) r.imap.heartbeat = heartbeat;
-      assert.throws(() => parseRouting(r), (err: unknown) => err instanceof ConfigError && re.test((err as Error).message), `${JSON.stringify([timers, heartbeat])} should fail with ${re}`);
+      const parsed = parseRouting(r);
+      assert.match(parsed.imap!.error ?? '', re, `${JSON.stringify([timers, heartbeat])} should fail with ${re}`);
+      assert.strictEqual(parsed.timers, undefined);
     }
   });
 
