@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig, reloadRouting } from '../config.js';
@@ -22,6 +23,8 @@ const CREDS_MANDRILL = 'mandrill:\n  api_key: md-test\n  webhook_keys: { acme: k
 
 let dir: string;
 const saved = { ...process.env };
+const keyFile = path.join(tmpDir('email-key-'), 'amp-signing.pem');
+fs.writeFileSync(keyFile, crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
 function files(routing: string, creds: string, mode?: string) {
   fs.writeFileSync(path.join(dir, 'routing.yaml'), routing);
   fs.writeFileSync(path.join(dir, 'credentials.yaml'), creds);
@@ -32,6 +35,8 @@ beforeEach(() => {
   Object.assign(process.env, {
     AMP_API_KEY: 'k', AMP_AGENT_ADDRESS: 'email-bot@acme.aimaestro.local', AMP_TENANT: 'acme', AMP_INBOX_DIR: dir,
     ROUTING_FILE: path.join(dir, 'routing.yaml'), CREDENTIALS_FILE: path.join(dir, 'credentials.yaml'),
+    AMP_SIGNING_KEY_FILE: keyFile,
+    AMP_MAESTRO_URL: 'http://127.0.0.1:1', // a mutated guard must never bootstrap against a real AI Maestro
   });
 });
 afterEach(() => { process.env = { ...saved }; });
@@ -179,3 +184,45 @@ describe('loadConfig: ATTACHMENTS_PATH is never served', () => {
     await loadConfig();
   });
 });
+
+describe('loadConfig: AMP signing and bootstrap (spec 3.9, test 26)', () => {
+  it('a live mail transport without a signing key is a configuration error; shadow without one only warns', async () => {
+    for (const k of ['MAIL_IMAP_MODE', 'MAIL_SMTP_MODE']) {
+      files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'shadow');
+      delete process.env.AMP_SIGNING_KEY_FILE; // the bootstrap path under AMP_INBOX_DIR: empty here
+      process.env[k] = 'live';
+      await assert.rejects(loadConfig(), /never routed unsigned/, k);
+      delete process.env[k];
+    }
+    files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'shadow');
+    delete process.env.AMP_SIGNING_KEY_FILE;
+    await loadConfig();
+  });
+
+  it('a set AMP_SIGNING_KEY_FILE that is not a usable key stops the start in every mode', async () => {
+    files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'off');
+    process.env.AMP_SIGNING_KEY_FILE = path.join(dir, 'missing-key.pem');
+    await assert.rejects(loadConfig(), /not a readable Ed25519 private key/);
+  });
+
+  it('AMP_SIGNING_KEY_FILE needs AMP_AGENT_ADDRESS, and is never bootstrapped over', async () => {
+    files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'shadow');
+    delete process.env.AMP_AGENT_ADDRESS;
+    await assert.rejects(loadConfig(), /AMP_AGENT_ADDRESS is not/);
+    process.env.AMP_AGENT_ADDRESS = 'email-bot@acme.aimaestro.local';
+    delete process.env.AMP_API_KEY;
+    await assert.rejects(loadConfig(), /AMP_SIGNING_KEY_FILE is set: refusing to register/);
+  });
+
+  it('AMP_AUTO_BOOTSTRAP=false refuses to start without an identity; other values are refused', async () => {
+    files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'shadow');
+    delete process.env.AMP_API_KEY;
+    delete process.env.AMP_SIGNING_KEY_FILE;
+    process.env.AMP_AUTO_BOOTSTRAP = 'false';
+    await assert.rejects(loadConfig(), /AMP_AUTO_BOOTSTRAP=false/);
+    process.env.AMP_AUTO_BOOTSTRAP = 'no';
+    process.env.AMP_API_KEY = 'k'; // checked even when there is a key
+    await assert.rejects(loadConfig(), /AMP_AUTO_BOOTSTRAP must be true or false/);
+  });
+});
+

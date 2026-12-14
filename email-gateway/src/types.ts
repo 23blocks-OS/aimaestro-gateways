@@ -70,6 +70,8 @@ export interface GatewayConfig {
     defaultAgent: string | null;
     tenant: string;
     inboxDir: string;
+    /** AMP_SIGNING_KEY_FILE: the Ed25519 private key (PEM); unset: the bootstrap path under inboxDir */
+    signingKeyFile?: string;
   };
   mandrill: {
     apiKey: string;

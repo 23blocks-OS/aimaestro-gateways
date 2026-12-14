@@ -8,7 +8,8 @@
  *
  * `from` is the address registered with the key; priority defaults to "normal",
  * in_reply_to to "". The base64 signature goes in the request body as `signature`.
- * Without a key the request goes out unsigned, as before (logged once).
+ * Without a key the request goes out unsigned (logged once); with MAIL_IMAP_MODE or MAIL_SMTP_MODE live a
+ * missing key stops the start (config.ts). A refused signature is never retried unsigned (spec 3.9).
  */
 
 import { createHash, createPrivateKey, sign, type KeyObject } from 'node:crypto';
@@ -69,32 +70,50 @@ const signers = new Map<string, Signer | null>();
 let signedAs = '';
 let warnedRefused = false;
 
-/** Bootstrap keeps the agent dir as <dir>/messages/inbox, <dir>/keys/private.pem and <dir>/config.json. */
-function loadSigner(amp: { agentAddress: string; inboxDir: string }): Signer | null {
-  const cached = signers.get(amp.inboxDir);
+type SignerSource = { agentAddress: string; inboxDir: string; signingKeyFile?: string };
+
+/**
+ * AMP_SIGNING_KEY_FILE when set (the front desk: the key on the settings disk, signed as AMP_AGENT_ADDRESS);
+ * else what bootstrap keeps: <dir>/messages/inbox, <dir>/keys/private.pem and <dir>/config.json.
+ */
+function loadSigner(amp: SignerSource): Signer | null {
+  const cacheKey = amp.signingKeyFile ? `file:${amp.signingKeyFile}` : `dir:${amp.inboxDir}`;
+  const cached = signers.get(cacheKey);
   if (cached !== undefined) return cached;
   let signer: Signer | null = null;
   try {
-    if (!amp.inboxDir) throw new Error('no AMP inbox dir');
-    const agentDir = resolve(amp.inboxDir, '..', '..');
-    const key = createPrivateKey(readFileSync(resolve(agentDir, 'keys', 'private.pem')));
-    let from = amp.agentAddress;
-    try {
-      from = JSON.parse(readFileSync(resolve(agentDir, 'config.json'), 'utf-8')).address || from;
-    } catch { /* no config.json: use the configured address */ }
-    signer = { key, from };
-    signedAs = from;
+    if (amp.signingKeyFile) {
+      signer = { key: createPrivateKey(readFileSync(amp.signingKeyFile)), from: amp.agentAddress };
+    } else {
+      if (!amp.inboxDir) throw new Error('no AMP inbox dir');
+      const agentDir = resolve(amp.inboxDir, '..', '..');
+      const key = createPrivateKey(readFileSync(resolve(agentDir, 'keys', 'private.pem')));
+      let from = amp.agentAddress;
+      try {
+        from = JSON.parse(readFileSync(resolve(agentDir, 'config.json'), 'utf-8')).address || from;
+      } catch { /* no config.json: use the configured address */ }
+      signer = { key, from };
+    }
+    if (signer.key.asymmetricKeyType !== 'ed25519') throw new Error('the key is not Ed25519');
+    signedAs = signer.from;
   } catch (err) {
-    console.warn(`[AMP] No signing key (${(err as Error).message}); route requests go out unsigned`);
+    signer = null;
+    // The error names the file or the key problem, never the key's bytes
+    console.warn(`[AMP] No signing key (${(err as NodeJS.ErrnoException).code || (err as Error).message}); route requests go out unsigned`);
   }
-  signers.set(amp.inboxDir, signer);
+  signers.set(cacheKey, signer);
   return signer;
+}
+
+/** Is there a usable signing key? (config.ts: required when a mail transport is live) */
+export function hasSigningKey(amp: SignerSource): boolean {
+  return loadSigner(amp) !== null;
 }
 
 /** The route request without null fields (omitNulls), with its AMP signature added when there is a key. */
 export function signRoute<T extends RouteFields>(
   request: T,
-  amp: { agentAddress: string; inboxDir: string },
+  amp: SignerSource,
 ): T & { signature?: string } {
   const req = omitNulls(request);
   const signer = loadSigner(amp);
@@ -104,21 +123,18 @@ export function signRoute<T extends RouteFields>(
 }
 
 /**
- * fetch for /api/v1/route: when AI Maestro refuses the signature (403 invalid_signature),
- * warn and send once more unsigned. A wrong registration then keeps working as before signing;
- * under AMP_REQUIRE_SIGNATURES=1 the unsigned retry is refused too, so nothing is weakened.
+ * fetch for /api/v1/route. A refused signature (403 invalid_signature) is returned as it is, never sent again
+ * unsigned: every route this gateway sends carries mail or news about mail (spec 3.9, test 26). It is logged once
+ * with the address signed as, so a wrong registration is found.
  */
 export async function fetchRoute(url: string, init: RequestInit, fetchImpl: typeof fetch = fetch): Promise<Response> {
   const response = await fetchImpl(url, init);
-  if (response.status !== 403 || typeof init.body !== 'string') return response;
-  const body = JSON.parse(init.body) as { signature?: string };
-  if (!body.signature) return response;
-  const answer = (await response.clone().json().catch(() => null)) as { error?: string } | null;
-  if (answer?.error !== 'invalid_signature') return response;
-  if (!warnedRefused) {
-    warnedRefused = true;
-    console.warn(`[AMP] AI Maestro refused this gateway's signature (signed as ${signedAs || 'unknown'}): its registered address or key differs. Fix the gateway's AMP registration; sending unsigned meanwhile`);
+  if (response.status === 403 && !warnedRefused) {
+    const answer = (await response.clone().json().catch(() => null)) as { error?: string } | null;
+    if (answer?.error === 'invalid_signature') {
+      warnedRefused = true;
+      console.warn(`[AMP] AI Maestro refused this gateway's signature (signed as ${signedAs || 'unknown'}): its registered address or key differs. Fix the gateway's AMP registration; nothing is sent unsigned`);
+    }
   }
-  delete body.signature;
-  return fetchImpl(url, { ...init, body: JSON.stringify(body) });
+  return response;
 }
