@@ -186,7 +186,7 @@ describe('IMAP mail through the shared delivery', () => {
   it('a mail whose body timed out says so, not "too large", and context.email.bodyTimedOut is set', async () => {
     await deliverInbound(imapMail({ headersOnly: true, bodyTimedOut: true, textBody: null }), target, deps());
     const p = last().payload;
-    assert.match(p.message, /could not be read in time on several polls: only its headers were read/);
+    assert.match(p.message, /could not be read on several polls: only its headers were read/);
     assert.doesNotMatch(p.message, /too large/);
     assert.strictEqual(p.context.email.bodyTimedOut, true);
   });

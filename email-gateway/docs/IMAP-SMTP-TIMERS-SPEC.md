@@ -168,8 +168,8 @@ Fields that are unknown are omitted, as `signRoute` already does.
     `max_send_retries`; with the defaults the headers-only delivery comes first). After
     `max_body_timeouts` (default 3) such reads the mail is delivered with
     its headers only and marked (`context.email.bodyTimedOut`, a line in the message: open it in the mailbox), the
-    cursor moves on, and the postmaster digest counts it. It is never dead-lettered for this and stays in the
-    mailbox. Held mail is handled the same way, so a stalled held mail never blocks the groups.
+    cursor moves on, and the postmaster digest counts it. Every group and the held replay of that mail see the same
+    count. A stall is never dead-lettered; the mail stays in the mailbox. Held mail is handled the same way, so a stalled held mail never blocks the groups.
   - **At-least-once delivery.** The state is saved after every mail and after every agent of a mail. A mail is never
     lost by a crash. A crash after AI Maestro took a mail and before that save sends it again at the next start, so
     an agent can, rarely, get the same mail twice. The gateway does not rely on AI Maestro to remove the repeat
@@ -427,7 +427,7 @@ On the gateway's data disk, `STATE_DIR` (default `./data`, the same key the Lark
 
 | File | Contents |
 |---|---|
-| `imap-state.json` | per mailbox, folder and group: `uidValidity`, `lastUid`, `retries`, `cursorMovedAt`; delivery keys `(Message-ID, agent) → time`; held records; spoofed records; dead letters |
+| `imap-state.json` | per mailbox, folder and group: `uidValidity`, `lastUid`, `retries`, `cursorMovedAt`; delivery keys `(Message-ID, agent) → time`; held records; spoofed records; dead letters; `bodyTimeouts` (body reads that did not finish, per folder, UIDVALIDITY and UID; kept while a cursor of the folder is below the UID or a held record points at it, then pruned) |
 | `timers.json` | pending acks; last digest and report dates; open alarms; dead letters and UIDVALIDITYs already alarmed; messages waiting for AI Maestro; last heartbeat result (the last successful poll per group is in `imap-state.json`) |
 | `sent-ledger.jsonl` | one line per send: time, alias, recipient domain, transport, status, AMP message id. Kept 35 days |
 | `outbound-retry/` | transient SMTP failures waiting for a retry |

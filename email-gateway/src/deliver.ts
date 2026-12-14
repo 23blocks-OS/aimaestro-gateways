@@ -122,7 +122,7 @@ export function buildRouteRequest(
   const fromName = sanitized.fromName;
   const external = sanitized.trust.level !== 'operator';
   let message = `New email from ${fromName || ''} <${email.from}>\nTo: ${email.alias}\nSubject: ${sanitized.subject}`;
-  if (email.bodyTimedOut) message += '\n[The message body could not be read in time on several polls: only its headers were read. Open it in the mailbox to read the rest.]';
+  if (email.bodyTimedOut) message += '\n[The message body could not be read on several polls: only its headers were read. Open it in the mailbox to read the rest.]';
   else if (email.headersOnly) message += '\n[Message too large: only its headers were read. Open it in the mailbox to read the rest.]';
   if (ctx.cutToFit) message += '\n[Body cut to fit the AI Maestro message size limit. Open the mail in the mailbox to read the rest.]';
   if (dropped.length > 0) message += `\n[${dropped.length} attachment(s) not saved: over the size or count limit]`;

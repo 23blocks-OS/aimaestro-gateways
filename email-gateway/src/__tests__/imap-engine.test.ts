@@ -534,11 +534,14 @@ describe('IMAP engine: a stalled body read', () => {
     const h = await afterFirstRun(acmeRouting({ limits: { max_body_timeouts: 2 } }));
     h.client.folders.INBOX.messages.push(m(1));
     const real = h.client.download.bind(h.client);
-    // The process dies inside the read: the poll never returns, only the saved state is left
-    h.client.download = () => new Promise(() => {});
+    // The process dies inside the read: the poll never returns, only the saved state is left. Each abandoned poll
+    // stays parked in its read for good (never let go), so it cannot deliver later
     for (let i = 0; i < 2; i++) {
+      let reached!: () => void;
+      const inRead = new Promise<void>((r) => { reached = r; });
+      h.client.download = () => { reached(); return new Promise(() => {}); };
       void h.poll();
-      await new Promise((r) => setTimeout(r, 50));
+      await inRead;
       h.restart();
     }
     h.client.download = real;
@@ -561,6 +564,27 @@ describe('IMAP engine: a stalled body read', () => {
     assert.strictEqual(h.deliveries[1].email.bodyTimedOut, undefined, 'the next mail read whole');
     assert.deepStrictEqual(h.st.deadLetters, []);
     assert.deepStrictEqual(h.st.bodyTimeouts, {});
+  });
+
+  it('the count is kept until every reader passed the mail, then pruned', async () => {
+    const { Readable } = await import('node:stream');
+    const h = await afterFirstRun(acmeRouting({ limits: { max_body_timeouts: 1 } }));
+    // One mail for two groups (sales and support): both must see the count reached by the first
+    h.client.folders.INBOX.messages.push(m(1, { to: 'sales@acme.example', cc: 'support@acme.example' }));
+    const real = h.client.download.bind(h.client);
+    h.client.download = async (uid, max) => uid === 1 ? new Readable({ read() {} }) : real(uid, max);
+    await assert.rejects(h.poll(undefined, { bodyTimeoutMs: 50 }));
+    await h.poll(undefined, { bodyTimeoutMs: 50 });
+    assert.strictEqual(h.deliveries.length, 2, JSON.stringify(h.to()));
+    assert.ok(h.deliveries.every((d) => d.email.bodyTimedOut === true));
+    assert.deepStrictEqual(h.st.bodyTimeouts, {}, 'pruned once every cursor passed it');
+    // A count from an old numbering, or for a mail every cursor passed, is pruned; one still ahead of a cursor stays
+    h.st.bodyTimeouts['INBOX|1|1'] = 1;
+    h.st.bodyTimeouts['INBOX|7|1'] = 1;
+    h.st.bodyTimeouts['INBOX|7|999'] = 1;
+    h.client.download = real;
+    await h.poll();
+    assert.deepStrictEqual(Object.keys(h.st.bodyTimeouts), ['INBOX|7|999']);
   });
 
   it('held mail whose body stalls every poll goes out headers only and never blocks the groups', async () => {

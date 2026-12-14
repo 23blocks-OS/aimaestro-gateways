@@ -12,8 +12,10 @@ gateway versions they changed.
   so a stall, a dropped connection, a body that cannot be parsed or a process that went down during the read all
   count. After `max_body_timeouts`
   (per mailbox, default 3) the mail is delivered with its headers only, marked (`context.email.bodyTimedOut` and a
-  line in the message: open it in the mailbox), and the cursor moves on. Held mail too. It is never dead-lettered for
-  this and stays in the mailbox. The postmaster digest counts these ("headers only after body timeouts").
+  line in the message: open it in the mailbox), and the cursor moves on. Held mail too, and every group of the mail
+  sees the same count (pruned once every cursor passed it). A stall is never dead-lettered; a body that cannot be
+  parsed also counts against `max_send_retries`, so with `max_send_retries` at or below `max_body_timeouts` it is
+  dead-lettered first (alarmed, still in the mailbox). The postmaster digest counts these ("headers only after body timeouts").
 
 ## 2026-12-14 (email: timers, alarms and the memory ceiling)
 
