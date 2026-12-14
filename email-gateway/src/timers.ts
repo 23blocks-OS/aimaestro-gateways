@@ -60,6 +60,10 @@ export interface PendingAck {
 
 interface QueuedNotice extends Notice { createdAt: number; kind: string }
 
+/** One dead-letter alarm per mailbox per hour; it lists at most this many mails, and counts the rest */
+const DEAD_LETTER_ALARM_EVERY_MS = 60 * 60 * 1000;
+const DEAD_LETTER_ALARM_LINES = 10;
+
 interface OpenAlarm { kind: string; mailbox?: string; detail: string; openedAt: number }
 
 export interface TimersState {
@@ -74,6 +78,8 @@ export interface TimersState {
   alarms: Record<string, OpenAlarm>;
   /** Per mailbox: the dead-letter records already alarmed */
   deadLettersSeen: Record<string, string[]>;
+  /** Per mailbox: when the last dead-letter alarm went out, and the dead letters waiting for the next one */
+  deadLetterAlarm?: Record<string, { lastAt: number; waiting: string[]; more: number }>;
   /** Per mailbox, host, cursor and folder: the UIDVALIDITY last seen */
   uidValidity: Record<string, number>;
   outbox: QueuedNotice[];
@@ -83,7 +89,7 @@ export interface TimersState {
 function emptyState(): TimersState {
   return {
     version: 1, pendingAcks: [], counters: {}, lastDigestDate: null, lastReportDate: null, lastPruneDate: null,
-    alarms: {}, deadLettersSeen: {}, uidValidity: {}, outbox: [], heartbeat: null,
+    alarms: {}, deadLettersSeen: {}, deadLetterAlarm: {}, uidValidity: {}, outbox: [], heartbeat: null,
   };
 }
 
@@ -111,7 +117,7 @@ class TimersStore {
         const raw = JSON.parse(fs.readFileSync(candidate, 'utf8'));
         if (!isObj(raw) || raw.version !== 1) throw new Error('not a version 1 timers state');
         for (const k of ['pendingAcks', 'outbox'] as const) if (raw[k] !== undefined && !Array.isArray(raw[k])) throw new Error(`${k} is not a list`);
-        for (const k of ['counters', 'alarms', 'deadLettersSeen', 'uidValidity'] as const) if (raw[k] !== undefined && !isObj(raw[k])) throw new Error(`${k} is not an object`);
+        for (const k of ['counters', 'alarms', 'deadLettersSeen', 'deadLetterAlarm', 'uidValidity'] as const) if (raw[k] !== undefined && !isObj(raw[k])) throw new Error(`${k} is not an object`);
         this.state = { ...emptyState(), ...raw };
         this.mainGood = isMain;
         if (!isMain) log(`[TIMERS] ${file} is unreadable; using its .bak`);
@@ -558,15 +564,33 @@ export class Timers {
       // A mailbox whose state shows up for the first time (IMAP was off, a state error, a new mailbox): its existing
       // dead letters are the baseline, not new events
       const baseline = this.store.fresh || !(name in st.deadLettersSeen);
-      const seen = new Set(st.deadLettersSeen[name] ?? []);
+      const seenRaw = st.deadLettersSeen[name];
+      const seen = new Set(Array.isArray(seenRaw) ? seenRaw.filter((x) => typeof x === 'string') : []);
       const keys: string[] = [];
+      // At most one dead-letter alarm per mailbox per hour: a run of failing mail is one message with a count, never
+      // one per mail (an outage dead-letters many at once)
+      const dlas = (st.deadLetterAlarm = isObj(st.deadLetterAlarm) ? st.deadLetterAlarm : {});
+      // A wrong-shaped entry (the file is ours, but a bad one must never stop the timers) starts over
+      const prev = dlas[name] as any;
+      const dla = dlas[name] = isObj(prev) && Number.isFinite(prev.lastAt) && Array.isArray(prev.waiting) && Number.isFinite(prev.more)
+        ? { lastAt: prev.lastAt, waiting: prev.waiting.filter((x: unknown) => typeof x === 'string').slice(0, DEAD_LETTER_ALARM_LINES), more: prev.more }
+        : { lastAt: 0, waiting: [], more: 0 };
       for (const dl of m.st.deadLetters) {
         const k = `${dl.folder}|${dl.uid}|${dl.at}`;
         keys.push(k);
         if (seen.has(k) || baseline) continue;
-        this.alarm('event', 'dead-letter', name, `folder ${dl.folder}, group ${dl.group ?? '-'}, UID ${dl.uid}, Message-ID hash ${dl.messageIdHash}: ${dl.reason}`, now);
+        const line = `folder ${dl.folder}, group ${dl.group ?? '-'}, UID ${dl.uid}, Message-ID hash ${dl.messageIdHash}: ${dl.reason}`;
+        this.log(`[DEAD-LETTER] ${name}: ${line}`);
+        if (dla.waiting.length < DEAD_LETTER_ALARM_LINES) dla.waiting.push(line); else dla.more++;
       }
       st.deadLettersSeen[name] = keys;
+      // A clock set back past the last alarm does not hold alarms until it catches up
+      if (dla.waiting.length > 0 && (now.getTime() < dla.lastAt || now.getTime() - dla.lastAt >= DEAD_LETTER_ALARM_EVERY_MS)) {
+        const total = dla.waiting.length + dla.more;
+        this.alarm('event', 'dead-letter', name, total === 1 ? dla.waiting[0]
+          : `${total} dead letters: ${dla.waiting.join('; ')}${dla.more ? `; and ${dla.more} more (in the log and the digest)` : ''}`, now);
+        dlas[name] = { lastAt: now.getTime(), waiting: [], more: 0 };
+      }
       for (const [ck, c] of Object.entries(m.st.cursors)) {
         if (c.uidValidity === null) continue;
         const k = `${name}|${m.st.host ?? ''}|${ck}|${c.folder ?? ''}`;

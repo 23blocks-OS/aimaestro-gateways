@@ -3,6 +3,17 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (one dead-letter alarm per mailbox per hour, with a count)
+
+### email-gateway 0.2.16
+
+- Dead-letter alarms are rate limited: at most one per mailbox per hour, listing up to 10 mails and counting the rest
+  (the others wait for the next alarm; each one is a `[DEAD-LETTER]` log line and counted in the digest). Before, an
+  outage that dead-lettered many mails at once sent one high-priority alarm per mail to every escalation agent.
+  A wrong-shaped saved entry starts over, and a clock set back does not hold the alarm.
+- Known: `uidvalidity-changed`, `held-full` and open/recovered conditions have no rate limit of their own; they are
+  bounded by the outbox (500 messages, 24 hours).
+
 ## 2026-12-14 (the Mandrill path under the same rules)
 
 ### email-gateway 0.2.15

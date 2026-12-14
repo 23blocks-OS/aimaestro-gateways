@@ -441,7 +441,7 @@ On the gateway's data disk, `STATE_DIR` (default `./data`, the same key the Lark
 | File | Contents |
 |---|---|
 | `imap-state.json` | per mailbox, folder and group: `uidValidity`, `lastUid`, `retries`, `cursorMovedAt`; delivery keys `(Message-ID, agent) → time`; held records; spoofed records; dead letters; `bodyTimeouts` (body reads that did not finish, per folder, UIDVALIDITY and UID; kept while a cursor of the folder is below the UID or a held record points at it, then pruned) |
-| `timers.json` | pending acks; last digest and report dates; open alarms; dead letters and UIDVALIDITYs already alarmed; messages waiting for AI Maestro; last heartbeat result (the last successful poll per group is in `imap-state.json`) |
+| `timers.json` | pending acks; last digest and report dates; open alarms; dead letters and UIDVALIDITYs already alarmed; dead letters waiting for the next hourly alarm; messages waiting for AI Maestro; last heartbeat result (the last successful poll per group is in `imap-state.json`) |
 | `sent-ledger.jsonl` | one line per send: time, alias, recipient domain, transport, status, AMP message id. Kept 35 days |
 | `outbound-retry/` | transient SMTP failures waiting for a retry |
 | `outbound-processed.json` | `OUTBOUND_SOURCE=amp-pending`: AMP message id → `started` or `done` and time, so a request the queue hands out again is not sent twice; kept 7 days, with a `.bak` |
@@ -840,7 +840,7 @@ path that works when AI Maestro is down.
 |---|---|
 | Polling failed | a group's last successful poll is older than `poll_stale_after` of its own ticks (counting only ticks inside its window), or a mailbox is in login backoff |
 | Cursor stuck | a group has mail waiting (`pendingUids > 0`) and its cursor has not moved for `cursor_stuck_after` of its ticks |
-| Dead letter | a mail was dead-lettered (one alarm per mail, with mailbox, folder, group, UID, reason) |
+| Dead letter | mail was dead-lettered: at most one alarm per mailbox per hour, listing up to 10 mails (folder, group, UID, Message-ID hash, reason) and counting the rest; each one is also a `[DEAD-LETTER]` log line and counted in the digest |
 | Held mail dropped | the held list of an agent is full (3.4.1) |
 | Outbound stalled | rule 6 of "healthy" fails |
 | UIDVALIDITY changed | 3.2 |
