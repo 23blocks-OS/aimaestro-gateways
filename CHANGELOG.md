@@ -3,6 +3,14 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (mail dependencies pinned)
+
+### email-gateway 0.2.17
+
+- `nodemailer` and `smtp-server` are pinned to exact versions (10.6.7 and 3.21.12, the versions the lock file already
+  held). The 0.2.14 entry said the mail dependencies were pinned, but only `imapflow`, `mailparser` and `tldts` were;
+  these two were still ranges (security review gate, point 15).
+
 ## 2026-12-14 (one dead-letter alarm per mailbox per hour, with a count)
 
 ### email-gateway 0.2.16
