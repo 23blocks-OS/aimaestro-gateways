@@ -3,6 +3,33 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: SMTP send-as outbound)
+
+### email-gateway 0.1.11
+
+- SMTP as a second outbound transport beside Mandrill (spec `email-gateway/docs/IMAP-SMTP-TIMERS-SPEC.md` 3.7),
+  behind `MAIL_SMTP_MODE=off|shadow|live` (default `off`). A `from` listed in `imap.outbound.send_as` in
+  `routing.yaml` is sent through that mailbox's `smtp` host with `From:` set to the alias, in `live` mode only while
+  the alias is in the mailbox's `live_aliases`. The login is the mailbox's `credential` key under `mailboxes:` in the
+  credentials file.
+- **Breaking for Mandrill users:** send-as check for both transports. A send-as alias only for the agents in its
+  `agents`; any other `from` only when it routes to the requesting agent (email index, then `routes`, keys matched
+  case-insensitively). A `from` covered only by a tenant default, or not routed at all, is now refused with
+  `[EMAIL-FAILED]`. Before, `from` was not checked.
+- Every request is checked before either transport: no line break or control character in a header field,
+  plain addresses, at most 50 recipients, at most 20 attachments of 20 MB, 20 MB in all. Without Mandrill configured,
+  a `from` that is not a send-as alias is refused.
+- SMTP 4xx, timeouts and lost connections are retried after 1, 5 and 15 minutes with the same `Message-ID` (made
+  from the AMP message id, so a resend after a crash keeps it too); 5xx, a refused login and TLS or certificate errors
+  fail at once. A recipient the server refuses while it takes the others is named in `[EMAIL-SENT]` (status
+  `partial`), not retried.
+- A Mandrill send that throws, and an incomplete request, now answer `[EMAIL-FAILED]`; before, the request was
+  deleted without an answer.
+- Outbound log lines and the activity log carry the alias and the recipient domain, no longer the subject or the
+  full address. New `{STATE_DIR}/sent-ledger.jsonl`, one line per send.
+- New dependency `nodemailer`; tests use `smtp-server` as a fake SMTP server with TLS (no network).
+- `npm run test:guards` (`scripts/guard-mutations.mjs`, spec 5.3) removes each guard in a copy of `src/` and fails
+  if its test still passes; CI runs it after the tests.
 ## 2026-12-14 (email: one mail config schema, one inbound shape)
 
 ### email-gateway 0.1.10

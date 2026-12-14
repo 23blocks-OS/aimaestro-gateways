@@ -56,3 +56,6 @@ jobs:
 
       - name: Test
         run: npm test --if-present
+
+      - name: Guard mutations (each guard's test must fail without the guard)
+        run: npm run test:guards --if-present

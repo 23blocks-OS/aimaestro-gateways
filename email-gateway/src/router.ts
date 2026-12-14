@@ -46,7 +46,7 @@ function buildAddress(agentName: string, tenant: string): string {
 /**
  * Fetch the email index from AI Maestro, with caching.
  */
-async function fetchEmailIndex(config: GatewayConfig): Promise<EmailIndex> {
+export async function fetchEmailIndex(config: GatewayConfig): Promise<EmailIndex> {
   const now = Date.now();
   if (cachedIndex && (now - cacheTimestamp) < CACHE_TTL_MS) {
     return cachedIndex;

@@ -103,8 +103,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
   }
 
   // Load credentials
-  const credentialsPath = process.env.CREDENTIALS_FILE
-    || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
+  const credentialsPath = getCredentialsFilePath();
   const credentials = loadYamlFile(credentialsPath);
 
   // Load routing: one schema (mail-config.ts); a file-scope error refuses to start
@@ -173,6 +172,10 @@ export async function loadConfig(): Promise<GatewayConfig> {
   }
 
   return config;
+}
+
+export function getCredentialsFilePath(): string {
+  return process.env.CREDENTIALS_FILE || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
 }
 
 export function getRoutingFilePath(): string {
