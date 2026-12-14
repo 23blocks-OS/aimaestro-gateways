@@ -47,6 +47,9 @@ security, attachment storage, signed `POST /api/v1/route`). Spec: `docs/IMAP-SMT
   cursor): cursor to the newest UID, nothing old announced. UIDVALIDITY changed: logged, cursor to the newest UID, no
   replay. A failed delivery stops the group's batch and is retried next poll; after `max_send_retries` (default 5)
   the mail is dead-lettered (log line with the UID and a hash of the Message-ID) and the cursor moves on.
+  A body read that stalls or drops the connection is a network backoff, not a failed delivery; after
+  `max_body_timeouts` (default 3) body reads of one mail that did not finish (a stall, a dropped connection, a
+  process that went down) it is delivered with headers only, marked `bodyTimedOut`.
 - **Dedupe**: `(Message-ID, agent)` kept 30 days, at most 5,000 per mailbox; a mail without a Message-ID uses
   `uid-<mailbox>-<folder>-<uidValidity>-<uid>`.
 - **State**: `STATE_DIR/imap-state.json` (mode 0600, written temp + fsync + rename, previous version kept as
@@ -401,7 +404,8 @@ imap:                                    # read by the IMAP transport (MAIL_IMAP
         bounce: [acme-ops]               # report's headers: mailbox, folder, UID, alias, reporting domain,
         complaint: [acme-ops, acme-counsel]  # failed recipient domains; never the report itself)
       # optional caps: max_fetch_bytes (25 MB), max_header_bytes (256 KB), max_attachment_bytes (25 MB),
-      # max_attachments (50), max_body_chars (1,000,000), max_send_retries (5), max_spoofed_records (5,000)
+      # max_attachments (50), max_body_chars (1,000,000), max_send_retries (5), max_body_timeouts (3),
+      # max_spoofed_records (5,000)
       groups:
         urgent: { schedule: fast-24x7, aliases: [support@acme.example] }
         sales:  { schedule: fast-business, aliases: [sales@acme.example, quotes@acme.example] }

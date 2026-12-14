@@ -62,6 +62,8 @@ export interface MailboxState {
   liveRefused: string[];
   /** urgent_rules: per alias and rule, the mails made urgent in the last hour (mail key, time) */
   urgentHits: Record<string, Array<{ key: string; at: number; urgent?: false }>>;
+  /** "<folder>|<uidvalidity>|<uid>" -> polls whose body read stalled the connection (max_body_timeouts) */
+  bodyTimeouts: Record<string, number>;
   /** lastOkAt: the last successful login (spec 3.13 healthy rule 2) */
   login: { failures: number; pausedUntil: string | null; lastOkAt?: string | null };
 }
@@ -85,7 +87,7 @@ export function emptyCursor(): CursorState {
 }
 
 export function emptyMailbox(): MailboxState {
-  return { host: null, cursors: {}, delivered: {}, held: [], spoofed: [], deadLetters: [], counters: {}, liveAccepted: [], liveRefused: [], urgentHits: {}, login: { failures: 0, pausedUntil: null } };
+  return { host: null, cursors: {}, delivered: {}, held: [], spoofed: [], deadLetters: [], counters: {}, liveAccepted: [], liveRefused: [], urgentHits: {}, bodyTimeouts: {}, login: { failures: 0, pausedUntil: null } };
 }
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);

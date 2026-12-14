@@ -57,6 +57,8 @@ export interface InboundEmail {
   spamFolder?: boolean;
   /** IMAP: the message was over max_fetch_bytes; only its headers were read */
   headersOnly?: boolean;
+  /** IMAP: the body stalled the connection on max_body_timeouts polls; only its headers were read */
+  bodyTimedOut?: boolean;
   /** A body or the message was cut by a cap (context.email.truncated) */
   truncated?: boolean;
   /** The agent gets this mail as a copy (context.email.copy) */

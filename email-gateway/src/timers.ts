@@ -304,10 +304,11 @@ export function buildDigest(nowMs: number, input: HealthInput, t: TimersState, l
     const totals = {
       deadLetters: c['dead-letter'] ?? 0, deliveryRetries: c['delivery-retry'] ?? 0, uidValidityChanges: c['uidvalidity-changed'] ?? 0,
       loginFailures: c['login-failed'] ?? 0, liveAliasRefused: c['live-alias-refused'] ?? 0, heldGone: c['held-gone'] ?? 0,
+      bodyTimedOut: c['body-timeout-headers-only'] ?? 0,
     };
     lines.push(
       `  Dead letters ${totals.deadLetters}, delivery retries ${totals.deliveryRetries}, UIDVALIDITY changes ${totals.uidValidityChanges}, ` +
-        `login failures ${totals.loginFailures}, live_aliases refused ${totals.liveAliasRefused}`,
+        `login failures ${totals.loginFailures}, live_aliases refused ${totals.liveAliasRefused}, headers only after body timeouts ${totals.bodyTimedOut}`,
       `  Held (new / open / not recorded): ${heldAgents.length ? heldAgents.map((a) => `${a} ${held.get(a) ?? 0}/${heldOpen.get(a) ?? 0}/${heldDropped.get(a) ?? 0}`).join(', ') : 'none'}` +
         `${totals.heldGone ? `; gone while held ${totals.heldGone}` : ''}`,
       `  Sender domains: ${fmt(top(senders, 20))}`,

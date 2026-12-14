@@ -3,6 +3,17 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: a body that never finishes reading)
+
+### email-gateway 0.2.5
+
+- A mail whose body read never finishes no longer holds its group. Each body read is counted against that mail
+  (folder, UIDVALIDITY, UID; `bodyTimeouts` in the IMAP state) and saved before it starts, and cleared when it ends,
+  so a stall, a dropped connection or a process that went down during the read all count. After `max_body_timeouts`
+  (per mailbox, default 3) the mail is delivered with its headers only, marked (`context.email.bodyTimedOut` and a
+  line in the message: open it in the mailbox), and the cursor moves on. Held mail too. It is never dead-lettered for
+  this and stays in the mailbox. The postmaster digest counts these ("headers only after body timeouts").
+
 ## 2026-12-14 (email: timers, alarms and the memory ceiling)
 
 ### email-gateway 0.2.4
