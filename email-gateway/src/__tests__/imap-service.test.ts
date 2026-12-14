@@ -2,7 +2,7 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ImapService, LOGIN_PAUSE_MS } from '../imap-service.js';
+import { ImapService, LOGIN_PAUSE_MS, configPath } from '../imap-service.js';
 import { ImapFlowMailbox } from '../imap-client.js';
 import { fakeImap, rawMail, TEST_CA } from './fake-imap.js';
 import { FakeMailbox, acmeRouting, AR_PASS } from './imap-fakes.js';
@@ -96,7 +96,7 @@ describe('IMAP service: schedules, state and backoff', () => {
     const { svc, logs } = service(cfg, box, { now: new Date() });
     await svc.tick();
     assert.strictEqual(box.connects, 0);
-    assert.match(svc.health().error!, /IMAP stays stopped/);
+    assert.strictEqual(svc.health().error, 'state-error');
     assert.match(logs.join('\n'), /\[IMAP\] STOPPED/);
     assert.strictEqual(fs.readFileSync(path.join(cfg.stateDir, 'imap-state.json'), 'utf8'), 'garbage');
   });
@@ -179,7 +179,9 @@ describe('IMAP service: schedules, state and backoff', () => {
     await svc.tick();
     assert.deepStrictEqual(delivered.sort(), ['acme-finance<-1', 'acme-sales<-1']);
     assert.deepStrictEqual([...new Set(used)].sort(), ['acme-billing:billing@acme.example', 'acme-desk:desk@acme.example']);
-    assert.match(svc.health().mailboxes['acme-broken'].error!, /host is required/);
+    assert.strictEqual(svc.health().mailboxes['acme-broken'].error, 'config-error at imap.mailboxes.acme-broken.host');
+    // never an alias or a value in /health (it has no token)
+    assert.strictEqual(configPath('imap.mailboxes.acme-desk: alias support@acme.example is in two groups'), 'imap.mailboxes.acme-desk');
   });
 });
 
@@ -228,6 +230,30 @@ describe('IMAP service with the real client against a fake IMAP server (TLS, loo
     assert.ok(fs.readFileSync(ctx.email.attachments[0].path).equals(Buffer.alloc(150_000, 3)));
     // Staging cleaned up
     assert.deepStrictEqual(fs.readdirSync(path.join(cfg.stateDir, 'tmp')), []);
+  });
+
+  it('the real client caps the header block: an oversized one is dead-lettered by UID, nothing delivered', async () => {
+    const srv = await fakeImap({ folders: { INBOX: { uidValidity: 7, messages: [] } } });
+    servers.push(srv);
+    const routing = acmeRouting({ limits: { max_header_bytes: 600 } });
+    routing.imap.mailboxes['acme-desk'].host = 'localhost';
+    routing.imap.mailboxes['acme-desk'].port = srv.port;
+    const cfg = testConfig(routing, { mailboxCredentials: CREDS });
+    const clock = { now: new Date('2026-12-14T15:00:00Z') };
+    const delivered: number[] = [];
+    const svc = new ImapService({
+      config: cfg, securityConfig: () => ({ operatorEmails: [] }),
+      makeClient: (mb, c) => new ImapFlowMailbox({ host: mb.host, port: mb.port, username: c.username, password: c.password }, { ca: TEST_CA }),
+      deliver: async (email) => { delivered.push(email.uid!); },
+      now: () => clock.now, log: () => {},
+    });
+    await svc.tick();
+    srv.folders.INBOX.messages.push(m(1, { extra: [`X-Big: ${'y'.repeat(2000)}`] }), m(2));
+    clock.now = new Date('2026-12-14T15:05:00Z');
+    await svc.tick();
+    assert.deepStrictEqual(delivered, [2]);
+    const st = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'imap-state.json'), 'utf8')).mailboxes['acme-desk'];
+    assert.match(st.deadLetters[0].reason, /header block over 600 bytes/);
   });
 
   it('the server certificate is checked: an unknown CA refuses to connect', async () => {

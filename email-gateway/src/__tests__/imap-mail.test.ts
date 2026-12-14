@@ -133,3 +133,28 @@ describe('count cap', () => {
     assert.strictEqual(fs.readdirSync(d2).length, 1);
   });
 });
+
+describe('body reading: failures', () => {
+  it('a staging folder that cannot be written rejects readBody (the mail is retried); the process does not crash', { skip: process.getuid?.() === 0 }, async () => {
+    const dir = tmpDir();
+    fs.chmodSync(dir, 0o500);
+    try {
+      await assert.rejects(readBody(Readable.from([rawMail({ attachment: { name: 'a.bin', content: Buffer.alloc(100) } })]), dir, DEFAULT_LIMITS), /EACCES|permission/i);
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+  });
+
+  it('a source that fails mid-attachment rejects, and every attachment stream is closed (no hang, no open file)', async () => {
+    const dir = tmpDir();
+    const raw = rawMail({ attachment: { name: 'a.bin', content: Buffer.alloc(200_000, 1) } });
+    async function* broken() {
+      yield raw.subarray(0, 100_000);
+      await new Promise((r) => setTimeout(r, 10));
+      throw new Error('connection reset');
+    }
+    const started = Date.now();
+    await assert.rejects(readBody(Readable.from(broken()), dir, DEFAULT_LIMITS), /connection reset/);
+    assert.ok(Date.now() - started < 5000);
+  });
+});

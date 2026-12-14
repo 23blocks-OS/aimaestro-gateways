@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
-import { resolveAgents, senderMatches } from '../router.js';
+import { resolveAgents, resolveImapAgents, senderMatches } from '../router.js';
 import { fakeMaestro, testConfig } from './helpers.js';
 
 // One fake AI Maestro for the file: the router caches the email index for a minute.
@@ -87,5 +87,29 @@ describe('senderMatches', () => {
     assert.strictEqual(senderMatches('a@y.x.example', '@x.example'), false);
     assert.strictEqual(senderMatches('a@b@x.example', '@x.example'), false);
     assert.strictEqual(senderMatches('', '@x.example'), false);
+  });
+});
+
+describe('resolveImapAgents (spec 3.4 step 2: the route is the authority on the IMAP path)', () => {
+  it('a route wins over the email index', async () => {
+    // dev@ and security@ are also in the index (acme-indexed): the route decides
+    assert.deepStrictEqual(names(await resolveImapAgents('dev@acme.example', 'a@b.example', 'acme', cfg(), true)), ['acme-dev']);
+    assert.deepStrictEqual(names(await resolveImapAgents('security@acme.example', 'a@b.example', 'acme', cfg(), true)), ['acme-security', 'acme-counsel']);
+  });
+  it('no route: the index; not in the index: the tenant default', async () => {
+    assert.deepStrictEqual(names(await resolveImapAgents('hello@acme.example', 'a@b.example', 'acme', cfg(), true)), ['acme-hello']);
+    assert.deepStrictEqual(names(await resolveImapAgents('nobody@acme.example', 'a@b.example', 'acme', cfg(), true)), ['acme-desk']);
+  });
+  it('no route and the index cannot be reached: throws (retried), never the tenant default', async () => {
+    const down = testConfig(routing, { amp: { ...testConfig({}).amp, maestroUrl: 'http://127.0.0.1:1' } });
+    await assert.rejects(resolveImapAgents('hello@acme.example', 'a@b.example', 'acme', down, true));
+    // a route needs no index
+    assert.deepStrictEqual(names(await resolveImapAgents('sales@acme.example', 'a@b.example', 'acme', down, true)), ['acme-sales']);
+  });
+  it('sender rules only for an authenticated sender; copies marked', async () => {
+    assert.deepStrictEqual(names(await resolveImapAgents('dev@acme.example', 'noreply@ci.example', 'acme', cfg(), true)), ['acme-ci']);
+    const r = await resolveImapAgents('dev@acme.example', 'noreply@ci.example', 'acme', cfg(), false);
+    assert.deepStrictEqual([names(r), r[0].fromRuleSkipped], [['acme-dev'], true]);
+    assert.deepStrictEqual((await resolveImapAgents('security@acme.example', 'a@b.example', 'acme', cfg(), true)).map((x) => x.copy), [undefined, true]);
   });
 });

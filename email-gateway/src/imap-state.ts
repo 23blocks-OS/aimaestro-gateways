@@ -53,6 +53,9 @@ export interface MailboxState {
   deadLetters: DeadLetter[];
   /** "YYYY-MM-DD" -> counter name -> n (for the postmaster digest) */
   counters: Record<string, Record<string, number>>;
+  /** live_aliases entries (folder|alias|from_uid) taken, and refused because their cursor had passed from_uid */
+  liveAccepted: string[];
+  liveRefused: string[];
   login: { failures: number; pausedUntil: string | null };
 }
 
@@ -73,7 +76,7 @@ export function emptyCursor(): CursorState {
 }
 
 export function emptyMailbox(): MailboxState {
-  return { host: null, cursors: {}, delivered: {}, held: [], spoofed: [], deadLetters: [], counters: {}, login: { failures: 0, pausedUntil: null } };
+  return { host: null, cursors: {}, delivered: {}, held: [], spoofed: [], deadLetters: [], counters: {}, liveAccepted: [], liveRefused: [], login: { failures: 0, pausedUntil: null } };
 }
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);

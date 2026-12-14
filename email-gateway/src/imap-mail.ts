@@ -125,6 +125,9 @@ export async function readBody(source: Readable, stageDir: string | null, limits
   const parser = new MailParser({ skipHtmlToText: true, skipTextToHtml: true, skipImageLinks: true });
   const body: Body = { textBody: null, htmlBody: null, attachments: [] };
   const writes: Promise<void>[] = [];
+  /** Open attachment streams: closed if the source fails, so no file descriptor or promise is left behind */
+  const open = new Set<{ content: Readable; out: fs.WriteStream | null }>();
+  let writeError: Error | null = null;
 
   parser.on('data', (data: any) => {
     if (data.type === 'text') {
@@ -140,18 +143,28 @@ export async function readBody(source: Readable, stageDir: string | null, limits
     if (body.attachments.length > limits.maxAttachments) att.dropped = 'too-many';
     const file = stageDir && !att.dropped ? path.join(stageDir, `${body.attachments.length}`) : null;
     const out = file ? fs.createWriteStream(file, { mode: 0o600 }) : null;
+    // A full disk or a denied write must not crash the process: record it, keep reading (the parser waits for us)
+    let failed: Error | null = null;
+    out?.on('error', (err) => { failed = err; writeError ??= err; });
+    const entry = { content, out };
+    open.add(entry);
     writes.push((async () => {
       try {
         for await (const chunk of content) {
           att.size += (chunk as Buffer).length;
           if (att.size > limits.maxAttachmentBytes && !att.dropped) att.dropped = 'too-large';
-          if (out && !att.dropped && !out.write(chunk)) await once(out, 'drain');
+          if (out && !att.dropped && !failed && !out.write(chunk)) {
+            await Promise.race([once(out, 'drain'), once(out, 'close')]).catch(() => {});
+          }
         }
+      } catch {
+        // the source failed: readBody rejects through `done`
       } finally {
+        open.delete(entry);
         if (out) {
-          out.end();
-          await once(out, 'close').catch(() => {});
-          if (att.dropped) await fs.promises.rm(file!, { force: true });
+          if (!out.destroyed) out.end();
+          if (!out.closed) await once(out, 'close').catch(() => {});
+          if (att.dropped || failed || out.errored) await fs.promises.rm(file!, { force: true });
           else att.stagedPath = file!;
         }
         data.release();
@@ -162,10 +175,18 @@ export async function readBody(source: Readable, stageDir: string | null, limits
   const done = new Promise<void>((resolve, reject) => {
     parser.once('end', resolve);
     parser.once('error', reject);
-    source.once('error', (err) => { parser.destroy(err); reject(err); });
+    source.once('error', (err) => {
+      parser.destroy(err);
+      for (const e of open) { e.content.destroy(err); e.out?.destroy(); }
+      reject(err);
+    });
   });
   source.pipe(parser);
-  await done;
-  await Promise.all(writes);
+  try {
+    await done;
+  } finally {
+    await Promise.all(writes);
+  }
+  if (writeError) throw writeError;
   return body;
 }

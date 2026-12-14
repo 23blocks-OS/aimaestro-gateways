@@ -34,7 +34,9 @@ security, attachment storage, signed `POST /api/v1/route`). Spec: `docs/IMAP-SMT
 - **Modes**: `off` (default), `shadow` (polls, classifies and routes; delivers nothing, saves no attachment, one log
   line per mail and agent, state only under `STATE_DIR/shadow/`), `live`. In `live` an alias is delivered only for
   UIDs inside one of its mailbox's `live_aliases` entries (per folder; `alias: default` for mail that matched no
-  alias); other mail is logged as in shadow and not delivered.
+  alias); other mail is logged as in shadow and not delivered. The gateway does not rescan mail its cursor has
+  passed: a `live_aliases` entry added later whose `from_uid` is not above that cursor is refused with an alarm.
+  To cut an alias over, give a `from_uid` above the gateway's cursor and keep the old reader running until then.
 - **Read-only**: one TLS connection per poll (certificate checked), folders opened with EXAMINE, every fetch is
   `BODY.PEEK`. The gateway never sets a flag, moves, copies or deletes.
 - **Cursors** per folder and group: `{ uidValidity, lastUid, retries }`, saved after every mail. First run (no
@@ -48,21 +50,30 @@ security, attachment storage, signed `POST /api/v1/route`). Spec: `docs/IMAP-SMT
   It never starts fresh on its own. In `live` a mailbox with no state while any of its aliases is live stops with an
   alarm (a lost disk must not become a silent skip of new mail) until it is started once with
   `MAIL_ALLOW_FIRST_RUN=true` or `IMAP_SEED_FILE` gives the cursor.
+- **Routing**: only the mailbox's own aliases (its groups) match, exactly. A `routes` entry is the authority; an
+  alias with no route uses AI Maestro's email index, and if the index cannot be reached the mail is retried (never
+  sent to the tenant default). Mail that matched no alias goes to `default_agent` or the tenant default.
 - **Trust** comes only from the topmost `Authentication-Results` with the mailbox's `authserv_id`, with
   DMARC, or DKIM/SPF aligned by organisational domain. An allowlisted sender that is not authenticated is
   quarantined (not delivered, counted, no subject or address kept). Sender rules (`from_rules`) apply only to an
   authenticated sender.
 - **Hold list** (`imap.hold`): the agent gets nothing; a held record is kept and the cursor moves on. When the agent
-  leaves the list, the held mail is fetched again (by UID, or by Message-ID after a UIDVALIDITY change) and delivered.
+  leaves the list, the held mail is fetched again (by UID, or by exact Message-ID after a UIDVALIDITY change) and
+  delivered in UID order, at most 50 a poll. At most 5,000 held records per agent; past that the mail is not
+  recorded (it stays in the mailbox) and an alarm is logged.
 - **Caps**: a message over `max_fetch_bytes` is delivered with headers only (`truncated`); a header block over
   `max_header_bytes` is dead-lettered; bodies are cut at `max_body_chars`; attachments are streamed to
   `STATE_DIR/tmp/` (emptied at start), at most `max_attachments`, each at most `max_attachment_bytes`.
 - **Logs** carry the mailbox, folder, group, UID, alias, agent, trust class and sender domain; never the subject,
   body or an outside address.
 - **Login**: 3 refusals in a row pause the mailbox for 60 minutes (kept across a restart); network errors back off
-  1, 2, 5, 10 minutes. `/health` has an `imap` object: mode, why a mailbox is stopped, last good poll per cursor.
+  1, 2, 5, 10 minutes. One mail that cannot be read is retried and dead-lettered like a failed delivery; it does
+  not block the mailbox. `/health` has an `imap` object: mode, `state-error` or `config-error at <path>` (never a
+  value or an alias), last good poll per cursor.
+- **Delivery is at least once**: a crash between a delivery and the state save repeats that one delivery.
 - **`IMAP_SEED_FILE`** (optional, JSON `{ "<mailbox>": { "<folder>": { "uidValidity": n, "lastUid": n } } }`): where a
-  new cursor starts when the folder's UIDVALIDITY matches, for a cut-over from another reader of the same mailbox.
+  new cursor starts on the first start (no state) when the folder's UIDVALIDITY matches, for a cut-over from another
+  reader of the same mailbox. A cursor added later never goes back to it.
 - **Library**: `imapflow` (maintained, streams partial fetches, `BODY.PEEK` by default, EXAMINE through
   `readOnly`), `mailparser` (streaming parser) and `tldts` (Public Suffix List). The bridge's `imap` package is
   unmaintained.

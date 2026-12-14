@@ -83,6 +83,15 @@ function mailKey(p: ParsedHeaders | null, mb: string, folder: string, uidValidit
 }
 
 /** What logs and records keep of a Message-ID: the sender wrote it, so only a short hash. */
+function liveKey(l: { folder: string; alias: string; fromUid: number }): string {
+  return `${l.folder}|${l.alias}|${l.fromUid}`;
+}
+
+/** Held records kept per agent; more are not recorded (the mail stays in the mailbox), with an alarm */
+export const HELD_MAX_PER_AGENT = 5000;
+/** Held mails replayed per poll when a hold lifts */
+export const REPLAY_PER_POLL = 50;
+
 export function idHash(messageId: string | null): string {
   return messageId ? createHash('sha256').update(messageId).digest('hex').slice(0, 12) : '-';
 }
@@ -100,7 +109,8 @@ export class MailboxPoll {
   constructor(private d: EngineDeps) {
     for (const g of d.mb.groups) for (const a of g.aliases) this.groupOf.set(a, g.name);
     this.defaultGroup = d.mb.groups.find((g) => g.isDefault)!.name;
-    this.aliasSet = new Set([...this.groupOf.keys(), ...Object.keys(d.routes)]);
+    // Only this mailbox's own aliases (spec 3.4 step 1); mail for anything else is unmatched here
+    this.aliasSet = new Set(this.groupOf.keys());
     this.hold = new Set(d.imap.hold);
   }
 
@@ -156,8 +166,10 @@ export class MailboxPoll {
       this.d.save();
     };
     let c = st.cursors[key];
-    if (!c || c.uidValidity === null || (c.folder != null && c.folder !== folder)) {
-      const seed = this.d.seed?.(folder);
+    const existed = !!c && c.uidValidity !== null && !(c.folder != null && c.folder !== folder);
+    if (!existed) {
+      // The seed is for the first start only: a cursor added later (a new group, a reset) never goes back to it
+      const seed = this.fresh ? this.d.seed?.(folder) : undefined;
       if (seed && seed.uidValidity === info.uidValidity) {
         c = st.cursors[key] = { ...emptyCursor(), folder, uidValidity: info.uidValidity, lastUid: Math.min(seed.lastUid, newest) };
         this.d.log(`${this.prefix()}: ${key} first run, cursor seeded at UID ${c.lastUid} from IMAP_SEED_FILE`);
@@ -170,22 +182,35 @@ export class MailboxPoll {
         if (seed) this.d.log(`${this.prefix()}: ${key} IMAP_SEED_FILE UIDVALIDITY ${seed.uidValidity} does not match the folder's ${info.uidValidity}; first-run rule applies`);
         c = st.cursors[key] = { ...emptyCursor(), folder, uidValidity: info.uidValidity, lastUid: newest };
         this.d.log(`${this.prefix()}: ${key} first run, cursor set to UID ${newest}, nothing announced`);
+        this.acceptLive(folder, key, c, true);
         return finish(c);
       }
     }
+    c = c!;
     c.folder = folder;
     if (c.uidValidity !== info.uidValidity) {
       this.d.log(`${this.prefix()}: ${key} UIDVALIDITY CHANGED (${c.uidValidity} -> ${info.uidValidity}): the folder was rebuilt. Cursor moved to UID ${newest}, no replay`);
       count(st, this.d.now(), 'uidvalidity-changed');
       Object.assign(c, { uidValidity: info.uidValidity, lastUid: newest, retries: {} });
+      this.acceptLive(folder, key, c, true);
       return finish(c);
     }
+    this.acceptLive(folder, key, c, !existed);
 
     const uids = await this.d.client.uidsAfter(c.lastUid, this.d.batchLimit ?? 200);
     const items = new Map((await this.d.client.fetchHeaders(uids, mb.limits.maxHeaderBytes)).map((i) => [i.uid, i]));
     for (const uid of uids) {
       const item = items.get(uid);
-      const outcome: Outcome = item ? await handle(item) : 'done'; // gone between SEARCH and FETCH
+      let outcome: Outcome;
+      try {
+        outcome = item ? await handle(item) : 'done'; // gone between SEARCH and FETCH
+      } catch (err) {
+        // One mail that cannot be read or routed is retried and dead-lettered like a failed delivery; it never
+        // blocks the mailbox. A dropped connection is the caller's (backoff).
+        if (!this.d.client.alive()) throw err;
+        this.d.log(`${this.prefix()}: ${key} UID ${uid} could not be read or routed: ${errLine(err)}`);
+        outcome = 'retry';
+      }
       const r = String(uid);
       if (outcome === 'done') {
         c.lastUid = uid;
@@ -209,6 +234,33 @@ export class MailboxPoll {
     finish(c);
   }
 
+  /**
+   * live_aliases entries are taken once, when their cursor first meets them (spec section 8). An entry whose
+   * from_uid is at or below a cursor that already existed would need a rescan of mail the cursor passed; that is
+   * not built, so the entry is refused with an alarm instead of silently missing that mail. A new cursor (first
+   * run, UIDVALIDITY change) accepts every entry: there is no passed mail to miss.
+   */
+  private acceptLive(folder: string, key: string, c: CursorState, created: boolean): void {
+    const { st, mb } = this.d;
+    const group = key === SPAM_CURSOR ? null : key.slice(folder.length + 1);
+    for (const l of mb.liveAliases) {
+      if (l.folder !== folder) continue;
+      const g = l.alias === 'default' ? this.defaultGroup : (this.groupOf.get(l.alias) ?? this.defaultGroup);
+      if (group !== null && g !== group) continue;
+      const k = liveKey(l);
+      if (st.liveAccepted.includes(k) || st.liveRefused.includes(k)) continue;
+      if (created || Math.max(l.fromUid, 1) > c.lastUid) {
+        st.liveAccepted.push(k);
+      } else {
+        st.liveRefused.push(k);
+        count(st, this.d.now(), 'live-alias-refused');
+        this.d.log(`${this.prefix()}: ALARM live_aliases ${l.alias} in ${folder} from_uid ${l.fromUid} is not above the cursor (UID ${c.lastUid}); ` +
+          'the gateway does not rescan passed mail, so this entry is refused. Use a from_uid above the cursor and keep the old reader running until then');
+      }
+    }
+    this.d.save();
+  }
+
   private deadLetter(folder: string, uid: number, messageId: string | null, reason: string): void {
     const { st } = this.d;
     this.d.log(`${this.prefix()}: DEAD-LETTER ${folder} UID ${uid} Message-ID hash ${idHash(messageId)}: ${reason}`);
@@ -230,7 +282,8 @@ export class MailboxPoll {
         list.push({ alias: h.alias, route, live: h.alias });
       }
     }
-    const fallbackAlias = hits[0]?.alias ?? p.deliveredTo[0] ?? p.to[0] ?? '';
+    // Unmatched mail has no alias: never a sender-written address (it would reach logs and counters)
+    const fallbackAlias = hits[0]?.alias ?? '';
     if (unmatched) {
       const agent = mb.defaultAgent ?? this.d.defaults[mb.tenant]?.agent;
       if (agent) list.push({ alias: fallbackAlias, route: this.local(agent, mb.defaultAgent ? 'mailbox-default' : 'default'), live: 'default' });
@@ -244,7 +297,8 @@ export class MailboxPoll {
 
   /** Is this alias live on the gateway for this folder and UID? */
   private isLive(alias: string, folder: string, uid: number): boolean {
-    return this.d.mb.liveAliases.some((l) => l.alias === alias && l.folder === folder && uid >= l.fromUid && (l.untilUid === null || uid < l.untilUid));
+    return this.d.mb.liveAliases.some((l) => l.alias === alias && l.folder === folder && uid >= l.fromUid && (l.untilUid === null || uid < l.untilUid)
+      && this.d.st.liveAccepted.includes(liveKey(l)));
   }
 
   private local(agent: string, matchType: RouteResult['matchType']): RouteResult {
@@ -261,8 +315,7 @@ export class MailboxPoll {
     }
     const p = await parseHeaders(item.header);
     if (!p) {
-      this.d.log(`${this.prefix()}: ${where} header unparseable, skipped`);
-      count(st, now, 'unparseable');
+      this.deadLetter(folder, item.uid, null, 'header unparseable, skipped');
       return 'done';
     }
     const key = mailKey(p, mb.name, folder, info.uidValidity, item.uid);
@@ -291,7 +344,7 @@ export class MailboxPoll {
 
     let list = t.list;
     if (this.d.liveOnly) {
-      // Not live: one shadow-style line, nothing delivered, nothing recorded (a later from_uid may still take it)
+      // Not live: one shadow-style line, nothing delivered, nothing recorded
       for (const x of list.filter((y) => !this.isLive(y.live, folder, item.uid))) {
         this.d.log(`${this.prefix()}: ${folder} group=${group} UID=${item.uid} alias=${x.live} agent=${x.route.agentName} rule=${x.route.matchType} ` +
           `trust=${cls.cls} sender-domain=${domainOf(p.from)} not live: logged, not delivered`);
@@ -302,6 +355,11 @@ export class MailboxPoll {
     const pending = list.filter((x) => st.delivered[`${key}|${x.route.agentAddress}`] === undefined);
     const deliverNow = pending.filter((x) => !this.onHold(x.route));
     for (const x of pending.filter((y) => this.onHold(y.route))) {
+      if (st.held.filter((h) => h.target.agentAddress === x.route.agentAddress).length >= HELD_MAX_PER_AGENT) {
+        count(st, now, `held-dropped:${x.route.agentName}`);
+        this.d.log(`${this.prefix()}: ALARM ${where} not recorded for ${x.route.agentName}: ${HELD_MAX_PER_AGENT} held mails already (it stays in the mailbox)`);
+        continue;
+      }
       if (!st.held.some((h) => h.key === `${key}|${x.route.agentAddress}`)) {
         const rec: HeldRecord = {
           key: `${key}|${x.route.agentAddress}`, folder, uidValidity: info.uidValidity, uid: item.uid, messageId: p.messageId,
@@ -383,7 +441,8 @@ export class MailboxPoll {
   /** Deliver held mail whose agent is no longer on the hold list. */
   private async replayHeld(folder: string, info: FolderInfo): Promise<void> {
     const { st, mb } = this.d;
-    for (const rec of st.held.filter((h) => h.folder === folder && !this.onHold(h.target))) {
+    const due = st.held.filter((h) => h.folder === folder && !this.onHold(h.target)).sort((a, b) => a.uid - b.uid).slice(0, REPLAY_PER_POLL);
+    for (const rec of due) {
       const drop = (why: string) => {
         st.held = st.held.filter((h) => h !== rec);
         this.d.log(`${this.prefix()}: held ${folder} UID ${rec.uid} for ${rec.target.agentName}: ${why}`);
@@ -396,16 +455,26 @@ export class MailboxPoll {
         const found = await this.d.client.searchMessageId(rec.messageId);
         if (found.length > 0) uid = Math.min(...found);
       }
-      const [item] = uid === undefined ? [] : await this.d.client.fetchHeaders([uid], mb.limits.maxHeaderBytes);
-      const p = item?.header ? await parseHeaders(item.header) : null;
-      if (!item || !p) { drop('no longer in the mailbox; dropped'); count(st, this.d.now(), 'held-gone'); continue; }
-      const cls = classifySender(p.from, p.headers, { allowlist: [...this.d.operatorEmails, ...mb.operatorSenders], authservId: mb.authservId });
-      const outcome = await this.deliverMail(item, p, cls, folder, [{ alias: rec.alias, route: rec.target }],
-        { group: 'held', spam: rec.spam, aliasLabel: rec.alias, header: 'held', key: rec.key.slice(0, rec.key.length - rec.target.agentAddress.length - 1) });
+      let outcome: Outcome;
+      let item: HeaderItem | undefined;
+      let p: ParsedHeaders | null = null;
+      try {
+        [item] = uid === undefined ? [] : await this.d.client.fetchHeaders([uid], mb.limits.maxHeaderBytes);
+        p = item?.header ? await parseHeaders(item.header) : null;
+        // SEARCH HEADER matches a substring: it must be the same Message-ID (and, by UID, the same mail)
+        if (!item || !p || (rec.messageId && p.messageId !== rec.messageId)) { drop('no longer in the mailbox; dropped'); count(st, this.d.now(), 'held-gone'); continue; }
+        const cls = classifySender(p.from, p.headers, { allowlist: [...this.d.operatorEmails, ...mb.operatorSenders], authservId: mb.authservId });
+        outcome = await this.deliverMail(item, p, cls, folder, [{ alias: rec.alias, route: rec.target }],
+          { group: 'held', spam: rec.spam, aliasLabel: rec.alias, header: 'held', key: rec.key.slice(0, rec.key.length - rec.target.agentAddress.length - 1) });
+      } catch (err) {
+        if (!this.d.client.alive()) throw err;
+        this.d.log(`${this.prefix()}: held ${folder} UID ${rec.uid} could not be read: ${errLine(err)}`);
+        outcome = 'retry';
+      }
       if (outcome === 'done') { drop('delivered after the hold'); continue; }
       rec.attempts++;
       if (rec.attempts >= mb.limits.maxSendRetries) {
-        this.deadLetter(folder, item.uid, p.messageId, `held mail: delivery failed ${rec.attempts} times`);
+        this.deadLetter(folder, rec.uid, rec.messageId, `held mail: delivery failed ${rec.attempts} times`);
         drop('dead-lettered');
         continue;
       }

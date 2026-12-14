@@ -34,6 +34,8 @@ export interface MailboxClient {
   searchMessageId(messageId: string): Promise<number[]>;
   /** The whole message as a stream (BODY.PEEK[] in chunks), at most maxBytes; null when gone */
   download(uid: number, maxBytes: number): Promise<Readable | null>;
+  /** The connection is still usable (an error on one mail is that mail's, not the connection's) */
+  alive(): boolean;
   close(): Promise<void>;
 }
 
@@ -111,6 +113,10 @@ export class ImapFlowMailbox implements MailboxClient {
   async download(uid: number, maxBytes: number): Promise<Readable | null> {
     const d = await this.c.download(String(uid), undefined, { uid: true, maxBytes });
     return d?.content ?? null;
+  }
+
+  alive(): boolean {
+    return this.client?.usable === true;
   }
 
   async close(): Promise<void> {

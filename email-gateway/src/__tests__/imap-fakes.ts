@@ -46,13 +46,20 @@ export class FakeMailbox implements MailboxClient {
     });
   }
   async searchMessageId(id: string) {
-    return this.folder!.messages.filter((m) => m.raw.toString().includes(`Message-ID: ${id}`)).map((m) => m.uid);
+    // As a real server: SEARCH HEADER is a substring match on the header value
+    return this.folder!.messages.filter((m) => /^Message-ID:(.*)$/im.exec(m.raw.toString())?.[1].includes(id)).map((m) => m.uid);
   }
+  /** UIDs whose download fails (a server NO, an unreadable message) */
+  failDownload = new Set<number>();
   async download(uid: number, maxBytes: number) {
     this.downloads.push(uid);
+    if (this.failDownload.has(uid)) throw new Error('NO [UNAVAILABLE] message cannot be fetched');
     const m = this.folder!.messages.find((x) => x.uid === uid);
     return m ? Readable.from([m.raw.subarray(0, maxBytes)]) : null;
   }
+  /** Set to false to act as a dropped connection */
+  connected = true;
+  alive() { return this.connected; }
   async close() { this.closes++; }
 }
 
@@ -120,9 +127,9 @@ export function engineHarness(routing: any, folders: Record<string, FakeFolder>,
         addressOf: (a) => `${a}@acme.aimaestro.local`,
         client, st: store.mailbox('acme-desk'), save: () => store.save(),
         resolve: async (alias, from, _tenant, authenticated) => {
-          const { resolveAgents } = await import('../router.js');
+          const { resolveImapAgents } = await import('../router.js');
           const { testConfig } = await import('./helpers.js');
-          return resolveAgents(alias, from, 'acme', testConfig(routing), authenticated);
+          return resolveImapAgents(alias, from, 'acme', testConfig(routing), authenticated);
         },
         deliver: async (email, target) => {
           if (failFor.has(target.agentName) || failFor.has('*')) throw new Error('AMP route failed (500)');

@@ -15,7 +15,7 @@ import { MailboxPoll, FirstRunRefused, cursorKey, SPAM_CURSOR, type Due } from '
 import { isDue } from './imap-schedule.js';
 import { StateStore, StateCorruptError, emptyCursor, readSeedFile, count } from './imap-state.js';
 import { deliverInbound } from './deliver.js';
-import { resolveAgents, type RouteResult } from './router.js';
+import { resolveImapAgents, type RouteResult } from './router.js';
 import { errLine } from './log-hygiene.js';
 import type { InboundEmail } from './inbound-email.js';
 import type { MailboxConfig, MailboxCredential } from './mail-config.js';
@@ -43,6 +43,11 @@ export interface MailboxHealth {
   backoffUntil?: string;
   lastError?: string;
   lastPollOk: Record<string, string | null>;
+}
+
+/** The leading config path of an error message ("imap.mailboxes.x.host is required" -> "imap.mailboxes.x.host"); no value, no alias */
+export function configPath(message: string): string {
+  return (message.match(/^[\w.\-[\]]+/)?.[0] ?? '').replace(/\.$/, '') || 'mailbox';
 }
 
 export class ImapService {
@@ -168,7 +173,7 @@ export class ImapService {
         addressOf: (agent) => `${agent}@${this.d.config.amp.tenant}.aimaestro.local`,
         client, st,
         save: () => store.save(),
-        resolve: (alias, from, tenant, authenticated) => resolveAgents(alias, from, tenant, this.d.config, authenticated),
+        resolve: (alias, from, tenant, authenticated) => resolveImapAgents(alias, from, tenant, this.d.config, authenticated),
         deliver: this.d.deliver ?? ((email, target) => deliverInbound(email, target, { config: this.d.config, securityConfig: this.d.securityConfig() })),
         shadow: this.mode === 'shadow',
         stageRoot: this.tmpDir(),
@@ -200,7 +205,8 @@ export class ImapService {
   health(): { mode: string; error: string | null; mailboxes: Record<string, MailboxHealth> } {
     const imap = this.d.config.routing.imap;
     const out: Record<string, MailboxHealth> = {};
-    for (const [name, why] of Object.entries(imap?.mailboxErrors ?? {})) out[name] = { error: why, lastPollOk: {} };
+    // /health has no token: the path and an error code only, never a value or an alias (spec 3.9); the log has it all
+    for (const [name, why] of Object.entries(imap?.mailboxErrors ?? {})) out[name] = { error: `config-error at ${configPath(why)}`, lastPollOk: {} };
     for (const mb of imap?.mailboxes ?? []) {
       const st = this.store?.mailbox(mb.name);
       const bo = this.backoff.get(mb.name);
@@ -211,6 +217,6 @@ export class ImapService {
         ...(bo ? { backoffUntil: new Date(bo.until).toISOString(), lastError: bo.lastError } : {}),
       };
     }
-    return { mode: this.mode, error: this.error ?? imap?.error ?? null, mailboxes: out };
+    return { mode: this.mode, error: this.error ? 'state-error' : imap?.error ? `config-error at ${configPath(imap.error)}` : null, mailboxes: out };
   }
 }

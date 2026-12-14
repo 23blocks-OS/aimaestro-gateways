@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import { rawMail, type FakeFolder } from './fake-imap.js';
 import { engineHarness, acmeRouting, AR_PASS, AR_FAIL, AUTHSERV } from './imap-fakes.js';
-import { idHash } from '../imap-engine.js';
+import { idHash, REPLAY_PER_POLL, HELD_MAX_PER_AGENT } from '../imap-engine.js';
 
 const m = (uid: number, o: Parameters<typeof rawMail>[0] = {}) => ({ uid, raw: rawMail({ messageId: `<m${uid}@outside.example>`, ...o }) });
 const inbox = (messages: { uid: number; raw: Buffer }[], uidValidity = 7): Record<string, FakeFolder> => ({ INBOX: { uidValidity, messages } });
@@ -420,5 +420,140 @@ describe('IMAP engine: shadow mode', () => {
     assert.match(lines[1], /agent=acme-counsel rule=exact copy held=no/);
     const all = h.logs.join('\n');
     for (const s of ['SHADOW-SUBJECT', 'SHADOW-BODY', 'secret.person']) assert.ok(!all.includes(s), s);
+  });
+});
+
+describe('IMAP engine: review fixes', () => {
+  it('one mail that cannot be read is retried and dead-lettered; it never blocks the mailbox', async () => {
+    const h = await afterFirstRun(acmeRouting({ limits: { max_send_retries: 3 } }));
+    h.client.folders.INBOX.messages.push(m(1), m(2, { to: 'support@acme.example' }), m(3));
+    h.client.failDownload.add(1);
+    await h.poll();
+    // support's group is not blocked by the sales mail
+    assert.deepStrictEqual(h.to(), ['acme-support<-2']);
+    assert.strictEqual(h.st.cursors['INBOX#sales'].retries['1'], 1);
+    await h.poll();
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-support<-2', 'acme-sales<-3']);
+    assert.strictEqual(h.st.deadLetters.length, 1);
+    assert.match(h.logs.join('\n'), /UID 1 could not be read or routed: NO \[UNAVAILABLE\]/);
+  });
+
+  it('a dropped connection is not counted against the mail: the poll throws for backoff', async () => {
+    const h = await afterFirstRun();
+    h.client.folders.INBOX.messages.push(m(1));
+    h.client.failDownload.add(1);
+    h.client.connected = false;
+    await assert.rejects(h.poll(), /UNAVAILABLE/);
+    assert.deepStrictEqual(h.st.cursors['INBOX#sales'].retries, {});
+  });
+
+  it('no route and AI Maestro\'s index unreachable: retried, never sent to the tenant default', async () => {
+    const r = acmeRouting();
+    delete r.routes['jobs@acme.example'];
+    r.imap.hold = [];
+    const h = await afterFirstRun(r);
+    h.client.folders.INBOX.messages.push(m(1, { to: 'jobs@acme.example' }));
+    await h.poll();
+    assert.deepStrictEqual(h.deliveries, []);
+    assert.strictEqual(h.st.cursors['INBOX#rest'].retries['1'], 1);
+  });
+
+  it('unmatched mail carries no sender-written address as its alias (logs, counters, the delivery)', async () => {
+    const h = await afterFirstRun();
+    h.client.folders.INBOX.messages.push(m(1, { to: 'canary-friend@outside.example' }));
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-desk<-1']);
+    assert.strictEqual(h.deliveries[0].email.alias, '');
+    const kept = JSON.stringify(h.st) + h.logs.join('\n');
+    assert.ok(!kept.includes('canary-friend'), kept);
+    const s = engineHarness(acmeRouting(), inbox([]), { shadow: true });
+    await s.poll();
+    s.client.folders.INBOX.messages.push(m(1, { to: 'canary-friend@outside.example' }));
+    await s.poll();
+    assert.ok(!s.logs.join('\n').includes('canary-friend'));
+    assert.match(s.logs.join('\n'), /alias=default/);
+  });
+
+  it('a route of another mailbox (not in this mailbox\'s groups) is unmatched here', async () => {
+    const r = acmeRouting();
+    r.routes['billing@acme.example'] = { agent: 'acme-finance' };
+    const h = await afterFirstRun(r);
+    h.client.folders.INBOX.messages.push(m(1, { to: 'billing@acme.example' }));
+    await h.poll();
+    assert.deepStrictEqual(h.to(), ['acme-desk<-1']);
+  });
+
+  it('a live_aliases entry added later at or below the cursor is refused with an alarm, never silently short', async () => {
+    const live = [{ alias: 'sales@acme.example', from_uid: 0 }, { alias: 'default', from_uid: 0 }];
+    const h = await afterFirstRun(acmeRouting({ live }));
+    h.client.folders.INBOX.messages.push(m(1, { to: 'support@acme.example' }), m(2, { to: 'support@acme.example' }));
+    await h.poll(); // support not live: logged only; its cursor passes 1 and 2
+    const later = acmeRouting({ live: [...live, { alias: 'support@acme.example', from_uid: 1 }, { alias: 'quotes@acme.example', from_uid: 3 }] });
+    const g = engineHarness(later, h.client.folders, { dir: h.dir });
+    g.client.folders.INBOX.messages.push(m(3, { to: 'support@acme.example' }), m(4, { to: 'quotes@acme.example' }));
+    await g.poll();
+    assert.deepStrictEqual(g.to(), ['acme-sales<-4']);
+    assert.match(g.logs.join('\n'), /ALARM live_aliases support@acme.example in INBOX from_uid 1 is not above the cursor \(UID 2\)/);
+    assert.deepStrictEqual(g.st.liveRefused, ['INBOX|support@acme.example|1']);
+  });
+
+  it('IMAP_SEED_FILE seeds only the first start, never a cursor added later', async () => {
+    const h = await afterFirstRun();
+    h.client.folders.INBOX.messages.push(m(1), m(2));
+    await h.poll();
+    delete h.st.cursors['INBOX#rest'];
+    h.client.folders.INBOX.messages.push(m(3, { to: 'someone@outside.example' }));
+    await h.poll(undefined, { seed: () => ({ uidValidity: 7, lastUid: 0 }) });
+    assert.deepStrictEqual(h.to(), ['acme-sales<-1', 'acme-sales<-2']);
+    assert.strictEqual(h.st.cursors['INBOX#rest'].lastUid, 3);
+  });
+
+  it('a host change resets the cursors (first-run rule)', async () => {
+    const h = await afterFirstRun();
+    h.client.folders.INBOX.messages.push(m(1));
+    const r = acmeRouting();
+    r.imap.mailboxes['acme-desk'].host = 'imap2.example.com';
+    const g = engineHarness(r, h.client.folders, { dir: h.dir });
+    await g.poll();
+    assert.deepStrictEqual(g.deliveries, []);
+    assert.match(g.logs.join('\n'), /host changed \(imap.example.com -> imap2.example.com\); cursors reset/);
+  });
+
+  it('held mail replays in UID order, at most REPLAY_PER_POLL a poll', async () => {
+    const h = await afterFirstRun();
+    for (let u = REPLAY_PER_POLL + 2; u >= 1; u--) h.client.folders.INBOX.messages.push(m(u, { to: 'jobs@acme.example' }));
+    h.client.folders.INBOX.messages.sort((a, b) => a.uid - b.uid);
+    await h.poll();
+    h.st.held.reverse();
+    const lifted = engineHarness(acmeRouting({ hold: [] }), h.client.folders, { dir: h.dir });
+    await lifted.poll();
+    assert.strictEqual(lifted.deliveries.length, REPLAY_PER_POLL);
+    assert.deepStrictEqual(lifted.deliveries.slice(0, 3).map((d) => d.email.uid), [1, 2, 3]);
+    await lifted.poll();
+    assert.strictEqual(lifted.deliveries.length, REPLAY_PER_POLL + 2);
+  });
+
+  it('held records are capped per agent; past the cap the mail is not recorded, with an alarm', async () => {
+    const h = await afterFirstRun();
+    const target = { agentAddress: 'acme-away@acme.aimaestro.local', agentName: 'acme-away', displayName: 'acme-away', matchType: 'exact' as const };
+    for (let i = 0; i < HELD_MAX_PER_AGENT; i++) {
+      h.st.held.push({ key: `k${i}`, folder: 'INBOX', uidValidity: 7, uid: 100000 + i, messageId: null, alias: 'jobs@acme.example', target, heldAt: '', attempts: 0, spam: false });
+    }
+    h.client.folders.INBOX.messages.push(m(1, { to: 'jobs@acme.example' }));
+    await h.poll();
+    assert.strictEqual(h.st.held.length, HELD_MAX_PER_AGENT);
+    assert.match(h.logs.join('\n'), /ALARM INBOX UID 1 not recorded for acme-away/);
+  });
+
+  it('held replay after a UIDVALIDITY change needs the exact Message-ID (SEARCH is a substring match)', async () => {
+    const h = await afterFirstRun();
+    h.client.folders.INBOX.messages.push(m(1, { to: 'jobs@acme.example', messageId: '<abc@x.example>' }));
+    await h.poll();
+    h.client.folders.INBOX = { uidValidity: 8, messages: [{ uid: 9, raw: rawMail({ to: 'jobs@acme.example', messageId: '<zz-<abc@x.example>-zz>' }) }] };
+    const lifted = engineHarness(acmeRouting({ hold: [] }), h.client.folders, { dir: h.dir });
+    await lifted.poll();
+    assert.deepStrictEqual(lifted.deliveries, []);
+    assert.match(lifted.logs.join('\n'), /no longer in the mailbox/);
   });
 });
