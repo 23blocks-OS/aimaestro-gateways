@@ -220,6 +220,27 @@ ${safeContent}
   return { sanitized, flags };
 }
 
+/** The spec's cap for the subject (3.12); the sender's display name gets the same cleaning */
+export const SUBJECT_MAX_CHARS = 200;
+
+/**
+ * Header text the sender wrote (subject, display name), made one plain line: control characters (CR and LF
+ * included), line and paragraph separators, bidirectional marks, zero-width characters and Unicode tag characters
+ * (invisible to a person, read by a model) become spaces, runs of whitespace one
+ * space, cut to `max` characters (never inside a surrogate pair). Shared by the Mandrill and IMAP paths.
+ */
+export function cleanHeaderText(raw: unknown, max = SUBJECT_MAX_CHARS): string {
+  const s = String(raw ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, ' ').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(s);
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}\u2026` : s;
+}
+
+/** Cleaned header text as the agent sees it: untouched for an operator, else marked as outside text on one line */
+export function markHeader(clean: string, trust: TrustLevel, field: 'subject' | 'from_name' = 'subject'): string {
+  if (trust === 'operator' || !clean) return clean;
+  return `<external-content source="email" field="${field}" trust="none">${clean.replace(/<\/external-content>/gi, '&lt;/external-content&gt;')}</external-content>`;
+}
+
 /**
  * Sanitize an email's text fields and return the wrapped versions.
  * Scans subject + text body together for injection patterns.
@@ -238,25 +259,31 @@ export function sanitizeEmail(
   trustOverride?: TrustResult,
 ): {
   trust: TrustResult;
+  /** Cleaned and cut (cleanHeaderText); marked as outside text unless the sender is an operator */
   subject: string;
+  /** The display name, the same way; null when there is none */
+  fromName: string | null;
   textBody: string | null;
   htmlBody: string | null;
   flags: InjectionFlag[];
 } {
   const trust = trustOverride ?? resolveTrust(msg.from_email, securityConfig, authResult);
+  const subject = cleanHeaderText(msg.subject);
+  const fromName = cleanHeaderText(msg.from_name) || null;
 
   if (trust.level === 'operator') {
     return {
       trust,
-      subject: msg.subject,
+      subject,
+      fromName,
       textBody: msg.text || null,
       htmlBody: msg.html || null,
       flags: [],
     };
   }
 
-  // Scan subject + body together
-  const combinedText = `${msg.subject}\n${msg.text || ''}`;
+  // Scan display name, subject and body together: all three are the sender's text
+  const combinedText = `${fromName ?? ''}\n${subject}\n${msg.text || ''}`;
   const flags = scanForInjection(combinedText);
 
   let securityWarning = '';
@@ -265,8 +292,8 @@ export function sanitizeEmail(
     securityWarning = `\n[SECURITY WARNING: ${flags.length} suspicious pattern(s) detected]\n${flagLines}\n`;
   }
 
-  const senderInfo = msg.from_name
-    ? `${msg.from_name} <${msg.from_email}>`
+  const senderInfo = fromName
+    ? `${fromName} <${msg.from_email}>`
     : msg.from_email;
 
   const wrapText = (text: string) => {
@@ -279,7 +306,8 @@ ${safeText}
 
   return {
     trust,
-    subject: msg.subject,
+    subject: markHeader(subject, trust.level),
+    fromName: fromName && markHeader(fromName, trust.level, 'from_name'),
     textBody: msg.text ? wrapText(msg.text) : null,
     htmlBody: msg.html ? wrapText(msg.html) : null,
     flags,

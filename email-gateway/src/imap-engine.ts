@@ -18,10 +18,11 @@ import path from 'path';
 import { randomUUID, createHash } from 'crypto';
 import type { MailboxClient, FolderInfo, HeaderItem } from './imap-client.js';
 import { classifySender, type Classification } from './imap-trust.js';
-import { matchAliases, parseHeaders, readBody, type ParsedHeaders, type AliasHit, type Body } from './imap-mail.js';
+import { matchAliases, parseHeaders, readBody, BodyTimeout, type ParsedHeaders, type AliasHit, type Body } from './imap-mail.js';
 import { markRun } from './imap-schedule.js';
 import { count, emptyCursor, type CursorState, type HeldRecord, type MailboxState } from './imap-state.js';
 import { domainOf, type InboundEmail } from './inbound-email.js';
+import type { ReportAlert } from './deliver.js';
 import { errLine } from './log-hygiene.js';
 import type { ImapConfig, MailboxConfig, RouteEntry, DefaultEntry, Schedule } from './mail-config.js';
 import { senderMatches, type RouteResult } from './router.js';
@@ -39,6 +40,10 @@ export interface EngineDeps {
   /** senderAuthenticated: our server vouched for the From domain (sender rules need it) */
   resolve: (alias: string, from: string, tenant: string, senderAuthenticated: boolean) => Promise<RouteResult[]>;
   deliver: (email: InboundEmail, target: RouteResult) => Promise<unknown>;
+  /** A bounce or complaint alert (headers only, no body) to one of the mailbox's alert agents */
+  alert: (a: ReportAlert, target: RouteResult) => Promise<unknown>;
+  /** The longest a message body may take to read (a stalled server must not hold the poll); default BODY_TIMEOUT_MS */
+  bodyTimeoutMs?: number;
   /** Shadow mode: classify, route and log; deliver nothing, save no attachment */
   shadow: boolean;
   /** Where attachments are staged while a mail is delivered */
@@ -92,6 +97,8 @@ function liveKey(l: { folder: string; alias: string; fromUid: number }, uidValid
 export const HELD_MAX_PER_AGENT = 5000;
 /** Held mails replayed per poll when a hold lifts */
 export const REPLAY_PER_POLL = 50;
+/** One message body read, at most: 25 MB even at 100 KB/s fits */
+export const BODY_TIMEOUT_MS = 5 * 60_000;
 
 export function idHash(messageId: string | null): string {
   return messageId ? createHash('sha256').update(messageId).digest('hex').slice(0, 12) : '-';
@@ -119,6 +126,11 @@ export class MailboxPoll {
 
   private prefix(): string {
     return `${this.d.shadow ? '[SHADOW] ' : ''}[IMAP] ${this.d.mb.name}`;
+  }
+
+  /** imapflow marks the connection unusable before it fails the command; a body read past its time limit is a stalled server */
+  private connectionTrouble(err: unknown): boolean {
+    return !this.d.client.alive() || err instanceof BodyTimeout;
   }
 
   private onHold(t: RouteResult): boolean {
@@ -222,8 +234,8 @@ export class MailboxPoll {
         outcome = item ? await handle(item) : 'done'; // gone between SEARCH and FETCH
       } catch (err) {
         // One mail that cannot be read or routed is retried and dead-lettered like a failed delivery; it never
-        // blocks the mailbox. A dropped connection is the caller's (backoff).
-        if (!this.d.client.alive()) throw err;
+        // blocks the mailbox. A dropped or stalled connection is the caller's (backoff): it never counts against the mail.
+        if (this.connectionTrouble(err)) throw err;
         this.d.log(`${this.prefix()}: ${key} UID ${uid} could not be read or routed: ${errLine(err)}`);
         outcome = 'retry';
       }
@@ -288,7 +300,7 @@ export class MailboxPoll {
   }
 
   /** The agents one mail goes to, for the group (or the spam folder) being polled. */
-  private async targets(p: ParsedHeaders, group: string, spam: boolean, authenticated: boolean): Promise<{ hits: AliasHit[]; list: Target[] } | null> {
+  private async targets(p: ParsedHeaders, group: string, spam: boolean, authenticated: boolean): Promise<{ hits: AliasHit[]; list: Target[]; alerts: Target[] } | null> {
     const { mb } = this.d;
     const all = matchAliases(p, this.aliasSet);
     const hits = spam ? all : all.filter((h) => (this.groupOf.get(h.alias) ?? this.defaultGroup) === group);
@@ -307,11 +319,12 @@ export class MailboxPoll {
       const agent = mb.defaultAgent ?? this.d.defaults[mb.tenant]?.agent;
       if (agent) list.push({ alias: fallbackAlias, route: this.local(agent, mb.defaultAgent ? 'mailbox-default' : 'default'), live: 'default' });
     }
-    if (p.report) {
-      for (const agent of mb.alerts[p.report]) list.push({ alias: fallbackAlias, route: this.local(agent, 'default'), live: hits[0]?.alias ?? 'default' });
-    }
     const seen = new Set<string>();
-    return { hits, list: list.filter((t) => !seen.has(t.route.agentAddress) && !!seen.add(t.route.agentAddress)) };
+    const unique = (t: Target) => !seen.has(t.route.agentAddress) && !!seen.add(t.route.agentAddress);
+    const routed = list.filter(unique);
+    // Alert agents get a short notice, never the report itself; an agent that already gets the mail needs none
+    const alerts = p.report ? mb.alerts[p.report].map((agent) => ({ alias: fallbackAlias, route: this.local(agent, 'default'), live: hits[0]?.alias ?? 'default' })) : [];
+    return { hits, list: routed, alerts: alerts.filter(unique) };
   }
 
   /**
@@ -386,20 +399,30 @@ export class MailboxPoll {
       // Quarantined: nothing the sender wrote goes anywhere; a record for the postmaster digest
       st.spoofed.push({ folder, uid: item.uid, messageIdHash: idHash(p.messageId), alias: aliasLabel, senderDomain: domainOf(p.from), reason: cls.reason, at: now.toISOString() });
       count(st, now, `spoofed:${aliasLabel}`);
+      // Capped per mailbox (max_spoofed_records): the oldest records go, counted for the digest
+      const over = st.spoofed.length - mb.limits.maxSpoofedRecords;
+      if (over > 0) {
+        st.spoofed.splice(0, over);
+        count(st, now, 'spoofed-records-dropped', over);
+      }
       this.d.log(`${this.prefix()}: ${where} QUARANTINED spoofed sender (domain ${domainOf(p.from)}, alias ${aliasLabel}): ${cls.reason}`);
       return 'done';
     }
 
     let list = t.list;
+    let alerts = t.alerts;
     if (this.d.liveOnly) {
       // Not live: one shadow-style line, nothing delivered, nothing recorded
-      for (const x of list.filter((y) => !this.isLive(y.live, folder, item.uid, info.uidValidity))) {
+      const live = (y: Target) => this.isLive(y.live, folder, item.uid, info.uidValidity);
+      for (const x of [...list, ...alerts].filter((y) => !live(y))) {
         this.d.log(`${this.prefix()}: ${folder} group=${group} UID=${item.uid} alias=${x.live} agent=${x.route.agentName} rule=${x.route.matchType} ` +
           `trust=${cls.cls} sender-domain=${domainOf(p.from)} not live: logged, not delivered`);
         count(st, now, `not-live:${x.live}`);
       }
-      list = list.filter((y) => this.isLive(y.live, folder, item.uid, info.uidValidity));
+      list = list.filter(live);
+      alerts = alerts.filter(live);
     }
+    await this.sendAlerts(alerts, p, folder, item.uid, key);
     const pending = list.filter((x) => st.delivered[`${key}|${x.route.agentAddress}`] === undefined);
     const deliverNow = pending.filter((x) => !this.onHold(x.route));
     for (const x of pending.filter((y) => this.onHold(y.route))) {
@@ -427,6 +450,47 @@ export class MailboxPoll {
     return this.deliverMail(item, p, cls, folder, deliverNow, { group, spam, aliasLabel, header: t.hits[0]?.header ?? 'default', key });
   }
 
+  /**
+   * Bounce and complaint notices (spec 3.4.2): headers only, one per alert agent and mail (its own delivery key),
+   * never the report's subject or body. A held agent gets none (counted). Information only: a notice that fails never
+   * holds the cursor or the mail (counted as alert-failed); it is sent again only if the mail itself is retried.
+   */
+  private async sendAlerts(alerts: Target[], p: ParsedHeaders, folder: string, uid: number, key: string): Promise<void> {
+    const { st, mb } = this.d;
+    if (alerts.length === 0 || !p.report) return;
+    const domain = (s: string) => s.toLowerCase().replace(/[^a-z0-9.-]/g, '').slice(0, 253);
+    const failedDomains = [...new Set(p.headers.filter((h) => h.name === 'x-failed-recipients')
+      .flatMap((h) => [...h.value.matchAll(/@([^\s,;<>"]+)/g)].map((m) => domain(m[1]))).filter(Boolean))].slice(0, 10);
+    for (const x of alerts) {
+      const k = `${key}|alert:${x.route.agentAddress}`;
+      if (st.delivered[k] !== undefined) continue;
+      if (this.onHold(x.route)) {
+        count(st, this.d.now(), `alert-held:${x.route.agentName}`);
+        this.d.log(`${this.prefix()}: ${folder} UID ${uid} ${p.report} alert not sent to ${x.route.agentName} (on the hold list)`);
+        continue;
+      }
+      if (this.d.shadow) {
+        this.d.log(`${this.prefix()}: ${folder} UID=${uid} alert=${p.report} agent=${x.route.agentName} alias=${x.alias || 'default'}`);
+      } else {
+        const a: ReportAlert = {
+          kind: p.report, tenant: mb.tenant, mailbox: mb.name, folder, uid, alias: x.alias,
+          reporterDomain: domain(domainOf(p.from)) || '?', failedDomains,
+        };
+        try {
+          await this.d.alert(a, x.route);
+          this.d.log(`${this.prefix()}: ${folder} UID ${uid} ${p.report} alert -> ${x.route.agentName}`);
+        } catch (err) {
+          count(st, this.d.now(), 'alert-failed');
+          this.d.log(`${this.prefix()}: ${folder} UID ${uid} ${p.report} alert -> ${x.route.agentName} failed: ${errLine(err)}`);
+          continue;
+        }
+      }
+      st.delivered[k] = this.d.now().getTime();
+      count(st, this.d.now(), `alert:${p.report}`);
+      this.d.save();
+    }
+  }
+
   /** Read the body once, deliver to each agent, record each success. */
   private async deliverMail(
     item: HeaderItem, p: ParsedHeaders, cls: Classification, folder: string,
@@ -446,7 +510,7 @@ export class MailboxPoll {
         }
         // full_body_senders: only an authenticated (aligned) sender keeps its whole body; trust is unchanged
         const fullBody = cls.via !== undefined && mb.fullBodySenders.some((s) => senderMatches(p.from, s));
-        body = await readBody(stream, stageDir, fullBody ? { ...mb.limits, maxBodyChars: Number.MAX_SAFE_INTEGER } : mb.limits);
+        body = await readBody(stream, stageDir, fullBody ? { ...mb.limits, maxBodyChars: Number.MAX_SAFE_INTEGER } : mb.limits, this.d.bodyTimeoutMs ?? BODY_TIMEOUT_MS);
       }
       const base: Omit<InboundEmail, 'alias'> = {
         transport: 'imap', tenant: mb.tenant, mailbox: mb.name, folder, uid: item.uid,
@@ -521,7 +585,7 @@ export class MailboxPoll {
         outcome = await this.deliverMail(item, p, cls, folder, [{ alias: rec.alias, route: rec.target }],
           { group: 'held', spam: rec.spam, aliasLabel: rec.alias, header: 'held', key: rec.key.slice(0, rec.key.length - rec.target.agentAddress.length - 1) });
       } catch (err) {
-        if (!this.d.client.alive()) throw err;
+        if (this.connectionTrouble(err)) throw err;
         this.d.log(`${this.prefix()}: held ${folder} UID ${rec.uid} could not be read: ${errLine(err)}`);
         outcome = 'retry';
       }

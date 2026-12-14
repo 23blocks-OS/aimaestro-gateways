@@ -8,6 +8,7 @@ import { MailboxPoll, type Due, type EngineDeps } from '../imap-engine.js';
 import { StateStore } from '../imap-state.js';
 import type { InboundEmail } from '../inbound-email.js';
 import type { RouteResult } from '../router.js';
+import type { ReportAlert } from '../deliver.js';
 import { tmpDir } from './helpers.js';
 import fs from 'node:fs';
 
@@ -111,12 +112,13 @@ export function engineHarness(routing: any, folders: Record<string, FakeFolder>,
   if (imap.error || Object.keys(imap.mailboxErrors).length) throw new Error(JSON.stringify(imap));
   const client = new FakeMailbox(folders);
   const deliveries: Delivery[] = [];
+  const alerts: Array<{ alert: ReportAlert; target: RouteResult }> = [];
   const logs: string[] = [];
   const failFor = new Set<string>();
   let store = new StateStore(dir);
   const stageRoot = `${dir}/tmp`;
   const h = {
-    dir, client, deliveries, logs, failFor, imap, routes: parsed.routes, stageRoot,
+    dir, client, deliveries, alerts, logs, failFor, imap, routes: parsed.routes, stageRoot,
     get store() { return store; },
     get st() { return store.mailbox('acme-desk'); },
     /** A new process: state read back from disk */
@@ -136,6 +138,10 @@ export function engineHarness(routing: any, folders: Record<string, FakeFolder>,
           // what the shared delivery would see: staged files must exist now
           for (const a of email.attachments) if (a.stagedPath) a.content = fs.readFileSync(a.stagedPath);
           deliveries.push({ email, target });
+        },
+        alert: async (alert, target) => {
+          if (failFor.has(target.agentName) || failFor.has('*')) throw new Error('AMP route failed (500)');
+          alerts.push({ alert, target });
         },
         shadow: opts.shadow ?? false,
         stageRoot,

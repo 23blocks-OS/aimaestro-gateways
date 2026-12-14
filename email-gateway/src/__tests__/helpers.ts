@@ -39,7 +39,7 @@ export function testConfig(routing: unknown, over: Partial<GatewayConfig> = {}):
   };
 }
 
-export interface RouteCall { body: any; at: number }
+export interface RouteCall { body: any; at: number; /** the request's Content-Length, which AI Maestro checks */ contentLength: number }
 
 /**
  * A fake AI Maestro: answers GET /api/agents/email-index and POST /api/v1/route, recording the routes.
@@ -62,7 +62,7 @@ export async function fakeMaestro(opts: { index?: Record<string, unknown>; answe
         const a = opts.answer ? opts.answer(++n, body) : 'ok';
         if (a === 'hang') return;
         if (a !== 'ok') { res.writeHead(a).end('{"error":"refused"}'); return; }
-        routes.push({ body, at: Date.now() });
+        routes.push({ body, at: Date.now(), contentLength: Number(req.headers['content-length']) });
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ id: `msg_${routes.length}`, status: 'delivered' }));
         return;
       }

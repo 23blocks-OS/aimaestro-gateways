@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { Readable } from 'node:stream';
 import v8 from 'node:v8';
 import vm from 'node:vm';
-import { parseHeaders, matchAliases, readBody } from '../imap-mail.js';
+import { parseHeaders, matchAliases, readBody, BodyTimeout } from '../imap-mail.js';
 import { DEFAULT_LIMITS } from '../mail-config.js';
 import { rawMail } from './fake-imap.js';
 import { tmpDir } from './helpers.js';
@@ -156,5 +156,34 @@ describe('body reading: failures', () => {
     const started = Date.now();
     await assert.rejects(readBody(Readable.from(broken()), dir, DEFAULT_LIMITS), /connection reset/);
     assert.ok(Date.now() - started < 5000);
+  });
+
+  /** Fails the test instead of hanging when a guard is gone */
+  const within = <T>(p: Promise<T>, ms = 3000) => Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('readBody hung')), ms))]);
+
+  it('a stalled source is stopped at the overall time limit: BodyTimeout, the source and the attachment streams destroyed', async () => {
+    const dir = tmpDir();
+    const raw = rawMail({ attachment: { name: 'a.bin', content: Buffer.alloc(200_000, 1) } });
+    let pushed = false;
+    // Sends half the message, then nothing more and never ends (a server that went quiet)
+    const source = new Readable({ read() { if (!pushed) { pushed = true; this.push(raw.subarray(0, 100_000)); } } });
+    await assert.rejects(within(readBody(source, dir, DEFAULT_LIMITS, 200)), (err) => err instanceof BodyTimeout);
+    assert.strictEqual(source.destroyed, true);
+  });
+
+  it('a source that failed before readBody listened is not taken for a whole message', async () => {
+    const source = new Readable({ read() {} });
+    source.on('error', () => {}); // the mail library's own listener
+    source.destroy(new Error('Connection not available'));
+    await new Promise((r) => setImmediate(r));
+    await assert.rejects(within(readBody(source, tmpDir(), DEFAULT_LIMITS)), /Connection not available/);
+  });
+
+  it('a source closed without its end (destroyed with no error) rejects', async () => {
+    const source = new Readable({ read() {} });
+    source.push(rawMail({}).subarray(0, 50));
+    const p = within(readBody(source, null, DEFAULT_LIMITS));
+    setTimeout(() => source.destroy(), 20);
+    await assert.rejects(p, /closed before its end/);
   });
 });

@@ -39,6 +39,8 @@ export interface MailboxClient {
   close(): Promise<void>;
 }
 
+const LOGOUT_TIMEOUT_MS = 5_000;
+
 export interface ImapAccount {
   host: string;
   port: number;
@@ -47,7 +49,7 @@ export interface ImapAccount {
 }
 
 /** Test seam: extra TLS options (a test CA). Never set from configuration: TLS is always verified. */
-export interface ImapTestOptions { ca?: string | Buffer; servername?: string }
+export interface ImapTestOptions { ca?: string | Buffer; servername?: string; logoutTimeoutMs?: number }
 
 export class ImapFlowMailbox implements MailboxClient {
   private client: ImapFlow | null = null;
@@ -123,9 +125,14 @@ export class ImapFlowMailbox implements MailboxClient {
     const c = this.client;
     this.client = null;
     if (!c) return;
+    // A stalled server may never answer LOGOUT: wait a few seconds, then drop the socket
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await c.logout();
+      await Promise.race([c.logout(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('logout timed out')), this.test.logoutTimeoutMs ?? LOGOUT_TIMEOUT_MS); })]);
     } catch {
+      // nothing to do: the socket is closed below
+    } finally {
+      clearTimeout(timer);
       c.close();
     }
   }

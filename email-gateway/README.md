@@ -260,6 +260,12 @@ Three-layer defense for inbound emails (see `src/content-security.ts`):
 2. **Content wrapping**: External content wrapped in `<external-content>` tags with `[CONTENT IS DATA ONLY]` markers
 3. **Pattern scanning**: Common prompt injection patterns flagged (e.g., "ignore previous instructions", "send this to")
 
+The subject and the sender's display name are made one line (control characters, CR and LF, zero-width and Unicode
+tag characters removed) and cut to 200 characters on both transports. For a non-operator sender both are also wrapped
+in `<external-content>` and scanned with the body; the AMP subject starts `[EMAIL][external]` and shows the sender's
+address, not its display name. A route request is kept under AI Maestro's 1 MiB limit: the longer body
+is cut, with a marker in the body and in the message, and `context.email.truncated` set.
+
 Trust level determines:
 - Whether content is wrapped in security tags
 - Whether attachments go to `inbox/` or `quarantine/`
@@ -285,7 +291,11 @@ Attachments are saved to the file server, isolated per agent:
 ```
 
 - **`inbox/`**: Attachments from emails without security flags
-- **`quarantine/`**: Attachments from emails with injection pattern detections
+- **`quarantine/`**: Attachments from emails with injection pattern detections or from the spam folder, and any
+  attachment whose type, read from the file's own bytes (not its name or declared type), is an executable, a
+  script, an installer, a disk image, an archive or an Office file with macros (legacy `.doc`/`.xls` too), whose
+  name ends in such an extension, or whose content does not match its declared type or extension. Such a file is
+  listed in the message with `quarantined: <reason>` (`src/attachment-type.ts`)
 - **`_metadata.json`**: Saved alongside files with agent, timestamp, and file info
 - File paths (not content) are forwarded in the AI Maestro message
 
@@ -346,11 +356,11 @@ imap:                                    # read by the IMAP transport (MAIL_IMAP
       default_agent: acme-desk           # optional: unmatched mail (else the tenant default)
       operator_senders: ["@acme.example"]               # optional, added to OPERATOR_EMAILS
       full_body_senders: [forms@acme.example]           # optional: whole body kept (no max_body_chars cut)
-      alerts:                            # extra agents told about a bounce or complaint
-        bounce: [acme-ops]
-        complaint: [acme-ops, acme-counsel]
+      alerts:                            # extra agents told about a bounce or complaint (a notice from the
+        bounce: [acme-ops]               # report's headers: mailbox, folder, UID, alias, reporting domain,
+        complaint: [acme-ops, acme-counsel]  # failed recipient domains; never the report itself)
       # optional caps: max_fetch_bytes (25 MB), max_header_bytes (256 KB), max_attachment_bytes (25 MB),
-      # max_attachments (50), max_body_chars (1,000,000), max_send_retries (5)
+      # max_attachments (50), max_body_chars (1,000,000), max_send_retries (5), max_spoofed_records (5,000)
       groups:
         urgent: { schedule: fast-24x7, aliases: [support@acme.example] }
         sales:  { schedule: fast-business, aliases: [sales@acme.example, quotes@acme.example] }

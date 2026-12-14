@@ -27,8 +27,13 @@ export interface FakeImapOptions {
   pass?: string;
   folders: Record<string, FakeFolder>;
   debug?: boolean;
+  /** A full-message fetch past its first chunk: send half the chunk, then drop the connection */
+  dropMidFetch?: boolean;
+  /** A full-message fetch past its first chunk: send half the chunk, then answer nothing more on this connection */
+  stallMidFetch?: boolean;
 }
 
+const STOP = Symbol('stop');
 const MUTATING = /^(SELECT|STORE|COPY|MOVE|EXPUNGE|APPEND|DELETE|RENAME|CREATE|SUBSCRIBE|UNSUBSCRIBE|SETACL|IDLE)$/;
 
 export async function fakeImap(opts: FakeImapOptions) {
@@ -38,6 +43,7 @@ export async function fakeImap(opts: FakeImapOptions) {
 
   const server = tls.createServer({ key: TEST_KEY, cert: TEST_CA }, (sock) => {
     let selected: FakeFolder | null = null;
+    let stalled = false;
     let buf = Buffer.alloc(0);
     const send = (s: string | Buffer) => {
       if (opts.debug) console.error('S:', String(s).slice(0, 200));
@@ -61,6 +67,7 @@ export async function fakeImap(opts: FakeImapOptions) {
         const hi = b === undefined ? lo : b === '*' ? max : Number(b);
         for (const m of selected!.messages) if (m.uid >= Math.min(lo, hi) && m.uid <= Math.max(lo, hi)) uids.add(m.uid);
       }
+      try {
       selected!.messages.forEach((m, i) => {
         if (!uids.has(m.uid)) return;
         const parts: Buffer[] = [Buffer.from(`* ${i + 1} FETCH (UID ${m.uid}`)];
@@ -88,17 +95,29 @@ export async function fakeImap(opts: FakeImapOptions) {
             const start = Number(mm[2]);
             data = data.subarray(start, start + Number(mm[3]));
             origin = `<${start}>`;
+            if (section === '' && start > 0 && (opts.dropMidFetch || opts.stallMidFetch)) {
+              // Mid-message: half a literal, then the connection drops or goes silent
+              send(Buffer.concat([...parts, Buffer.from(` BODY[]${origin} {${data.length}}\r\n`), data.subarray(0, data.length >> 1)]));
+              if (opts.dropMidFetch) sock.destroy();
+              else stalled = true;
+              throw STOP;
+            }
           }
           parts.push(Buffer.from(` BODY[${section}]${origin} `), literal(data));
         }
         parts.push(Buffer.from(')\r\n'));
         send(Buffer.concat(parts));
       });
+      } catch (e) {
+        if (e === STOP) return;
+        throw e;
+      }
       send(`${tag} OK FETCH completed\r\n`);
     };
 
     const handle = (line: string) => {
       if (opts.debug) console.error('C:', line.slice(0, 200));
+      if (stalled) return;
       const m = /^(\S+)\s+(\S+)\s*(.*)$/.exec(line);
       if (!m) return;
       const [, tag, cmdRaw, rest] = m;
@@ -224,6 +243,7 @@ export async function fakeImap(opts: FakeImapOptions) {
   return {
     port,
     folders: opts.folders,
+    options: opts,
     commands,
     violations,
     get logins() { return logins; },
