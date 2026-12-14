@@ -6,13 +6,13 @@
 import fs from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
-import { cleanHeaderText, sanitizeEmail, type SecurityConfig, type TrustResult } from './content-security.js';
+import { cleanHeaderText, neutralize, sanitizeEmail, type SecurityConfig, type TrustResult } from './content-security.js';
 import { inspectAttachment } from './attachment-type.js';
 import { logEvent } from './api/activity-log.js';
 import { safeSegment } from './safe-path.js';
 import { errLine, clip } from './log-hygiene.js';
 import { fetchRoute, signRoute } from './amp-sign.js';
-import { domainOf, type InboundAttachment, type InboundEmail } from './inbound-email.js';
+import { domainOf, plainMessageId, type InboundAttachment, type InboundEmail } from './inbound-email.js';
 import type { RouteResult } from './router.js';
 import type { AMPRouteRequest, AMPRouteResponse, GatewayConfig } from './types.js';
 
@@ -121,7 +121,8 @@ export function buildRouteRequest(
   // Header text the sender wrote: one line, capped (spec 3.12); the subject is also marked unless from an operator
   const fromName = sanitized.fromName;
   const external = sanitized.trust.level !== 'operator';
-  let message = `New email from ${fromName || ''} <${email.from}>\nTo: ${email.alias}\nSubject: ${sanitized.subject}`;
+  const fromAddress = email.from || 'no valid sender address';
+  let message = `New email from ${fromName || ''} <${fromAddress}>\nTo: ${email.alias}\nSubject: ${sanitized.subject}`;
   if (email.bodyTimedOut) message += '\n[The message body could not be read on several polls: only its headers were read. Open it in the mailbox to read the rest.]';
   else if (email.headersOnly) message += '\n[Message too large: only its headers were read. Open it in the mailbox to read the rest.]';
   if (ctx.cutToFit) message += '\n[Body cut to fit the AI Maestro message size limit. Open the mail in the mailbox to read the rest.]';
@@ -132,7 +133,7 @@ export function buildRouteRequest(
   return {
     to: target.agentAddress,
     // An outside sender's display name is never in the one-line subject an inbox list shows: only its address
-    subject: `[EMAIL]${external ? '[external]' : ''} From: ${(!external && fromName) || email.from} - ${cleanHeaderText(email.subject)}`,
+    subject: `[EMAIL]${external ? '[external]' : ''} From: ${(!external && fromName) || fromAddress} - ${neutralize(cleanHeaderText(email.subject))}`,
     priority: target.urgent ? 'high' : 'normal',
     payload: {
       type: 'notification',
@@ -163,22 +164,22 @@ export function buildRouteRequest(
           hasAttachments: attachmentCount > 0,
           attachmentCount,
           attachments: savedAttachments.length > 0 ? savedAttachments.map((a) => ({
-            name: cleanHeaderText(a.name),
+            name: neutralize(cleanHeaderText(a.name)),
             type: a.type,
             size: a.size,
             path: a.path,
             quarantined: a.quarantined,
           })) : undefined,
           attachmentsNotSaved: dropped.length > 0
-            ? dropped.map((a) => ({ name: cleanHeaderText(a.name), size: a.size, reason: a.dropped }))
+            ? dropped.map((a) => ({ name: neutralize(cleanHeaderText(a.name)), size: a.size, reason: a.dropped }))
             : undefined,
           attachmentsFailed: kept.length > 0 && savedAttachments.length === 0 ? true : undefined,
           headersOnly: email.headersOnly || undefined,
           bodyTimedOut: email.bodyTimedOut || undefined,
           truncated: email.truncated || ctx.cutToFit || undefined,
           copy: email.copy || undefined,
-          messageId: email.messageId,
-          inReplyTo: email.inReplyTo,
+          messageId: plainMessageId(email.messageId),
+          inReplyTo: plainMessageId(email.inReplyTo),
         },
         security: {
           trust: sanitized.trust.level,
@@ -212,7 +213,7 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
     ? { level: email.spamFolder ? 'external' : email.trust, reason: email.spamFolder ? 'delivered from the spam folder' : email.trustReason }
     : undefined;
   const sanitize = (e: InboundEmail) => sanitizeEmail(
-    { from_email: e.from, from_name: e.fromName ?? undefined, subject: e.subject, text: e.textBody ?? undefined, html: e.htmlBody ?? undefined },
+    { from_email: e.from, from_name: e.fromName ?? undefined, subject: e.subject, text: e.textBody ?? undefined, html: e.htmlBody ?? undefined, attachment_names: e.attachments.map((a) => a.name) },
     deps.securityConfig,
     { spf: e.auth.spf as any, dkim: e.auth.dkim === null ? undefined : { valid: e.auth.dkim }, dmarc: e.auth.dmarc as any },
     trustOverride,

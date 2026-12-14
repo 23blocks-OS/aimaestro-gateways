@@ -28,7 +28,8 @@ export interface ParsedHeaders {
   report: 'bounce' | 'complaint' | null;
 }
 
-const ADDRESS = /^[^@\s<>"]+@[^@\s<>"]+$/;
+/** A plain address, printable ASCII only (no quotes, brackets or spaces; no text a model reads) */
+const ADDRESS = /^[\x21\x23-\x3b\x3d\x3f\x41-\x7e]+@[\x21\x23-\x3b\x3d\x3f\x41-\x7e]+$/;
 
 function addresses(a: AddressObject | AddressObject[] | undefined): string[] {
   const list = Array.isArray(a) ? a : a ? [a] : [];
@@ -64,7 +65,9 @@ export async function parseHeaders(raw: Buffer): Promise<ParsedHeaders | null> {
     const refs = p.references;
     return {
       headers,
-      from: (from?.address ?? '').toLowerCase(),
+      // A quoted local part can carry any text: only a plain address is kept. Several From addresses: none is the
+      // sender (trust and sender rules must not pick the first one)
+      from: p.from?.value?.length === 1 ? bareAddress(from?.address ?? '') ?? '' : '',
       fromName: from?.name || null,
       to: addresses(p.to),
       cc: addresses(p.cc),
