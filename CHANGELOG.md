@@ -3,6 +3,15 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: a parser error no longer ends the process)
+
+### email-gateway 0.2.6
+
+- One outside mail could end the process, and again after every restart: a parser error (for example a mail with
+  more than 1000 MIME parts) was emitted a second time when the parser was destroyed, with no listener. The body
+  read now listens with `on` and stops once; the read rejects, and the mail goes out headers only after
+  `max_body_timeouts` (0.2.5).
+
 ## 2026-12-14 (email: a body that never finishes reading)
 
 ### email-gateway 0.2.5
