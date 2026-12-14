@@ -44,6 +44,11 @@ What the gateway can count on, and must fit in:
   secret, the operator updates the host file and restarts the VM.
 - At first it has no AMP identity, no AI Maestro connection and no heartbeat. All three are setup steps (section 7).
 
+**Mail providers.** This change supports Google Workspace mailboxes (app password, IMAP and SMTP, Sent filed by the
+provider). A provider that does not file SMTP mail in Sent by itself needs an IMAP APPEND, which this read-only design
+does not do. A provider without basic-auth IMAP and SMTP (for example Microsoft 365) needs OAuth (F001). A company on
+such a provider waits for that work; it is not a configuration gap.
+
 ### Out of scope
 
 - Waking the agent. AI Maestro does that (3.11). The gateway sends its AMP message as it does today.
@@ -57,7 +62,7 @@ What the gateway can count on, and must fit in:
 |---|---|
 | Inbound: Mandrill POSTs to `/inbound`; signature checked per tenant; spam drop; `_id` dedupe kept 24 h in `{ATTACHMENTS_PATH}/.inbound-dedup.json` | `server.ts`, `inbound-guard.ts` |
 | Request body limit 25 MB, parsed in memory by Express. No limit per attachment, no limit on the attachment count, no check of the attachment type | `server.ts` |
-| Routing: AI Maestro email index first, then `routing.yaml` `routes` (exact address, lower-cased) and `defaults` (per tenant); a route is only `{ agent }`, one agent per address. The agent address is always built as `<agent>@<AMP_TENANT>.aimaestro.local` | `router.ts`, `config.ts` |
+| Routing: AI Maestro email index first, then `routing.yaml` `routes` (exact address, lower-cased) and `defaults` (per tenant); a route is only `{ agent }`, one agent per address. A local route's agent address is built as `<agent>@<AMP_TENANT>.aimaestro.local`; an email index entry may give its own address | `router.ts`, `config.ts` |
 | Mandrill routes by the first `To` address only | `server.ts` |
 | `routing.yaml` is not validated: unknown keys are ignored, a bad entry is read as `{ agent: undefined }` | `config.ts` |
 | `PATCH /api/config/routing` rewrites `routing.yaml` with only `routes` and `defaults`. Any other key in the file is lost | `api/config-api.ts` |
@@ -135,7 +140,10 @@ Fields that are unknown are omitted, as `signRoute` already does.
 - All due groups of one mailbox are polled on the same connection, one after another. No concurrent logins to one
   mailbox. Several mailboxes are polled one after another, never at the same time (3.14).
 - Rules carried over from the bridge, per group cursor:
-  - **First run** (no cursor): set `lastUid` to the highest UID and announce nothing.
+  - **First run** (no cursor): set `lastUid` to the highest UID and announce nothing. In `live` mode a first run is
+    allowed only while the mailbox has no live alias (nothing could be missed then), or when
+    `MAIL_ALLOW_FIRST_RUN=true` is set for one start. Otherwise a mailbox with no state stops and alarms: a lost data
+    disk must never become a silent skip of new mail (3.8).
   - **UIDVALIDITY changed**: log it, alarm (3.13), move the cursor to the highest UID, no replay. The Message-ID
     dedupe still holds.
   - **Dedupe**: a delivery key `(Message-ID, agent)` is kept 30 days (at most 5,000 keys per mailbox). A mail
@@ -169,8 +177,12 @@ Routing decides, for one mail in one folder of one mailbox, which agents get it.
    display name. A sub-address (`sales+x@acme.example`) is not `sales@acme.example`; it falls to the default group.
    Every configured alias of the mailbox found there counts. None found: the default group, routed to the tenant
    default.
-2. **The agent for each alias.** As today (`router.ts`): AI Maestro's email index first, then `routes`, then the
-   tenant's `defaults`. Several aliases may name the same agent.
+2. **The agent for each alias.** On the IMAP path a `routes` entry is the authority: it carries `urgent`, `copy_to` and
+   `from_rules`. An alias with no route uses AI Maestro's email index, as today. If the index cannot be reached for such
+   an alias, the delivery fails and is retried (3.2); it does not fall through to the tenant default, so a short outage
+   never sends mail to the wrong agent. Mail that matched no alias goes to the tenant's `defaults`. Several aliases may
+   name the same agent. Every agent name in the configuration (`agent`, `copy_to`, `from_rules`, `hold`, `alerts`,
+   `escalate_to`, `send_as.agents`, timer targets) is turned into a full AMP address by the rule in 3.9 before use.
 3. **Sender rules.** A route may have `from_rules`: mail from a given sender (exact address, or `@domain` for exactly
    that domain) to that alias goes to another agent instead. A sender rule applies **only when the sender is
    authenticated** by the mailbox's own server (the aligned rule in 3.5). Otherwise anyone could pick the agent by
@@ -178,8 +190,8 @@ Routing decides, for one mail in one folder of one mailbox, which agents get it.
 4. **Copies.** A route may have `copy_to`: more agents that each get the same mail as a copy (`context.email.copy`).
    Each copy is its own delivery, with its own dedupe key `(Message-ID, agent)`.
 5. **Hold.** An agent on the hold list gets nothing (see below). Other agents for the same mail are not affected.
-6. **Live.** An alias is delivered only when it is live (3.9 `live_aliases`, section 8). Mail for an alias that is not
-   live is handled as in shadow mode: logged (3.10), not delivered.
+6. **Live.** An alias is delivered only for UIDs inside one of its `live_aliases` entries (3.9, section 8). Mail for
+   an alias that is not live is handled as in shadow mode: logged (3.10), not delivered.
 
 The headers in step 1 are written by the sender, so they choose the route, never the trust (3.5). A mail Bcc'd to one
 alias with another alias in `To` goes to the `To` alias; see open question 1.
@@ -207,10 +219,13 @@ agent, or every other alias in the group would stop too.
   per agent with `on_release`:
   - `replay` (default): the gateway fetches each held UID again (EXAMINE and PEEK, as always) and delivers it in UID
     order, at most 50 per poll tick, with the normal dedupe, trust and caps. If the folder's UIDVALIDITY has changed,
-    it searches by Message-ID (`UID SEARCH HEADER Message-ID`). A mail no longer in the mailbox is counted as "gone
-    while held".
+    it searches by Message-ID (`UID SEARCH HEADER Message-ID`) and takes the lowest matching UID; other matches are
+    counted, not delivered (a sender chooses its Message-ID). A mail no longer in the mailbox is counted as "gone while
+    held".
   - `summary`: the gateway sends the agent one AMP message: how many mails were held, per alias, the UIDs and
     folders, and the time span. No subject or body. The agent reads them in the mailbox itself.
+- Holds are read at start. On the front desk every configuration change is a VM restart, so a hold lifts at the next
+  start.
 - A held record is deleted once it is delivered, summarised, or found gone. The postmaster digest counts held mail
   per agent.
 
@@ -247,8 +262,9 @@ Ported from the bridge's `trust.ts`, with the same rules for the classes kept he
 - Passed means `dmarc=pass`, or `dkim=pass` with `header.d` aligned to the From domain, or `spf=pass` with
   `smtp.mailfrom` aligned, alignment by organisational domain (Public Suffix List, `tldts`).
 - Only the From **address** counts: not the display name, not `Reply-To`, not `Sender`.
-- The operator allowlist is today's `OPERATOR_EMAILS` (exact address, or `@domain` for exactly that domain), plus an
-  optional per-mailbox `operator_senders` list.
+- The operator allowlist is today's `OPERATOR_EMAILS` plus an optional per-mailbox `operator_senders` list. Today
+  `OPERATOR_EMAILS` holds exact addresses only. This change adds `@domain` (exactly that domain, no subdomains), as
+  the bridge has it, for both transports; `PATCH /api/config/security` accepts it.
 
 | Class | Rule | What happens |
 |---|---|---|
@@ -270,8 +286,9 @@ and never to an outside person: timer code has no access to the SMTP or Mandrill
 **Watchdog: unacknowledged urgent mail.**
 - A delivery for an alias with `urgent: true` is sent with AMP priority `high` and recorded as a pending ack:
   `{ deliveryId, messageId, alias, agent, deliveredAt }`.
-- In this change it is acknowledged only when the agent sends the gateway an `emailReply` whose `inReplyTo` equals
-  that Message-ID. No new AMP payload type is defined here. A separate acknowledgement, for urgent mail that needs no
+- In this change it is acknowledged only when an `emailReply` from that agent (or an agent in `escalate_to`) whose
+  `inReplyTo` equals that Message-ID is **sent** (SMTP or Mandrill accepted it). A refused or shadow-mode reply does
+  not count. No new AMP payload type is defined here. A separate acknowledgement, for urgent mail that needs no
   reply, waits for open question 4.
 - Not acknowledged within `ack_within` (default 15 minutes): one AMP message, priority `high`, to each agent in
   `escalate_to`, with alias, sender domain, the time it arrived, the original agent and the delivery id. No subject or
@@ -292,16 +309,25 @@ recipient domains (top 10) and counts. No subjects, no bodies. Built from the se
 
 - A second transport in `outbound.ts`. The agent → gateway message does not change: `emailReply` as today, and the
   same `[EMAIL-SENT]` / `[EMAIL-FAILED]` confirmations.
-- **Transport choice**: a `from` address listed in `outbound.send_as` goes out by SMTP through that mailbox. Any other
-  `from` goes through Mandrill as today, and only while Mandrill is configured; without Mandrill it is refused with
-  `[EMAIL-FAILED]`.
-- **Send-as check** (SMTP only in this change): the requesting agent (the AMP envelope `from`, which AI Maestro
-  verified) must be in the alias's `agents`, and the alias must be live (3.9). Otherwise `[EMAIL-FAILED]` with reason
+- **Transport choice**: a `from` address listed in `outbound.send_as` goes out by SMTP through that mailbox. A `from` on
+  the domain of any configured alias or mailbox, but not in `send_as`, is refused with `[EMAIL-FAILED]` ("not a
+  send-as alias"): an agent cannot use Mandrill to send as a company address nobody gave it. Any other `from` goes
+  through Mandrill as today, and only while Mandrill is configured; without Mandrill it is refused.
+- **Send-as check** (SMTP only in this change): the requesting agent must be in the alias's `agents`, and the alias
+  must be live (an entry with no `until_uid`; a rolled-back alias is not live for sending). The requester is the AMP
+  envelope `from` of a message AI Maestro verified. It is compared as a **full AMP address** with the full addresses of
+  `agents` (3.9), never by name or local part. A request with no envelope `from` is refused; the sender-folder name
+  that `outbound.ts` falls back to today is not used. A mailbox stopped by a configuration error stops its `send_as`
+  aliases too. Otherwise `[EMAIL-FAILED]` with reason
   "not allowed to send as <alias>", and an audit line. The same check for Mandrill belongs to F001.
 - **Request checks** before anything is sent (refused with `[EMAIL-FAILED]` and the reason): no CR or LF in any header
   value (`from`, `fromName`, `to`, `cc`, `bcc`, `subject`, `inReplyTo`); every address parses as one address; at most
   `limits.max_recipients` recipients; attachments within the outbound caps (3.12). Header values are passed to the
   mail library as structured fields, never as raw header text.
+- **Outbound attachments** are built by the gateway from `{ name, type, content }` (base64) only. Any other field the
+  agent sends (`path`, `href`, `raw`, ...) is refused. `nodemailer` runs with `disableFileAccess` and
+  `disableUrlAccess`, so an attachment can never read a file on the front desk (such as the credentials file) or
+  fetch a URL. `name` and `type` get the same CR/LF check as headers.
 - Each alias is configured as **send-as** in the mail provider for the mailbox user. The gateway logs in to the
   mailbox's SMTP host (Google: `smtp.gmail.com`, 465, TLS, certificate checked) as the mailbox user and sets `From:`
   to the alias. Gmail rewrites `From` to the primary address when the alias is not configured; the setup checklist
@@ -327,8 +353,12 @@ system. On the front desk VM there is no AI Maestro, so that folder is not there
 its requests through AMP's pending-messages API on the AI Maestro it is connected to (`GET /api/v1/messages/pending`
 with its AMP key, acknowledged after the request is processed). This is an existing AMP mechanism; no new message
 type. The file-system reader stays for a gateway that runs on the AI Maestro host. Which reader runs is set by
-`OUTBOUND_SOURCE` (3.9). Before implementation, a test against AI Maestro confirms that a message routed to the
-gateway's address lands in that pending queue (open question 11).
+`OUTBOUND_SOURCE` (3.9).
+
+This path is **not proven yet**. Read from AI Maestro's code, a gateway registered with `/api/v1/register` is not a
+remote agent there, so a message routed to it is likely written to a file inbox on the AI Maestro host, not to the
+pending queue. `MAIL_SMTP_MODE=live` on a front desk is therefore blocked on open question 11. Inbound (IMAP) does not
+depend on it.
 
 ### 3.8 State
 
@@ -344,11 +374,16 @@ On the gateway's data disk, `STATE_DIR` (default `./data`, the same key the Lark
 | `tmp/` | messages being parsed (3.2); emptied at start |
 | `shadow/` | the same files for shadow mode, never read in live mode |
 
+- Spoofed records are capped at 5,000 per mailbox and dead-letter records at 1,000; the oldest are dropped and
+  counted. Delivery keys are capped as in 3.2.
 - Written as today's dedupe store does: write a temp file, then rename; mode `0600`. The previous version is kept as
   `.bak`.
 - An unreadable state file does **not** start fresh. (Fresh means "first run", which skips everything that arrived
   since the last good cursor.) The gateway tries `.bak`. If that fails too, IMAP stays stopped, `/health` says why,
   and the watchdog alarms. The operator deletes the file to accept a first run.
+- A **missing** state file is a first run, which 3.2 allows in `live` mode only while no alias is live or with
+  `MAIL_ALLOW_FIRST_RUN=true`.
+- `STATE_DIR` must be on a disk that survives a VM restart (not the settings disk, not a tmpfs).
 
 ### 3.9 Per-company configuration (normative)
 
@@ -359,7 +394,7 @@ only, with no code change. A test enforces this (5.4).
 
 This change removes the built-in fallback agent name of `AMP_DEFAULT_AGENT` (unset means none) and ports none of the
 bridge's built-in names (2). It also stops assuming the agent address form: a route's `agent` that contains `@` is
-used as the full AMP address; a bare name gets today's form, `<agent>@<AMP_TENANT>.aimaestro.local`, unless
+used as the full AMP address; a bare name (every agent name in the configuration, not only `agent`) gets today's form, `<agent>@<AMP_TENANT>.aimaestro.local`, unless
 `AMP_AGENT_DOMAIN` sets another domain (for example `<agent>@acme`).
 
 #### The gateway's AMP identity
@@ -396,6 +431,8 @@ Rotation: update the host settings file, restart the VM.
 | `AMP_AGENT_DOMAIN` | (unset) | the domain for bare agent names; unset keeps today's `<AMP_TENANT>.aimaestro.local` |
 | `AMP_MAESTRO_URL` | `http://127.0.0.1:23000` | existing; on the front desk it is the company's AI Maestro |
 | `AMP_DEFAULT_AGENT` | (unset) | existing; the built-in fallback name is removed |
+| `MAIL_ALLOW_FIRST_RUN` | `false` | `true` for one start to accept a first run while aliases are live (3.2) |
+| `SETTINGS_READ_ONLY` | `false` | `true` on the front desk: `PATCH /api/config/routing` and `PATCH /api/config/security` answer `409` (the settings disk is rewritten at every boot, so a runtime change would be lost and is not reviewed) |
 | `PLATFORM_URL` | (unset) | the platform's base URL for the heartbeat, with its path prefix (3.13); unset means no heartbeat |
 | `COMPANY_ID` | (unset) | the company's id on the platform; required when `PLATFORM_URL` is set |
 
@@ -438,7 +475,7 @@ imap:
     fast-business: { every: 5m,  window: business_hours }
     slow-business: { every: 30m, window: business_hours }
 
-  limits:                           # optional; defaults shown (3.12)
+  limits:                           # optional; defaults shown (3.12); KB and MB are 1024 and 1024*1024 bytes
     max_message_bytes: 25MB
     max_header_bytes: 256KB
     max_attachments: 20
@@ -473,6 +510,8 @@ imap:
         - { alias: support@acme.example, from_uid: 48211 }
         - { alias: sales@acme.example,   from_uid: 48390, until_uid: 48502 }   # rolled back at 48502
         - { alias: default,              from_uid: 48211 }   # the default group's unmatched mail
+        - { alias: support@acme.example, folder: "[Gmail]/Spam", from_uid: 9120 }  # spam folder, mode deliver
+      # folder defaults to the mailbox's folder; UIDs are per folder
     acme-hr:                        # a second mailbox of the same company, its own folder and groups
       tenant: acme
       host: imap.gmail.com
@@ -493,7 +532,7 @@ imap:
   timers:
     watchdog:
       ack_within: 15m
-      escalate_to: [acme-desk, acme-ops]     # required if any route is urgent or any alarm can fire
+      escalate_to: [acme-desk, acme-ops]     # required
       poll_stale_after: 3           # ticks
       cursor_stuck_after: 3         # ticks
     postmaster_digest: { at: "07:30", to: acme-postmaster }
@@ -521,25 +560,34 @@ mailboxes:
 
 #### Validation
 
-One pure function, `validateMailConfig(routing, credentials, env) → { config, errors[] }`, in a new `mail-config.ts`.
-No new dependency. It runs at start and on every reload.
+Two steps, in a new `mail-config.ts`, no new dependency. They run at start and on every reload, whatever the modes are
+(so a configuration is proven before it is used):
+
+1. `validateMailConfig(routing, credentials, env) → { config, errors[] }`: pure; checks the files and the environment
+   keys on their own.
+2. `applyToState(config, state) → { actions[], errors[] }`: compares `live_aliases` with the entries state last
+   accepted, records new ones, and plans a rescan for a `from_uid` or `until_uid` below the group's cursor (section 8).
 
 - Each error names the path and the problem, for example
   `imap.mailboxes.acme-desk.groups.sales.schedule: unknown schedule "fast-biz"`. All errors are listed, not only the
   first.
 - **File-level errors** stop IMAP and SMTP for every mailbox. The Mandrill path keeps running as today. The process
-  stays up, so `/health` can show the errors. File-level errors are: YAML that does not parse; an unknown key anywhere
+  stays up, so `/health` can show the errors. File-level errors are: an environment key in 3.9 with a value outside its
+list (for example `MAIL_IMAP_MODE=lve`); YAML that does not parse; an unknown key anywhere
   under `imap` or in a route (this catches typos); a missing or invalid `timezone`; a bad duration or a duration below
   `1m`; a secret-looking key (`password`, `app_password`, `secret`, `token`, `api_key`) anywhere in `routing.yaml`; a
-  route address that is not one valid address; a `from_rules` entry that is not an address or `@domain`; `PLATFORM_URL`
-  without `COMPANY_ID` or without `platform.gateway_token`.
+  route address that is not one valid address; a `from_rules` entry that is not an address or `@domain`; a bad
+  `limits`, `hold`, `timers` or `heartbeat` value; `PLATFORM_URL` that is not `https://`, or without `COMPANY_ID` or
+  `platform.gateway_token`.
 - **Mailbox-level errors** stop that mailbox only, with an alarm (3.13). They are: a missing required field; a missing
-  credential; an alias in two groups or in two mailboxes; no default group or two; an unknown schedule; an alias with no
-  route and no tenant default; a `send_as` alias whose mailbox is unknown, has no `smtp`, or whose agents list is empty;
-  a malformed `live_aliases` entry; a `live_aliases` alias that is not in a group of that mailbox; `until_uid` below
-  `from_uid`; and a new `from_uid` or `until_uid` below that group's current cursor (section 8 explains why).
-- A reload that has any error is refused. The previous configuration stays in force, and the errors are logged and
-  shown in `/health`.
+  credential; an alias in two groups or in two mailboxes; no default group or two; an unknown schedule; a `send_as` alias whose mailbox is unknown, has no `smtp`, or whose agents list is empty;
+  a malformed `live_aliases` entry; a `live_aliases` alias that is not in a group of that mailbox; a `live_aliases`
+  folder the mailbox does not read; and `until_uid` below `from_uid`.
+- A reload that has any error is refused. The previous configuration stays in force, and the errors are logged in
+  full and shown in `/api/config` (behind `ADMIN_TOKEN`). `/health` shows only the path and an error code, never a
+  value, because it has no token.
+- On the front desk every change comes with a VM restart (1). `reloadRouting` and the PATCH routes matter only on a
+  host without `SETTINGS_READ_ONLY`.
 - `PATCH /api/config/routing` validates the whole new file with the same function, keeps every key it does not change
   (today it drops them), and refuses an invalid file with `400` and the error list.
 
@@ -570,8 +618,9 @@ existing wake paths, as today.
 The gateway keeps sending one `POST /api/v1/route` per delivery, as today. It does not call the wake route or the fetch
 route in this change: it knows the agent's AMP address, not its id or host. It relies on these things:
 
-1. A `2xx` answer from `/api/v1/route` (status `delivered` or `queued`) means AI Maestro has stored the message and
-   will not lose it. The gateway then moves its cursor. Anything else is a failed delivery and is retried (3.2).
+1. A `2xx` answer from `/api/v1/route` (status `delivered` or `queued`) means AI Maestro has stored the message. A
+   queued message waits in AI Maestro's relay queue for at most its time-to-live (7 days by default); a full queue
+   answers `429`, which the gateway treats as a failed delivery. The gateway then moves its cursor. Anything else is a failed delivery and is retried (3.2).
 2. AI Maestro wakes the agent, or delivers the message when the agent's host pulls. The gateway does not check this.
    The urgent watchdog (3.6) is the check that someone acted.
 3. The route request is signed with the gateway's own AMP identity (3.9), and AI Maestro checks the signature.
@@ -598,7 +647,8 @@ All inbound mail is untrusted content until 3.5 says otherwise, and even operato
   archives go to `quarantine/`, whatever the trust class. External mail with a flagged injection scan goes to
   `quarantine/` as today.
 - **Attachment storage**: files are written with mode `0600` under
-  `ATTACHMENTS_PATH/<agent>/<inbox|quarantine>/<date>/<message>/`, names cleaned by `safeSegment`. Nothing is ever
+  `ATTACHMENTS_PATH/<agent>/<inbox|quarantine>/<date>/<message>/`. Every segment, the agent segment too (it can come
+  from the email index or contain `@`), is cleaned by `safeSegment`. Nothing is ever
   opened, run or previewed by the gateway. `ATTACHMENTS_PATH` must not be inside `ui/dist` (the gateway serves that
   folder); the loader refuses that.
 - **Outbound header injection**: the request checks in 3.7.
@@ -614,10 +664,11 @@ All inbound mail is untrusted content until 3.5 says otherwise, and even operato
 
 - `healthy`: true or false, by the rule below.
 - Per mailbox: `state` (`ok`, `off`, `shadow`, `config-error`, `state-error`, `login-backoff` or `stopped`); `errors`
-  (validation errors: paths and problems, no secrets); `lastLoginOkAt`; `deadLetters24h`; `deadLettersOpen`;
+  (path and error code only); `lastLoginOkAt`; `deadLetters24h`; `deadLettersOpen`;
   `heldOpen`; `alarmsOpen`.
 - Per group and folder: `lastPollOkAt`, `cursorAgeSeconds` (time since the cursor last moved while mail was waiting; 0
   when the group is caught up), `pendingUids` (highest UID seen minus the cursor), `cursor`.
+- `outbound`: `lastReadOkAt` (the AMP inbox or pending queue), `retryBacklog` and the age of the oldest retry.
 - `heartbeat`: time and HTTP status of the last heartbeat.
 
 Only mailbox, folder and group names appear; no alias, address or subject.
@@ -632,12 +683,16 @@ Only mailbox, folder and group names appear; no alias, address or subject.
    is longer.
 4. No cursor-stuck, polling-failed, mailbox-stopped or state-error alarm is open.
 5. No delivery to AI Maestro has been failing for longer than `healthy_poll_within`.
+6. When `MAIL_SMTP_MODE` is not `off`: the outbound reader read its inbox within `healthy_poll_within`, and no SMTP
+   retry is older than 30 minutes.
+
+A mailbox that is `off` counts as healthy; with every mailbox `off`, healthy means only rule 1.
 
 Dead letters and held mail do not make the gateway unhealthy; they have their own alarms.
 
 **Heartbeat.** The platform has a gateway heartbeat route, served by the company's platform (not by AI Maestro):
 `POST <PLATFORM_URL>/companies/<COMPANY_ID>/gateway-heartbeat` (`PLATFORM_URL` includes the platform's own path
-prefix), with no body and the company's gateway token as
+prefix, must be `https://`, and `COMPANY_ID` is URL-encoded), with no body and the company's gateway token as
 `Authorization: Bearer`. It answers `204`; a wrong token or company id is `403`. The platform raises an alarm after
 15 minutes without a beat. The exact path and rules are the platform's; the gateway only calls the route.
 
@@ -659,6 +714,7 @@ path that works when AI Maestro is down.
 | Cursor stuck | a group has mail waiting (`pendingUids > 0`) and its cursor has not moved for `cursor_stuck_after` of its ticks |
 | Dead letter | a mail was dead-lettered (one alarm per mail, with mailbox, folder, group, UID, reason) |
 | Held mail dropped | the held list of an agent is full (3.4.1) |
+| Outbound stalled | rule 6 of "healthy" fails |
 | UIDVALIDITY changed | 3.2 |
 | Mailbox stopped | a mailbox-level configuration error, a missing credential, or an unreadable state file |
 
@@ -691,11 +747,12 @@ The VM has 768 MB for all its gateways.
 | Configuration invalid at start | IMAP and SMTP off (file-level) or that mailbox off (mailbox-level); errors in the log and `/health`; alarm; no heartbeat |
 | Configuration invalid on reload | Refused; previous configuration stays |
 | State file corrupt | `.bak`, else IMAP stops and alarms (never a silent first run) |
+| State file missing while aliases are live | That mailbox stops and alarms until `MAIL_ALLOW_FIRST_RUN=true` |
 | Gateway restarted mid-batch | Resumes from the last saved mail; dedupe stops a repeat |
 | SMTP transient | Retry 1/5/15 min, then `[EMAIL-FAILED]` |
 | SMTP permanent | `[EMAIL-FAILED]` at once |
 | Alias not send-as in the mail provider | Gmail rewrites `From`; caught by the setup check (section 7, step 3) |
-| Agent asks to send as an alias it does not own, or with CR/LF in a header | `[EMAIL-FAILED]`, audit line |
+| Agent asks to send as an alias it does not own, as a company address not in `send_as`, with CR/LF in a header, or with a file or URL attachment | `[EMAIL-FAILED]`, audit line |
 | No AMP signing key in live mode | Configuration error; nothing routed unsigned |
 | Heartbeat refused (`403`) | Logged once; in `/health`; the platform alarms on the silence |
 | Clock change or DST | Ticks recomputed from `timezone`; a missed slot fires once |
@@ -754,12 +811,15 @@ The repo's runner is `node --test` with `tsx`; the tests follow it (open questio
 20. Corrupt state: `.bak` used; both bad: IMAP stopped and alarmed, no first run.
 21. Credentials and the gateway token never appear in `/api/config`, `/health`, the activity log or the logs, also when
     login fails with an error that echoes the input.
-22. Cut-over: `live_aliases` boundaries (`from_uid`, `until_uid`) deliver exactly the UIDs inside them; a boundary
-    below the group cursor is refused (section 8).
-23. Outbound request checks: CR/LF in each header field, too many recipients, oversized attachments: each refused.
-24. Memory: a 25 MB message with a 20 MB attachment is processed with the heap limit of 3.14; the attachment on disk
+22. Cut-over: `live_aliases` boundaries (`from_uid`, `until_uid`) deliver exactly the UIDs inside them, per folder; a
+    boundary below the group cursor triggers a rescan of that alias only, and each mail in the range is delivered once
+    (section 8).
+23. Outbound request checks: CR/LF in each header field and in attachment `name` and `type`, too many recipients,
+    oversized attachments, an attachment with `path` or `href`, a `from` on a company domain not in `send_as`, a request
+    with no envelope `from`, and a requester whose name matches but whose full address does not: each refused.
+24. Memory: a 24 MB message with a 15 MB attachment (about 20 MB once encoded, under both caps) is processed with the heap limit of 3.14; the attachment on disk
     matches byte for byte; resident memory stays under the ceiling.
-25. `OUTBOUND_SOURCE=amp-pending`: a request from the fake pending queue is sent and acknowledged only after it was
+25. `OUTBOUND_SOURCE=amp-pending` (once open question 11 is settled): a request from the fake pending queue is sent and acknowledged only after it was
     processed; a crash before the ack sends it again with the same Message-ID.
 26. No signing key with a mode `live`: configuration error; a `403 invalid_signature` is not retried unsigned for mail
     routes.
@@ -775,6 +835,9 @@ The repo's runner is `node --test` with `tsx`; the tests follow it (open questio
     mail is still routed.
 31. Heartbeat: sent every 5 minutes while healthy, with the bearer token and no body; not sent while any healthy rule
     fails (one case per rule in 3.13); a `403` is logged once with no token in the line.
+32. Missing state file: in `live` with a live alias, the mailbox stops and alarms; with no live alias, or with
+    `MAIL_ALLOW_FIRST_RUN=true`, the first-run rule applies.
+33. `SETTINGS_READ_ONLY=true`: both PATCH routes answer `409` and change nothing.
 
 ### 5.3 Guards and their negative controls
 
@@ -787,11 +850,13 @@ the script fails too, so the table cannot go stale quietly.
 | Guard | Test (5.2) | Mutation | The test fails because |
 |---|---|---|---|
 | Send-as check | 17 | the send-as check returns "allowed" | the fake SMTP server receives a mail from a non-owner |
+| No send-as through Mandrill | 23 | the company-domain check on Mandrill `from` is removed | the fake Mandrill endpoint receives the mail |
+| Outbound attachments cannot read files | 23 | `path` is passed through to `nodemailer` | the fake SMTP server receives the file's content |
 | Sender trust: our authserv-id only | 8 | `ourAuthResults` accepts any authserv-id | forged-header fixtures come out `operator` |
 | Sender trust: spoofed not delivered | 9 | spoofed handled as external | the fake AI Maestro receives a delivery |
 | Sender rules need authentication | 28 | the authentication check on `from_rules` is removed | the unauthenticated mail goes to the rule's agent |
 | Exact alias match | 27 | the match uses `includes` instead of equality | `xsales@acme.example` is routed to the sales agent |
-| Cursor survives a restart | 6 | state save is skipped | the restarted run delivers mail again |
+| Cursor survives a restart | 6, 32 | state save is skipped | the restarted run either delivers mail again or (as a first run) skips new mail; the test asserts both "no repeat" and "no loss" |
 | Corrupt state is not a first run | 20 | an unreadable file returns an empty state | the run takes the first-run path and no alarm is seen |
 | Held mail is not lost | 29 | the held record is not written | nothing is replayed when the hold lifts |
 | EXAMINE only, nothing marked read | fake IMAP server | open with `SELECT`, or fetch `BODY[]` without PEEK | the fake IMAP server fails the test |
@@ -801,6 +866,7 @@ the script fails too, so the table cannot go stale quietly.
 | Outbound header injection | 23 | the CR/LF check is removed | the fake SMTP server receives the injected header |
 | Configuration validation | 12 | the validator returns no errors | the invalid fixture starts its mailbox |
 | Cut-over boundary | 22 | the `from_uid` check is removed | mail below `from_uid` is delivered |
+| Cut-over rescan | 22 | the rescan below the cursor is skipped | mail between the boundary and the cursor is never delivered |
 | Timers never send mail | 16 | the timer module imports `outbound.ts` | the import test fails |
 | Signed routes only | 26 | the unsigned retry is allowed for mail routes | the fake AI Maestro receives an unsigned route |
 | Heartbeat only while healthy | 31 | the healthy check returns true | the fake platform receives a beat while a mailbox is stopped |
@@ -815,7 +881,10 @@ the script fails too, so the table cannot go stale quietly.
 - **No company in the code.** A test reads every file under `src/` and fails if it finds a fixture company's domain,
   alias, agent name or mailbox name, or the built-in agent name this change removes.
 - **In the rollout.** One real test mailbox (its own provider account, not the company's) is brought up on a front desk
-  VM by following section 7 word for word, before the company's shadow day. Any step that needed more than the
+  VM by following section 7 word for word, before the company's shadow day. It passes when: a mail from outside
+  reaches the right agent; a mail from an operator address comes out `operator`; a reply goes out with the alias as
+  `From`; the platform sees the heartbeat and alarms when a mailbox is broken on purpose; and no mail in the test
+  mailbox changed its `\Seen` flag. Any step that needed more than the
   checklist says is fixed in the checklist first.
 
 ## 6. Security review (a gate before shadow)
@@ -835,11 +904,13 @@ starts only when every point is "pass" or has an accepted, written exception.
 8. Credentials and the gateway token: only on the settings disk, mode `0600`, never in logs, errors, `/health`,
    `/api/config`, the activity log or AMP messages; TLS always checked.
 9. AMP: routes signed with the gateway's own key, no unsigned retry for mail, auto-bootstrap off on the front desk, no
-   agent's key on the front desk.
-10. Read-only mailbox: EXAMINE and PEEK only, checked by the fake server.
-11. The guard mutation script (5.3) passes in CI.
-12. `/health` carries no address, subject or secret.
-13. Dependencies added (`nodemailer`, the IMAP library, a type-detection library if one is used, `smtp-server` for
+   agent's key on the front desk; send-as compares full AMP addresses.
+10. Outbound attachments: no file or URL access in `nodemailer`; no send-as through Mandrill.
+11. Runtime configuration writes are off on the front desk (`SETTINGS_READ_ONLY`).
+12. Read-only mailbox: EXAMINE and PEEK only, checked by the fake server.
+13. The guard mutation script (5.3) passes in CI.
+14. `/health` carries no address, subject, secret or configuration value; the heartbeat goes over HTTPS only.
+15. Dependencies added (`nodemailer`, the IMAP library, a type-detection library if one is used, `smtp-server` for
     tests): versions pinned, `npm audit` clean or exceptions written down.
 
 ## 7. Per-company setup checklist
@@ -855,8 +926,10 @@ company's. No step changes code.
 3. **Send-as aliases.** In the mail provider, add each send-as alias as a "send mail as" address of its mailbox user.
    Send one test mail from each alias by hand and check the `From` the receiver sees.
 4. **AMP identity and AI Maestro.** Note the URL of the company's AI Maestro. Register the front desk's email gateway
-   there once, as its own AMP agent (`<name>@<org>`, for example `email-gateway@acme`), from a setup machine, with the
-   gateway's bootstrap. Keep the API key, the address, the tenant and the private key file. Check the address in the AI
+   there once, as its own AMP agent (`<name>@<org>`, for example `email-gateway@acme`), from a setup machine: start the
+   gateway there once with `AMP_MAESTRO_URL`, `AMP_AGENT_NAME` and `AMP_TENANT` set and no `AMP_API_KEY`. Its
+   bootstrap registers it and writes `AMP_API_KEY`, `AMP_AGENT_ADDRESS` and `AMP_TENANT` to its `.env`, and the key to
+   `~/.agent-messaging/agents/<id>/keys/private.pem`. Copy those four values. Delete them from the setup machine. Check the address in the AI
    Maestro UI. Never copy an agent's key to the front desk.
 5. **Platform heartbeat values.** Get the company id and the company's gateway token from the platform.
 6. **Routing file.** Write `routing.yaml` with `routes`, `defaults` and the `imap` block (3.9). Set `authserv_id`
@@ -865,19 +938,23 @@ company's. No step changes code.
 7. **Secrets and settings.** Write `credentials.yaml` (mailbox app passwords, the AMP API key, the gateway token,
    Mandrill keys only if used) and the signing key file. Write `.env` with `AMP_MAESTRO_URL`, `AMP_AGENT_ADDRESS`,
    `AMP_TENANT`, `AMP_AGENT_DOMAIN` if needed, `AMP_SIGNING_KEY_FILE`, `AMP_AUTO_BOOTSTRAP=false`,
-   `OUTBOUND_SOURCE=amp-pending`, `CREDENTIALS_FILE`, `ROUTING_FILE`, `STATE_DIR`, `ATTACHMENTS_PATH`,
+   `OUTBOUND_SOURCE=amp-pending`, `SETTINGS_READ_ONLY=true`, `CREDENTIALS_FILE`, `ROUTING_FILE`, `STATE_DIR`, `ATTACHMENTS_PATH`,
    `OPERATOR_EMAILS`, `ADMIN_TOKEN`, `PLATFORM_URL`, `COMPANY_ID`, and both modes `off`. Put all of them in the host
    settings file for the VM.
-8. **Validate.** Start the VM. Check the gateway's `/health`: `mail` shows each mailbox as `off` with no `errors`. Fix
-   any error in the host settings file and restart.
-9. **Heartbeat.** Set both modes to `shadow` and restart. Check that `/health` shows `healthy: true` and a `204` for
-   the last heartbeat, and that the platform shows the gateway as alive. Then stop one mailbox on purpose (a wrong
-   password in a copy of the settings) and check that the beats stop and the platform alarms; put it back.
-10. **Security review done** (section 6) for the code version on this VM.
+8. **Validate.** Start the VM with both modes `off`. Check the gateway's `/health`: `mail` shows each mailbox as `off`
+   with no `errors` (the configuration is validated whatever the modes are). Fix any error in the host settings file
+   and restart.
+9. **Security review done** (section 6) for the code version on this VM. Nothing reads the real mailbox before this.
+10. **Heartbeat.** Set both modes to `shadow` and restart. Check that `/health` shows `healthy: true` and a `204` for
+    the last heartbeat, and that the platform shows the gateway as alive. Then break one mailbox on purpose (a wrong
+    app password in the settings), restart, and check that the beats stop and the platform alarms. Put it back.
 11. **Shadow.** Keep both modes `shadow` for at least one day. Compare the shadow log with the old process: the
-    authserv-id seen in real mail, how many mails fell to the default group, per-alias counts, copies and sender rules.
-    Send one `emailReply` per send-as alias and check each is answered "gateway in shadow mode".
-12. **Live with no aliases.** Set both modes to `live` with every `live_aliases` empty, restart. The first-run rule sets
+    authserv-id seen in real mail (also on mail sent between two company addresses: if it has no
+    `Authentication-Results` from our server, operators would come out `spoofed`; fix that before going live), how
+    many mails fell to the default group, per-alias counts, copies and sender rules. Send one `emailReply` per send-as
+    alias and check each is answered "gateway in shadow mode".
+12. **Live with no aliases.** Set `MAIL_IMAP_MODE=live` with every `live_aliases` empty, restart. (`MAIL_SMTP_MODE`
+    stays `shadow` until open question 11 is settled.) The first-run rule sets
     the live cursors. Nothing is delivered yet.
 13. **Cut-over, alias by alias.** Section 8.
 14. **After the last alias.** Stop the old process. Watch the first postmaster digest and the first weekly sent report.
@@ -896,14 +973,16 @@ company's. No step changes code.
    - **Switch.** Read the folder's highest UID from `/health` (the group's `cursor` plus `pendingUids`). Call it B. Add
      `{ alias, from_uid: B }` to `live_aliases`, and set the old process to skip that alias above UID B. Restart the
      VM. The gateway delivers the alias's mail above B; the old process delivers it up to B. Nothing is in both,
-     nothing is in neither. The loader refuses a `from_uid` below the group's cursor, because mail between the two
-     would have been logged in shadow by the gateway and skipped by the old process.
+     nothing is in neither. The group's cursor may have moved past B before the restart; then the gateway rescans
+     the UIDs from B to its cursor for that alias only (the mailbox is unchanged, so they are still there) and
+     delivers them once, with the normal dedupe.
    - **Check.** Send a test mail to the alias from outside and from an operator address. Check: the agent got it, the
      trust class is right, copies and sender rules worked, the old process did not announce it, `/health` shows the
      group caught up, and an `emailReply` from the agent goes out with the alias as `From`.
    - **Rollback.** Read the current highest UID, R. Set `until_uid: R` on the alias's entry and set the old process to
-     announce the alias above R again. Restart. The gateway still delivers the alias's mail up to R even if its cursor
-     was behind, so nothing is lost. When the group's cursor has passed R, the entry can be deleted.
+     announce the alias above R again. Restart. The gateway still delivers the alias's mail up to R: if its cursor was
+     behind R it delivers up to R as it catches up; if it was past R, mail above R was already delivered and the old
+     process starts at R, so at worst a mail is announced twice, never lost. When the group's cursor has passed R, the entry can be deleted.
    - Wait at least one business day (or one full cycle of the alias's schedule) before the next alias.
 5. The urgent alias goes early, so the watchdog is proven on real mail while the old process still covers the rest.
 6. The `default` entry goes last: it is the catch-all for mail that matched no alias.
@@ -945,8 +1024,10 @@ Each one is for the operator to decide. Each has a recommendation.
 10. **Retention.** 30 days of delivery keys and 35 days of sent ledger. **Recommended:** keep them. They hold no
     content, only hashes, aliases and domains. If the company's records policy asks for more, it is one setting.
 11. **Outbound on the front desk.** Does a message routed to the gateway's AMP address land in AI Maestro's pending
-    queue, so `OUTBOUND_SOURCE=amp-pending` sees it (3.7)? **Recommended:** confirm with a test against AI Maestro
-    before implementing the SMTP transport. If it does not, raise it with AI Maestro first; no gateway-side workaround.
+    queue, so `OUTBOUND_SOURCE=amp-pending` sees it (3.7)? Read from the code, likely not: the gateway is not a remote
+    agent there, so the message goes to a file inbox on the AI Maestro host. **Recommended:** confirm with a test, then
+    raise it with AI Maestro as its own change (for example: a registered gateway's mail is queued for pull). SMTP live
+    on a front desk waits for it; IMAP inbound does not. No gateway-side workaround.
 12. **One heartbeat for several gateways.** If the front desk runs more gateways than email and the platform expects
     one beat per company, who sends it? **Recommended:** one small sender in the front desk image that beats only when
     every configured gateway's `/health` says healthy. Until it exists, the email gateway sends the beat, because mail
