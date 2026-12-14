@@ -1058,6 +1058,85 @@ starts only when every point is "pass" or has an accepted, written exception.
 15. Dependencies added (`nodemailer`, the IMAP library, a type-detection library if one is used, `smtp-server` for
     tests): versions pinned, `npm audit` clean or exceptions written down.
 
+### Security review gate, 2026-12-14
+
+Reviewer: an independent agent that did not write the code. Reviewed: `email-gateway` 0.2.16 on `main` (commit
+`ae6667d`), read from the code, not the CHANGELOG. Checks run: `npm test` (474 pass, 0 fail), `npx tsc --noEmit`
+(clean), `npm run lint` at the repository root (0 errors, warnings only), `npm audit` (0 vulnerabilities),
+`node scripts/guard-mutations.mjs` (273 of 273 guards caught; 1 Linux-only row skipped on macOS, run in CI).
+
+**Verdict: FAIL on one point (15).** Points 1 to 14 pass. Point 15 fails on its letter: two added dependencies are
+not pinned in `package.json`. Shadow may start only when the operator fixes it or accepts it as a written exception
+(the lock file pins both, and every install path runs `npm ci`).
+
+| # | Result | Evidence (code, test) |
+|---|---|---|
+| 1 | PASS | `sanitizeEmail` wraps body, HTML, subject and display name for every non-operator (`content-security.ts:271-345`, `markHeader` 262); `deliverInbound` uses it on both transports, IMAP trust from the transport, spam folder forced external, spoofed refused (`deliver.ts:216-232`). Mandrill: sender is `plainAddress(msg.from_email)` (`inbound-email.ts:96`), empty when missing or not plain; operator trust needs SPF, DKIM and DMARC pass (`content-security.ts:62`). Tests: `deliver.test.ts` "negative control: an allowlisted sender ... stays external", "operator trust needs DMARC pass", "no from_email does not throw", "a From address with a quoted local part never reaches the agent", the neutralize cases (417-509). |
+| 2 | PASS | IMAP caps `mail-config.ts:154-158` (fetch, header, attachment, count, body chars), applied in `imap-mail.ts` `readBody` and `imap-engine.ts:518-556`; 1 MiB route fit `deliver.ts:281-316`; heap `--max-old-space-size=192` (`package.json` start, `ecosystem.config.cjs`, `Dockerfile`). Mandrill per-attachment caps are open work (spec 3.12; accepted risk below). Tests: `imap-mail.test.ts` 62-160 (cut, drop, 120 MB streamed, 24 MB under 192 MB heap and 256 MB resident: passed in this run), `deliver.test.ts` 372-405, `imap-service.test.ts` 298. |
+| 3 | PASS | Type by magic bytes, quarantine rules (`attachment-type.ts`, `deliver.ts:250-280`); folders `0700`, files `0600`, `wx`/`COPYFILE_EXCL` (`deliver.ts:66-109`); names through `safeSegment` and cut to 120 (`deliver.ts:76`, `safe-path.ts`); `ATTACHMENTS_PATH` inside `ui/dist` refused, links resolved (`config.ts:209`, `servedBy` 268-272). Tests: `attachment-type.test.ts`, `deliver.test.ts` 327-363 and 516-588, `config-load.test.ts` "ATTACHMENTS_PATH is never served". |
+| 4 | PASS | `checkReply` refuses control characters in every header field and attachment name/type, bad addresses, caps (`outbound.ts:222-266`); nodemailer gets mapped fields only (`smtp.ts:86-107`). Tests: `outbound-smtp.test.ts` "refuses a line break in ...", "checkReply: addresses"; guard rows "header injection". |
+| 5 | PASS | Topmost Authentication-Results of the mailbox's authserv-id only, RFC 8601 quoting, org-domain alignment (`imap-trust.ts:117-190`); spoofed quarantined (`imap-engine.ts:421-433`); sender rules only when authenticated: IMAP `router.ts:180`, Mandrill `router.ts:157` with `mandrillSenderAuthenticated` (DMARC required, `inbound-email.ts:90`, `server.ts:206`). Tests: `imap-trust.test.ts` bridge cases 1-15 and quoting cases, `router.test.ts` 49 and 109, `imap-engine.test.ts` 186-197 and 453, `deliver.test.ts` "the sender check for from rules needs DMARC pass too". |
+| 6 | PASS | Exact alias match only (`imap-mail.ts` `matchAliases`, `router.ts` exact keys); Mandrill routes on the address it received the mail at (`inbound-email.ts:85`); bounce/complaint alerts from headers only, information only (`deliver.ts:345-390`, `imap-engine.ts:481-516`). Tests: `imap-mail.test.ts` 39, `router.test.ts` 75, `imap-engine.test.ts` 216-242, `deliver.test.ts` "routes on the address Mandrill received the mail at". |
+| 7 | PASS | Listed agents by full AMP address (`outbound.ts:276-278`, 393-395), live aliases only (`outbound.ts:425`), envelope sender must be verified by AI Maestro on both intakes (`outbound.ts:674`, 843). Tests: `outbound-smtp.test.ts` 259, 270, 382; `outbound-pending.test.ts` 195; guard rows "send-as". |
+| 8 | PASS | Credentials file must be `0600`, checked on the open descriptor (`config.ts:39-73`); key file mode checked when present (`config.ts:105`), a missing one refused in every mode with "not a readable Ed25519 private key" (`config.ts:228-230`); YAML errors name the line only; passwords scrubbed before logging (`imap-service.ts:243-251`, `smtp.ts:136`); `/health` and `/api/config` carry no secret (`health.ts:236`, `api/config-api.ts:39-64`); TLS always verified (`imap-client.ts:70`, `smtp.ts:49`, `heartbeat.ts:84`). Tests: `config-load.test.ts` "secret files" and "a set AMP_SIGNING_KEY_FILE that is not a usable key stops the start in every mode", `health.test.ts` 284 and 311, `outbound-smtp.test.ts` "password taken out of error text", "TLS certificate checked". |
+| 9 | PASS | Every route signed (`amp-sign.ts` `signRoute`, used by `deliver.ts:321`, `outbound.ts:150`, `amp-notify.ts:29`); a refused signature is never resent unsigned (`amp-sign.ts:130-140`); live without a key refused (`config.ts:231-233`); `AMP_AUTO_BOOTSTRAP=false` and a set key file never register a new identity (`config.ts:113-122`); send-as by full address (`outbound.ts:276-278`). Tests: `amp-sign.test.ts` 167-175, `config-load.test.ts` 189-226, guard row "send-as: full AMP address". |
+| 10 | PASS | `disableFileAccess`/`disableUrlAccess`, attachment keys limited to name, type, content (`smtp.ts:104-105`, `outbound.ts:252`); a send-as alias never goes through Mandrill (`outbound.ts:405`). Tests: `outbound-smtp.test.ts` 524 and 816, "no file or URL access from a request". |
+| 11 | PASS | Every non-GET on `/api/config` answers 409 when read-only (`api/config-api.ts:30-35`); `SETTINGS_READ_ONLY` takes true/false only (`config.ts:275-280`). Tests: `config-api.test.ts` 84 and 112. |
+| 12 | PASS | EXAMINE with a read-only check, PEEK fetches (`imap-client.ts:82-85`, 99-118); the fake server answers NO and records a violation for SELECT, STORE, MOVE, non-PEEK fetches (`__tests__/fake-imap.ts:37`, 58). Test: `imap-service.test.ts` 206 "read-only end to end". |
+| 13 | PASS | 273 of 273 guard rows caught by their tests in this run; the one Linux-only row (names compared in lower case) runs in CI. CI runs it after the tests (`.github/workflows`). |
+| 14 | PASS | `/health` has counts, states, mailbox and group names and config paths only (`health.ts:236-247`, `imap-service.ts:287-303`); the heartbeat is `node:https` only and `PLATFORM_URL` must be `https://` (`heartbeat.ts:84`, `mail-config.ts:613`). Tests: `health.test.ts` 284 and 311, `heartbeat.test.ts` 65 and 74. |
+| 15 | **FAIL** | `imapflow`, `mailparser`, `tldts` are exact; `nodemailer` is `^10.6.7` and `smtp-server` is `^3.21.12` in `email-gateway/package.json`. The 0.2.14 CHANGELOG says "pinned to exact versions", but that change is not in `package.json`. The lock file pins both (10.6.7, 3.21.12) and `npm audit` is clean. Fix: set both to the exact version, or accept in writing. |
+
+The three merges asked about:
+
+- `config.ts`, signing-key mode check (`config.ts:105`): runs only when the file exists. A missing file still stops the
+  start in every mode: with an API key, at `config.ts:228-230` (before the live-mode check); without one, at
+  `config.ts:116-117` (never bootstrapped over); without `AMP_AGENT_ADDRESS`, at 120-122. Test: "a set
+  AMP_SIGNING_KEY_FILE that is not a usable key stops the start in every mode" (it runs in `off`; shadow and live reach
+  the same line).
+- `inbound-email.ts` `fromMandrill`: sender is `plainAddress(msg.from_email)` (96), trust comes from it (97), DMARC is
+  required for operator trust (`content-security.ts:62`) and for from rules (`inbound-email.ts:90`, `server.ts:206`).
+- `config.ts` imports and the four functions at one spot (`realish`, `servedBy`, `parseReadOnly`, `checkMaestroUrl`,
+  257-302): every import is used (tsc and lint clean), no function lost its checks, each has a test
+  (`config-load.test.ts` "ATTACHMENTS_PATH is never served", "AMP_MAESTRO_URL transport"; `config-api.test.ts` 112).
+
+**Accepted risks** (each checked in the code on this date):
+
+- The AMP subject keeps a cleaned subject (`deliver.ts:147`): an inbox list needs it; it is cleaned, cut and
+  neutralized, and marked `[external]`.
+- Memory is high on text-heavy mail: two 1,000,000-character bodies plus scan copies stay in memory; bounded by
+  `max_body_chars`.
+- An AI Maestro outage or a refused signature dead-letters mail after `max_send_retries`: the mail stays in the
+  mailbox and the alarm is raised; never sent unsigned.
+- A healthy mail on a flapping network can go out headers-only: any unfinished body read counts toward
+  `max_body_timeouts` (`imap-engine.ts:527-556`); marked, and it stays in the mailbox.
+- Cyrillic look-alike letters are not caught by the scan (NFKD does not map them); content is wrapped anyway.
+- A quoted `smtp.mailfrom` does not align (`imap-trust.ts:83-86`): fails closed.
+- Mandrill mail is always outside content and from rules no longer match it: Mandrill sends no DMARC result
+  (`server.ts:185`), and both need DMARC pass.
+- The Mandrill path has no per-attachment caps and parses up to 25 MB in memory (`server.ts:97-98`; spec 3.12, 3.14):
+  open work, bounded by the request limit.
+- Redirects are followed on fetches other than the pending queue (route, email index): the URL is the operator's own
+  `AMP_MAESTRO_URL`.
+- The `AMP_MAESTRO_URL` check reads the host name, not where DNS resolves it (`config.ts:287-302`): the host name is
+  operator configuration.
+- On the AI Maestro side (not this repository), the fallback queues store no verification and a mesh-forwarded sender
+  counts as verified on first contact: tracked there.
+- The settings API's `.env` chmod has no test (`api/config-api.ts:235`): a one-line call; off on the front desk
+  (`SETTINGS_READ_ONLY`).
+- `keys/private.pem` gets no mode check when `AMP_SIGNING_KEY_FILE` is unset (`amp-sign.ts:85-92`): the front desk
+  sets the key file; bootstrap writes it `0600`.
+- If the `imap` section fails early (before send_as is read), a send-as alias can go out through Mandrill
+  (`outbound.ts:387-408`): the address must still route to the agent (`ownsAddress`).
+- `imap.error` does not stop SMTP sending when it comes from `timers` or `heartbeat` (`mail-config.ts:519-528`: send_as
+  is already parsed): send-as checks still apply.
+- The `server.ts` webhook wiring has no test of its own: its parts (`checkWebhook`, `fromMandrill`, `resolveAgents`,
+  `deliverMandrillEvent`) are tested.
+- Older log lines still print a raw Host label and an error message (`server.ts:141-142`, 233-236): logs only, not agents.
+- The `uidvalidity-changed`, `held-full` and open/recovered alarms have no rate limit of their own: only the
+  500-message, 24-hour outbox bounds them (`timers.ts:45-46`).
+- The 192 MB heap ceiling is not applied when the front desk runner runs `tsx` directly: pending a runner change.
+
 ## 7. Per-company setup checklist
 
 One numbered procedure. Copy it into the company's setup ticket and tick each step. Replace the Acme values with the
