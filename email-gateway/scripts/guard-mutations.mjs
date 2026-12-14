@@ -705,13 +705,14 @@ for (const [guard, file, text, replacement, testFile, pattern] of rows) {
       continue;
     }
     fs.writeFileSync(target, source.replace(text, () => replacement));
-    const run = spawnSync(process.execPath, ['--import', 'tsx', '--test', `--test-name-pattern=${pattern}`, path.join(tmp, 'src', testFile)],
-      { cwd: root, encoding: 'utf-8' });
+    // A mutation can make a test hang; a hang is a failing test, so it counts as caught and never stalls the run
+    const run = spawnSync(process.execPath, ['--import', 'tsx', '--test', '--test-timeout=60000', `--test-name-pattern=${pattern}`, path.join(tmp, 'src', testFile)],
+      { cwd: root, encoding: 'utf-8', timeout: 180_000, killSignal: 'SIGKILL' });
     if (run.status === 0) {
       console.error(`FAIL  ${guard}: the test "${pattern}" still passes without the guard`);
       failed++;
     } else {
-      console.log(`ok    ${guard}`);
+      console.log(`ok    ${guard}${run.error ? ' (the test hung and was stopped)' : ''}`);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
