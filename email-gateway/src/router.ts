@@ -39,14 +39,14 @@ const CACHE_TTL_MS = 60_000;
 /**
  * Build an AMP address from an agent name.
  */
-function buildAddress(agentName: string, tenant: string): string {
+export function buildAddress(agentName: string, tenant: string): string {
   return `${agentName}@${tenant}.aimaestro.local`;
 }
 
 /**
  * Fetch the email index from AI Maestro, with caching.
  */
-async function fetchEmailIndex(config: GatewayConfig): Promise<EmailIndex> {
+export async function fetchEmailIndex(config: GatewayConfig): Promise<EmailIndex> {
   const now = Date.now();
   if (cachedIndex && (now - cacheTimestamp) < CACHE_TTL_MS) {
     return cachedIndex;

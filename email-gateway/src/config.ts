@@ -213,4 +213,7 @@ export function logImapConfigErrors(routing: RoutingConfig): void {
   for (const [name, why] of Object.entries(routing.imap.mailboxErrors)) {
     console.error(`[CONFIG] Mailbox ${name} will not start: ${why}`);
   }
+  for (const [alias, why] of Object.entries(routing.imap.sendAsErrors)) {
+    console.error(`[CONFIG] Send-as ${alias} left out: ${why}`);
+  }
 }

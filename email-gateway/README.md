@@ -1,6 +1,6 @@
 # Email Gateway
 
-Bidirectional email gateway for AI Maestro. Routes inbound emails from Mandrill to AI Maestro agents, and sends outbound emails (with attachments) via the Mandrill transactional API.
+Bidirectional email gateway for AI Maestro. Routes inbound emails from Mandrill to AI Maestro agents, and sends outbound emails (with attachments) via the Mandrill transactional API, or by SMTP as an alias of a company mailbox (send-as).
 
 ## Architecture
 
@@ -11,7 +11,7 @@ Sender → MX records → Mandrill → Webhook POST → Gateway → AI Maestro �
                                          File Server (attachments)
 
                          OUTBOUND
-Agent → AI Maestro message → Gateway (polls inbox) → Mandrill API → Recipient
+Agent → AI Maestro message → Gateway (polls inbox) → Mandrill API or SMTP (send-as) → Recipient
 ```
 
 ### Inbound Flow
@@ -28,8 +28,68 @@ Agent → AI Maestro message → Gateway (polls inbox) → Mandrill API → Reci
 
 1. Agent sends AI Maestro message to `email-gateway` with `content.type: "emailReply"`
 2. Gateway polls inbox every 30s, picks up email requests
-3. Sends via Mandrill `messages/send` API (supports text, HTML, and attachments)
-4. Sends confirmation `[EMAIL-SENT]` or `[EMAIL-FAILED]` back to requesting agent
+3. Checks the request: no line break or control character in any header field (`from`, `fromName`, `to`, `cc`,
+   `bcc`, `subject`, `inReplyTo`, attachment name and type), plain addresses (`to` is one address, `cc` and `bcc`
+   comma lists), attachments with only `name`, `type` and `content`, at most 50 recipients, at most 20 attachments of at most 20 MB each, at most 20 MB in all (body,
+   HTML and attachments, counted at their base64 size)
+4. Checks that the requesting agent (the AMP envelope `from`) may send as `from`:
+   - a `from` listed in `imap.outbound.send_as` (below): the agent must be in that alias's `agents`; a `from` on a
+     configured alias's domain that is not listed is refused;
+   - any other `from`: the address must route to that agent (AI Maestro email index, then `routes` in
+     `routing.yaml`). A tenant default does not give send rights.
+5. Sends by SMTP when `from` is a send-as alias and `MAIL_SMTP_MODE=live`; otherwise via Mandrill `messages/send`
+   (text, HTML, and attachments), and only while Mandrill is configured
+6. Answers `[EMAIL-SENT]` or `[EMAIL-FAILED]` to the requesting agent. Every refusal, a Mandrill error and a send
+   that throws get `[EMAIL-FAILED]` with the reason; a request is never dropped silently
+
+### SMTP send-as
+
+Spec: `docs/IMAP-SMTP-TIMERS-SPEC.md` section 3.7. Off unless `MAIL_SMTP_MODE` is `shadow` or `live`.
+
+```yaml
+# routing.yaml (the rest of the mailbox as in the IMAP section)
+imap:
+  mailboxes:
+    acme-desk:
+      credential: acme-desk                       # a key under mailboxes: in the credentials file
+      smtp: { host: smtp.gmail.com, port: 465 }   # required for send-as through this mailbox; implicit TLS
+      live_aliases:                               # in live mode, only these aliases send; each must be in a group
+        - { alias: sales@acme.example, from_uid: 48390 }
+  outbound:
+    send_as:
+      "sales@acme.example":   { mailbox: acme-desk, agents: [acme-sales] }
+      "support@acme.example": { mailbox: acme-desk, agents: [acme-support] }
+```
+
+```yaml
+# credentials file (CREDENTIALS_FILE), mode 0600. Never in routing.yaml or .env
+mailboxes:
+  acme-desk:
+    username: desk@acme.example
+    app_password: "..."
+```
+
+- Checked by `mail-config.ts` at start and on reload: a `send_as` entry whose mailbox is unknown or invalid, has no
+  `smtp`, or has no agents is left out with one `[CONFIG]` line (that alias cannot send by SMTP); a bad `smtp` or
+  `live_aliases` entry stops its mailbox. The app password is read once at start, with the other mailbox credentials.
+- In `live` mode an alias sends only while it is in its mailbox's `live_aliases` without `until_uid`; otherwise the
+  agent gets `[EMAIL-FAILED]` "alias not live on the gateway".
+- An agent in `agents` is an AMP agent name, compared as the full AMP address `name@<tenant>.aimaestro.local` with
+  the request's envelope `from`.
+- A `from` on the domain of any configured alias that is not in `send_as` is refused ("not a send-as alias"), so
+  Mandrill cannot be used to send as a company address nobody gave out.
+- The gateway logs in as the mailbox user with implicit TLS (certificate checked) and sets `From:` to the alias.
+  The alias must be set up as send-as for that user (Gmail rewrites `From` otherwise). `Message-ID` is made on the
+  alias's domain; `In-Reply-To` and `References` come from `inReplyTo`.
+- A 5xx answer, a refused login or a TLS/certificate error: `[EMAIL-FAILED]` at once. A recipient refused while the
+  others were accepted is named in `[EMAIL-SENT]` (status `partial`). A 4xx, a timeout or a lost connection: the request moves
+  to `{STATE_DIR}/outbound-retry/` and is sent again after 1, 5 and 15 minutes with the same `Message-ID`, then
+  `[EMAIL-FAILED]`.
+- `shadow`: the request is checked and one line is logged, nothing is sent, and the agent gets `[EMAIL-FAILED]`
+  "gateway in shadow mode".
+- Logs name the alias, the recipient domain, the transport and the result, never the subject, the body or the
+  password. Every send through either transport adds one line to `{STATE_DIR}/sent-ledger.jsonl` (time, alias,
+  recipient domain, transport, status, AMP message id).
 
 ### Duplicate Prevention
 
@@ -216,6 +276,8 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `CREDENTIALS_FILE` | `./credentials.yaml` | Path to Mandrill API key + webhook keys |
 | `ROUTING_FILE` | `./routing.yaml` | Local routing fallback |
 | `OUTBOUND_POLL_INTERVAL_MS` | `30000` | How often to check for outbound requests |
+| `MAIL_SMTP_MODE` | `off` | `off`, `shadow` or `live`: SMTP send-as for aliases under `imap.outbound.send_as` |
+| `STATE_DIR` | `./data` | Gateway state: SMTP retry queue (`outbound-retry/`) and the sent ledger (`sent-ledger.jsonl`) |
 | `OPERATOR_EMAILS` | (empty) | Comma-separated trusted sender emails |
 | `ATTACHMENTS_PATH` | `./attachments` | Root path for attachment storage (also holds `.inbound-dedup.json`) |
 | `EMAIL_SPAM_DROP_SCORE` | (unset: never drop) | Mandrill spam score at or above which inbound mail is dropped instead of forwarded |
@@ -248,7 +310,8 @@ file at mode `0600`; it is never served by `/api/config`.
 | File | Purpose |
 |------|---------|
 | `src/server.ts` | Express server, webhook handlers, attachment saving, forwarding |
-| `src/outbound.ts` | Outbound poller, Mandrill send API, duplicate prevention |
+| `src/outbound.ts` | Outbound poller, request and send-as checks, Mandrill send API, SMTP retries |
+| `src/smtp.ts` | SMTP send-as transport (nodemailer), mailbox credential, error sorting |
 | `src/config.ts` | Config loading from env + YAML files |
 | `src/router.ts` | Email → agent routing (AI Maestro index + local fallback) |
 | `src/content-security.ts` | Trust model, content wrapping, injection detection |
