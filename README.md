@@ -41,6 +41,7 @@ AI Maestro Gateways solve all of this with a consistent architecture across 4 pl
 | [**Lark**](./lark-gateway/) | @larksuiteoapi/node-sdk (long connection) | Sender routing, DMs, interactive cards, attachments, button actions | New (run against a live Lark app by its contributor; our tests use fake events) |
 | [**Email**](./email-gateway/) | Mandrill webhooks + SMTP | Inbound parsing, SPF/DKIM trust, management UI | Production |
 | [**WhatsApp**](./whatsapp-gateway/) | Baileys (WhatsApp Web) | QR login, media handling, group support | Beta |
+| [**AMP Notify**](./amp-notify-gateway/) | AMP tenant notification stream (`tenant-notify:v1`, spec 16) | Wakes AI Maestro agents that have mail at an AMP provider; content-free, never reads mail | New (tested against a fake provider only) |
 
 ## Architecture
 
@@ -219,6 +220,7 @@ aimaestro-gateways/
 │   └── ui/              # React management dashboard
 ├── whatsapp-gateway/    # WhatsApp bridge (Baileys)
 ├── lark-gateway/        # Lark bot (long connection)
+├── amp-notify-gateway/  # Wakes agents from an AMP tenant notification stream
 ├── docker-compose.yml   # Multi-gateway deployment
 ├── eslint.config.js     # Shared ESLint config
 └── .github/workflows/   # CI pipeline

@@ -33,7 +33,7 @@ jobs:
 
     strategy:
       matrix:
-        gateway: [discord-gateway, slack-gateway, email-gateway, whatsapp-gateway, google-chat-gateway, lark-gateway]
+        gateway: [discord-gateway, slack-gateway, email-gateway, whatsapp-gateway, google-chat-gateway, lark-gateway, amp-notify-gateway]
 
     defaults:
       run:

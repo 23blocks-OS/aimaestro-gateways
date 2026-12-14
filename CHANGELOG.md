@@ -3,6 +3,18 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (AMP notify gateway)
+
+### amp-notify-gateway 0.1.0 (new)
+
+- A new gateway that holds one AMP tenant notification stream (spec 16, `tenant-notify:v1`) and wakes the AI Maestro
+  agents in its allowlist with `POST /api/agents/{id}/wake` when the provider says they have mail. It never fetches,
+  reads or acknowledges messages, and the wake has no content.
+- Exits at start if `/v1/info` does not list `tenant-notify:v1`. Close codes as in spec 16.3.1: stops for good on
+  `4001`, waits at least 60 s on `4002` / `4029`, backs off from about 1 s to 5 min otherwise. Wakes are coalesced to
+  one per agent per 10 s with a trailing wake.
+- Tested against a fake provider and a fake AI Maestro only.
+
 ## 2026-12-12 (AMP payloads: omit null fields)
 
 ### discord-gateway 0.1.8, email-gateway 0.1.9, google-chat-gateway 0.1.9, lark-gateway 0.1.3, slack-gateway 0.1.9, whatsapp-gateway 0.1.8

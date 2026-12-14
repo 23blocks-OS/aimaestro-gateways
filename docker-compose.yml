@@ -73,3 +73,16 @@ services:
     env_file:
       - ./whatsapp-gateway/.env
     restart: unless-stopped
+
+  amp-notify-gateway:
+    build: ./amp-notify-gateway
+    # No port: the gateway only connects out. Mount the notify key and the allowlist read-only.
+    environment:
+      AMP_NOTIFY_KEY_FILE: /run/secrets/notify-key
+      NOTIFY_AGENTS_FILE: /app/config/agents.json
+    env_file:
+      - ./amp-notify-gateway/.env
+    volumes:
+      - ./amp-notify-gateway/notify-key:/run/secrets/notify-key:ro
+      - ./amp-notify-gateway/agents.json:/app/config/agents.json:ro
+    restart: unless-stopped

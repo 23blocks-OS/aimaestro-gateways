@@ -1,0 +1,11 @@
+{
+  "kai@acme.amp.example.com": {
+    "host": "http://maestro.example.com:23000",
+    "agentId": "00000000-0000-0000-0000-000000000001"
+  },
+  "ci@agents-web.github.acme.amp.example.com": {
+    "host": "https://maestro2.example.com",
+    "agentId": "00000000-0000-0000-0000-000000000002",
+    "accessToken": "only-if-that-host-sets-AIMAESTRO_ACCESS_TOKEN"
+  }
+}
