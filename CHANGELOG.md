@@ -3,6 +3,16 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: sender trust)
+
+### email-gateway 0.2.8
+
+- Sender trust (spec 3.5): the Authentication-Results parser follows RFC 8601 quoting. A `;` or `(` inside a quoted
+  string or a comment is text, not structure, so a sender-chosen `smtp.mailfrom="x;dkim=pass header.d=..."@...`
+  can no longer add a passing method; a key or value inside quotes is never read, and a header with an open quote or
+  comment counts as not passed.
+- `dmarc=pass` vouches only for the domain in its `header.from`; without one it vouches for nobody.
+
 ## 2026-12-14 (email: the untrusted-content wrapper holds)
 
 ### email-gateway 0.2.7
