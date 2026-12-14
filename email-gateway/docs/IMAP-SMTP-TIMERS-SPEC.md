@@ -311,11 +311,12 @@ the same is open question 6.
 
 Timers live in the gateway. Each fire sends **one AMP message** to an internal agent. A timer **never sends mail**,
 and never to an outside person: timer code has no access to the SMTP or Mandrill transport. Timer clocks are in state
-(3.8); a slot missed while the gateway was down fires once at start.
+(3.8); a slot missed while the gateway was down fires once at start. The first start with a timer configured (no
+slot recorded yet) does not fire a slot that passed before it.
 
 **Watchdog: unacknowledged urgent mail.**
 - A delivery for an alias with `urgent: true` is sent with AMP priority `high` and recorded as a pending ack:
-  `{ deliveryId, messageId, alias, agent, deliveredAt }`.
+  `{ deliveryId, messageId, alias, agent, deliveredAt }`. A copy (3.4) is for information and is not recorded.
 - In this change it is acknowledged only when an `emailReply` from that agent (or an agent in `escalate_to`) whose
   `inReplyTo` equals that Message-ID is **sent** (SMTP or Mandrill accepted it). A refused or shadow-mode reply does
   not count. No new AMP payload type is defined here. A separate acknowledgement, for urgent mail that needs no
@@ -421,9 +422,10 @@ On the gateway's data disk, `STATE_DIR` (default `./data`, the same key the Lark
 | File | Contents |
 |---|---|
 | `imap-state.json` | per mailbox, folder and group: `uidValidity`, `lastUid`, `retries`, `cursorMovedAt`; delivery keys `(Message-ID, agent) → time`; held records; spoofed records; dead letters |
-| `timers.json` | pending acks; last digest and report times; last successful poll per group; open alarms; last heartbeat result |
+| `timers.json` | pending acks; last digest and report dates; open alarms; dead letters and UIDVALIDITYs already alarmed; messages waiting for AI Maestro; last heartbeat result (the last successful poll per group is in `imap-state.json`) |
 | `sent-ledger.jsonl` | one line per send: time, alias, recipient domain, transport, status, AMP message id. Kept 35 days |
 | `outbound-retry/` | transient SMTP failures waiting for a retry |
+| `outbound-processed.json` | `OUTBOUND_SOURCE=amp-pending`: AMP message id → `started` or `done` and time, so a request the queue hands out again is not sent twice; kept 7 days, with a `.bak` |
 | `tmp/` | messages being parsed (3.2); emptied at start |
 | `shadow/` | the same files for shadow mode, never read in live mode |
 
@@ -434,6 +436,9 @@ On the gateway's data disk, `STATE_DIR` (default `./data`, the same key the Lark
 - An unreadable state file does **not** start fresh. (Fresh means "first run", which skips everything that arrived
   since the last good cursor.) The gateway tries `.bak`. If that fails too, IMAP stays stopped, `/health` says why,
   and the watchdog alarms. The operator deletes the file to accept a first run.
+- `timers.json` is the exception: it decides nothing about which mail is read. Unreadable, with an unreadable `.bak`,
+  the timers start empty and log it: pending acks are lost, a digest may repeat, and the dead letters and UIDVALIDITYs
+  already in the IMAP state are taken as seen, not alarmed again.
 - A **missing** state file is a first run, which 3.2 allows in `live` mode only while no alias is live or with
   `MAIL_ALLOW_FIRST_RUN=true`.
 - `STATE_DIR` must be on a disk that survives a VM restart (not the settings disk, not a tmpfs).
@@ -644,6 +649,10 @@ poll itself (section 8).
     checked when `spam.folder` is `auto`), or `until_uid` below `from_uid`. That mailbox stops, with one log line; the
     others run. A malformed `send_as` entry, or one whose mailbox is unknown or has no `smtp`, or whose `agents` list
     is empty, is left out of sending.
+- **Platform errors** (`PLATFORM_URL` that is not `https://` or carries credentials, a query or a fragment, or is set
+  without `COMPANY_ID` or `platform.gateway_token`) leave IMAP and SMTP running: the gateway is unhealthy (rule 1 of
+  3.13), so no heartbeat goes out and the platform's alarm fires. Stopping mail for a heartbeat setting adds no
+  safety. They are logged and shown in `/health` and `/api/config` by key name, never with the value.
 - Environment keys: a bad `MAIL_IMAP_MODE` (for example `lve`) stops the gateway at start; a bad `MAIL_SMTP_MODE`
   turns SMTP off with a warning; a bad `OUTBOUND_SOURCE` turns outbound off.
 - A reload with a file-scope error is refused and the previous configuration stays in force. A reload with only
@@ -666,7 +675,11 @@ poll itself (section 8).
   alias came from, size, attachment count. **No subject, no body, no full address of an outside sender.**
 - SMTP: an `emailReply` for a send-as alias is checked (send-as rule, request checks, headers built) and logged, not
   sent. The agent gets `[EMAIL-FAILED]` with reason "gateway in shadow mode", so it never believes a mail went out.
-- Timers: computed and logged ("would escalate", "would send digest"), nothing sent.
+- Timers: computed and logged ("would send ..."), nothing sent. The timers follow the most live transport: live when
+  `MAIL_IMAP_MODE` or `MAIL_SMTP_MODE` is `live` (alarms about a mailbox still in shadow are then sent for real, which
+  is wanted while it is tried), shadow when either is `shadow`, off when both are `off` (then only the sent ledger is
+  pruned; a start log says so when `imap.timers` is set). Shadow IMAP delivers nothing, so the watchdog has nothing to
+  watch.
 - The company's current mail process keeps running; it is what the shadow log is compared with.
 
 In `live` mode, an alias that is not in `live_aliases` is handled the same way: logged, not delivered; send-as refused
@@ -799,7 +812,7 @@ prefix, must be `https://`, and `COMPANY_ID` is URL-encoded), with no body and t
   sender that beats only when every gateway is healthy (open question 12). Until then the email gateway sends it.
 
 **Alarms** (each one AMP message, priority `high`, to every agent in `timers.watchdog.escalate_to`; one alarm per
-outage and one "recovered" message; no subject, body or outside address). They need AI Maestro; the heartbeat is the
+outage and one "recovered" message; no subject, body or outside address; with no `escalate_to` they are logged only). They need AI Maestro; the heartbeat is the
 path that works when AI Maestro is down.
 
 | Alarm | When |

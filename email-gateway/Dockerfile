@@ -26,4 +26,4 @@ USER gateway
 
 ENV BIND_ADDRESS=0.0.0.0
 EXPOSE 3020
-CMD ["node", "dist/server.js"]
+CMD ["node", "--max-old-space-size=192", "dist/server.js"]

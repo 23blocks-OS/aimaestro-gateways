@@ -107,6 +107,24 @@ describe('reloadRouting', () => {
   });
 });
 
+describe('loadConfig: no built-in agent name (spec 3.9)', () => {
+  it('AMP_DEFAULT_AGENT unset means none; set, it is kept as given', async () => {
+    files(ROUTING, CREDS_MANDRILL);
+    delete process.env.AMP_DEFAULT_AGENT;
+    assert.strictEqual((await loadConfig()).amp.defaultAgent, null);
+    process.env.AMP_DEFAULT_AGENT = 'acme-desk@acme.aimaestro.local';
+    assert.strictEqual((await loadConfig()).amp.defaultAgent, 'acme-desk@acme.aimaestro.local');
+  });
+  it('no source file names an agent of its own: every agent comes from configuration', () => {
+    const src = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    for (const f of fs.readdirSync(src, { recursive: true }) as string[]) {
+      if (!f.endsWith('.ts') || f.includes('__tests__')) continue;
+      const text = fs.readFileSync(path.join(src, f), 'utf8');
+      assert.ok(!/[a-z0-9-]+@\$\{[^}]*\}\.aimaestro\.local/.test(text), `${f} builds an agent address from a fixed name`);
+    }
+  });
+});
+
 describe('loadConfig: a bad timers value', () => {
   it('stops IMAP and SMTP, not the process: Mandrill keeps running and /health can show the path', async () => {
     files(ROUTING + '  timers:\n    postmaster_digest: { at: "25:00", to: acme-postmaster }\n', CREDS_MANDRILL + CREDS_MAILBOX, 'live');

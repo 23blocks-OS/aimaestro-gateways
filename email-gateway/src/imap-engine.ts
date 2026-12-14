@@ -249,7 +249,7 @@ export class MailboxPoll {
       c.retries[r] = (c.retries[r] ?? 0) + 1;
       count(st, this.d.now(), 'delivery-retry');
       if (c.retries[r] >= mb.limits.maxSendRetries) {
-        this.deadLetter(folder, uid, this.messageIds.get(uid) ?? null, `delivery failed ${c.retries[r]} times`);
+        this.deadLetter(folder, uid, this.messageIds.get(uid) ?? null, `delivery failed ${c.retries[r]} times`, key === SPAM_CURSOR ? 'spam' : key.slice(folder.length + 1));
         c.lastUid = uid;
         delete c.retries[r];
         this.d.save();
@@ -292,10 +292,11 @@ export class MailboxPoll {
     this.d.save();
   }
 
-  private deadLetter(folder: string, uid: number, messageId: string | null, reason: string): void {
+  private deadLetter(folder: string, uid: number, messageId: string | null, reason: string, group: string): void {
     const { st } = this.d;
     this.d.log(`${this.prefix()}: DEAD-LETTER ${folder} UID ${uid} Message-ID hash ${idHash(messageId)}: ${reason}`);
-    st.deadLetters.push({ folder, uid, messageIdHash: idHash(messageId), reason, at: this.d.now().toISOString() });
+    // The dead-letter alarm (spec 3.13) is raised from this record: mailbox, folder, group, UID, reason
+    st.deadLetters.push({ folder, uid, messageIdHash: idHash(messageId), reason, at: this.d.now().toISOString(), group });
     count(st, this.d.now(), 'dead-letter');
   }
 
@@ -371,12 +372,12 @@ export class MailboxPoll {
     const now = this.d.now();
     const where = `${folder} UID ${item.uid}`;
     if (!item.header) {
-      this.deadLetter(folder, item.uid, null, `header block over ${mb.limits.maxHeaderBytes} bytes, skipped`);
+      this.deadLetter(folder, item.uid, null, `header block over ${mb.limits.maxHeaderBytes} bytes, skipped`, spam ? 'spam' : group);
       return 'done';
     }
     const p = await parseHeaders(item.header);
     if (!p) {
-      this.deadLetter(folder, item.uid, null, 'header unparseable, skipped');
+      this.deadLetter(folder, item.uid, null, 'header unparseable, skipped', spam ? 'spam' : group);
       return 'done';
     }
     const key = mailKey(p, mb.name, folder, info.uidValidity, item.uid);
@@ -538,17 +539,26 @@ export class MailboxPoll {
       }
 
       let failed = 0;
+      let delivered = 0;
       for (const x of targets) {
         try {
           await this.d.deliver({ ...base, alias: x.alias, copy: x.route.copy }, x.route);
           st.delivered[`${meta.key}|${x.route.agentAddress}`] = this.d.now().getTime();
+          delivered++;
           count(st, this.d.now(), `delivered:${x.alias || 'default'}:${cls.cls}`);
+          if (x.route.copy) count(st, this.d.now(), `copy:${x.alias || 'default'}`);
           this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} -> ${x.route.agentName} (${x.route.matchType}, ${cls.cls})`);
           this.d.save();
         } catch (err) {
           failed++;
           this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} -> ${x.route.agentName} failed: ${errLine(err)}`);
         }
+      }
+      // For the postmaster digest, once per mail and poll that delivered: the sender domain (never the address), and
+      // bounces and complaints (a mail retried for another target is counted again)
+      if (delivered > 0) {
+        count(st, this.d.now(), `sender:${domainOf(p.from)}`);
+        if (p.report) count(st, this.d.now(), `report:${p.report}:${meta.aliasLabel || 'default'}`);
       }
       return failed > 0 ? 'retry' : 'done';
     } finally {
@@ -592,7 +602,7 @@ export class MailboxPoll {
       if (outcome === 'done') { drop('delivered after the hold'); continue; }
       rec.attempts++;
       if (rec.attempts >= mb.limits.maxSendRetries) {
-        this.deadLetter(folder, rec.uid, rec.messageId, `held mail: delivery failed ${rec.attempts} times`);
+        this.deadLetter(folder, rec.uid, rec.messageId, `held mail: delivery failed ${rec.attempts} times`, 'held');
         drop('dead-lettered');
         continue;
       }

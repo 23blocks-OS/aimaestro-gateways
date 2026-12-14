@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import nodemailer from 'nodemailer';
 import { SMTPServer } from 'smtp-server';
-import { scanInbox, checkReply, isAgent, hideAddresses, outboundStatus, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
+import { scanInbox, checkReply, isAgent, hideAddresses, outboundStatus, setSentListener, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
 import { setTransportFactoryForTests, sendViaSmtp, smtpMode, transportOptions, buildMail, SmtpSendError, isTransient } from '../smtp.js';
 import { parse as parseYaml } from 'yaml';
 import { parseRouting } from '../mail-config.js';
@@ -232,6 +232,27 @@ describe('SMTP send-as, live', () => {
     assert.deepStrictEqual(ledger.map(l => [l.alias, l.recipientDomain, l.transport, l.status]), [['sales@acme.example', 'outside.example', 'smtp', 'sent']]);
     assert.ok(!JSON.stringify(ledger).includes(SUBJECT));
     assertCleanLogs();
+  });
+
+  it('a send the server took tells the sent listener (the urgent watchdog ack); a refused send does not', async () => {
+    const seen: Array<[string, string | undefined]> = [];
+    setSentListener((agent, inReplyTo) => seen.push([agent, inReplyTo]));
+    try {
+      request(sales(), 'acme-finance@acme.aimaestro.local');
+      await scanInbox(config);
+      assert.deepStrictEqual(seen, [], 'refused: no ack');
+      process.env.MAIL_SMTP_MODE = 'shadow';
+      request(sales());
+      await scanInbox(config);
+      assert.match(lastConfirmation().message, /gateway in shadow mode/);
+      assert.deepStrictEqual(seen, [], 'shadow: no ack');
+      process.env.MAIL_SMTP_MODE = 'live';
+      request(sales());
+      await scanInbox(config);
+      assert.deepStrictEqual(seen, [[SALES, '<orig-1@example.com>']]);
+    } finally {
+      setSentListener(null);
+    }
   });
 
   it('refuses an agent that is not in the alias agents, and a look-alike on another domain', async () => {
@@ -507,6 +528,25 @@ describe('SMTP modes', () => {
 });
 
 describe('Mandrill outbound', () => {
+  it('a send Mandrill took tells the sent listener (the urgent watchdog ack); a rejected one does not', async () => {
+    const seen: Array<[string, string | undefined]> = [];
+    setSentListener((agent, inReplyTo) => seen.push([agent, inReplyTo]));
+    try {
+      const finance = 'acme-finance@acme.aimaestro.local';
+      mandrillReply = async () => new Response(JSON.stringify([{ email: 'x', status: 'rejected', reject_reason: 'unsigned', _id: 'm0' }]));
+      request({ from: 'billing@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY, inReplyTo: '<urgent-1@outside.example>' }, finance);
+      await scanInbox(config);
+      assert.deepStrictEqual(seen, [], 'rejected: no ack');
+      mandrillReply = async () => new Response(JSON.stringify([{ email: 'x', status: 'sent', _id: 'm1' }]));
+      request({ from: 'billing@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY, inReplyTo: '<urgent-1@outside.example>' }, finance);
+      await scanInbox(config);
+      assert.strictEqual(mandrill.length, 2);
+      assert.deepStrictEqual(seen, [[finance, '<urgent-1@outside.example>']]);
+    } finally {
+      setSentListener(null);
+    }
+  });
+
   it('sends from an address routed to the requesting agent', async () => {
     request({ from: 'billing@acme-mail.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, 'acme-finance@acme.aimaestro.local');
     await scanInbox(config);

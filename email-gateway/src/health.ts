@@ -33,7 +33,7 @@ export interface HealthInput {
   startedAt: number;
 }
 
-export type ConditionKind = 'config-error' | 'mailbox-stopped' | 'state-error' | 'polling-failed' | 'cursor-stuck' | 'outbound-stalled';
+export type ConditionKind = 'config-error' | 'mailbox-stopped' | 'state-error' | 'polling-failed' | 'cursor-stuck' | 'outbound-stalled' | 'held-full';
 
 /** One open problem. `key` is stable while the problem lasts (one alarm per outage). */
 export interface Condition { key: string; kind: ConditionKind; mailbox?: string; detail: string }

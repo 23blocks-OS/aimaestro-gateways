@@ -3,6 +3,28 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-14 (email: timers, alarms and the memory ceiling)
+
+### email-gateway 0.2.4
+
+- Timers (spec 3.6), each one AMP `notification` to a configured agent, logged only in shadow: the urgent watchdog
+  (escalates once after `ack_within` to every `escalate_to` agent; a reply sent through the gateway with
+  `In-Reply-To` set clears it), the daily postmaster digest (counts and domains only) and the weekly sent report.
+- Alarms (spec 3.13) to the `escalate_to` agents, once per outage plus one recovery message: polling failed, cursor
+  stuck, mailbox stopped, state and configuration errors, outbound stalled, a full held list; once per event: a dead
+  letter, a UIDVALIDITY change.
+- `timers.json` (pending acks, digest and report slots, open alarms, last heartbeat, the outbox for AI Maestro), mode
+  0600 with a `.bak`; `STATE_DIR/shadow/` in shadow. `sent-ledger.jsonl` is pruned to 35 days.
+- The IMAP counters are hourly (8 days kept) so the digest covers the last 24 hours (to the hour); dead letters keep their
+  group.
+- Memory ceiling (spec 3.14): `--max-old-space-size=192` in `npm start`, pm2 and Docker; a test reads a 24 MB message
+  with a 15 MB attachment under it.
+- Spec 3.8 lists `outbound-processed.json`; spec 3.9 says a bad platform setting leaves IMAP and SMTP running
+  (unhealthy, no heartbeat).
+- **Change for existing setups:** `AMP_DEFAULT_AGENT` no longer has a built-in agent name. Unset now means none (the
+  start log and `/api/config` show none). It was never used for routing; routing comes from `routing.yaml`
+  `defaults` and the mailbox default group as before. Set `AMP_DEFAULT_AGENT` if a tool read the shown value.
+
 ## 2026-12-14 (email: untrusted content follow-ups)
 
 ### email-gateway 0.2.3

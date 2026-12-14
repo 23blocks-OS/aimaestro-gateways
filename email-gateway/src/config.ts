@@ -131,7 +131,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
   // Build webhook keys from credentials
   const webhookKeys: Record<string, string> = mandrill.webhook_keys || {};
 
-  const defaultAgent = process.env.AMP_DEFAULT_AGENT || `pas-lola@${ampTenant}.aimaestro.local`;
+  // No built-in agent name (spec 3.9): unset means none; routing.yaml defaults and the default group decide
 
   const config: GatewayConfig = {
     port: parseInt(process.env.PORT || '3020', 10),
@@ -140,7 +140,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
       apiKey: ampApiKey,
       agentAddress: ampAgentAddress,
       maestroUrl,
-      defaultAgent,
+      defaultAgent: process.env.AMP_DEFAULT_AGENT || null,
       tenant: ampTenant,
       inboxDir: ampInboxDir,
     },

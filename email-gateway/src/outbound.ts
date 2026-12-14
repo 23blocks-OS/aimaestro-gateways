@@ -311,6 +311,24 @@ function domainOf(address: string): string {
   return address.slice(address.lastIndexOf('@') + 1).toLowerCase();
 }
 
+/**
+ * Told about every mail a transport accepted (SMTP, also a partial send; Mandrill sent or queued): the urgent
+ * watchdog's acknowledgement (spec 3.6). Never called for a refusal, a failure or shadow mode.
+ */
+let sentListener: ((agent: string, inReplyTo: string | undefined) => void) | null = null;
+
+export function setSentListener(fn: ((agent: string, inReplyTo: string | undefined) => void) | null): void {
+  sentListener = fn;
+}
+
+function notifySent(agent: string, inReplyTo: string | undefined): void {
+  try {
+    sentListener?.(agent, inReplyTo);
+  } catch (err) {
+    console.error(`[OUTBOUND] sent listener failed: ${errLine(err)}`);
+  }
+}
+
 /** One line per send, either transport (spec 3.8). No subject, no body, recipient domain only. */
 function appendLedger(config: GatewayConfig, entry: { alias: string; recipientDomain: string; transport: 'smtp' | 'mandrill'; status: 'sent' | 'partial' | 'failed'; ampMessageId?: string }): void {
   try {
@@ -429,6 +447,7 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   const status = rejected.length ? 'partial' : 'sent';
   console.log(`[OUTBOUND] smtp alias=${alias} rcpt=${rcpt} result=${status}${rejected.length ? ` refused=${rejected.length}` : ''}`);
   appendLedger(config, { alias, recipientDomain: rcpt, transport: 'smtp', status, ampMessageId: msg.envelope?.id });
+  notifySent(sender, reply.inReplyTo);
   logEvent('outbound', `Email sent (smtp): ${alias} -> ${rcpt}`, { from: alias, to: rcpt, ampMessageId: msg.envelope?.id, deliveryStatus: status });
   // Not retried: the accepted recipients already have it.
   await sendConfirmation(config, sender, `[EMAIL-SENT] ${subject}`,
@@ -460,6 +479,7 @@ async function sendMandrill(
   if (result.status === 'sent' || result.status === 'queued') {
     console.log(`[OUTBOUND] mandrill alias=${alias} rcpt=${rcpt} result=${result.status} id=${result._id || 'no-id'}`);
     appendLedger(config, { alias, recipientDomain: rcpt, transport: 'mandrill', status: 'sent', ampMessageId: msg.envelope?.id });
+    notifySent(sender, reply.inReplyTo);
     logEvent('outbound', `Email sent (mandrill): ${alias} -> ${rcpt}`, { from: alias, to: rcpt, ampMessageId: msg.envelope?.id, deliveryStatus: result.status });
     await sendConfirmation(config, sender, `[EMAIL-SENT] ${reply.subject}`,
       `Email sent to ${reply.to}\nSubject: ${reply.subject}\nStatus: ${result.status}\nMandrill ID: ${result._id || 'n/a'}`);
