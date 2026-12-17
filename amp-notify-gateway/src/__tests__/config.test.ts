@@ -46,6 +46,11 @@ describe('config: transport', () => {
     assert.throws(() => parseAgents(JSON.stringify({ 'kai@acme.example.com': { host: 'https://u:p@maestro.example.com', agentId: 'a' } }), 'agents.json'), /credentials/);
   });
 
+  test('agents.example.json passes the checks', () => {
+    const example = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../agents.example.json');
+    assert.equal(parseAgents(fs.readFileSync(example, 'utf-8'), 'agents.example.json').size, 2);
+  });
+
   test('isLocalHost does not treat look-alike public names as local', () => {
     for (const h of ['8.8.8.8', '172.32.0.1', '100.128.0.1', 'example.com', 'local.example.com', 'ts.net.example.com']) assert.equal(isLocalHost(h), false, h);
   });

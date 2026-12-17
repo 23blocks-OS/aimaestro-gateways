@@ -77,6 +77,22 @@ describe('wsUrlOf', () => {
 });
 
 describe('capability check', () => {
+  test('/v1/info never follows a redirect (real fetch)', async () => {
+    const http = await import('http');
+    let followed = false;
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/elsewhere') { followed = true; res.writeHead(200).end('{"capabilities":["tenant-notify:v1"]}'); return; }
+      res.writeHead(302, { Location: '/elsewhere' }).end();
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      await assert.rejects(hasTenantNotify(`http://127.0.0.1:${(srv.address() as import('net').AddressInfo).port}`));
+      assert.equal(followed, false);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
   test('true when /v1/info lists tenant-notify:v1, false otherwise', async () => {
     provider = await startFakeProvider();
     assert.equal(await hasTenantNotify(provider.url), true);

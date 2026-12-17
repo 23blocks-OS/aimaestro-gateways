@@ -5,7 +5,7 @@
  *   AMP_NOTIFY_KEY        the tenant notify key (amp_live_nk_...), or
  *   AMP_NOTIFY_KEY_FILE   a file that holds it (preferred: keeps it out of the environment)
  *   NOTIFY_AGENTS_FILE    JSON allowlist, default ./agents.json:
- *                         { "kai@acme.amp.example.com": { "host": "http://...:23000", "agentId": "...", "accessToken": "..." } }
+ *                         { "kai@acme.amp.example.com": { "host": "https://...", or http:// inside the local network, "agentId": "...", "accessToken": "..." } }
  *
  * Errors never include the key or a token. A file that holds a secret (the key file; the agents file when it
  * has an accessToken) must not be readable by other users. URLs are https, or plain http only inside the

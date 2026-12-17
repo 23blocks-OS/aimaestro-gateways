@@ -16,7 +16,7 @@ import { errLine, type Logger } from './log.js';
 const PULL_OFF_LOG_MS = 60 * 60_000;
 
 export interface WakeTarget {
-  /** AI Maestro base URL, e.g. http://maestro.example.com:23000 */
+  /** AI Maestro base URL, e.g. https://maestro.example.com (plain http only inside the local network) */
   host: string;
   /** AI Maestro agent id */
   agentId: string;

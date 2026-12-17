@@ -9,7 +9,8 @@ RUN npm run build
 
 FROM node:24-alpine
 
-RUN addgroup -S gateway && adduser -S gateway -G gateway
+# A fixed uid, so a mounted key file can be chowned to it and kept at mode 0600
+RUN addgroup -S -g 10001 gateway && adduser -S -u 10001 gateway -G gateway
 WORKDIR /app
 COPY package.json ./
 COPY --from=build /app/dist ./dist

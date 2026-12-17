@@ -57,7 +57,7 @@ export function wsUrlOf(providerUrl: string): string {
 
 /** Whether the provider's /v1/info lists tenant-notify:v1. Throws when /v1/info cannot be read. */
 export async function hasTenantNotify(providerUrl: string, doFetch: typeof fetch = fetch): Promise<boolean> {
-  const res = await doFetch(providerUrl.replace(/\/+$/, '') + '/v1/info', { signal: AbortSignal.timeout(15_000) });
+  const res = await doFetch(providerUrl.replace(/\/+$/, '') + '/v1/info', { redirect: 'error', signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(`GET /v1/info answered HTTP ${res.status}`);
   const info = (await res.json()) as { capabilities?: unknown };
   return Array.isArray(info.capabilities) && info.capabilities.includes(CAPABILITY);

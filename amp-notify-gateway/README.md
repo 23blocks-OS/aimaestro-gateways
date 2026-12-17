@@ -56,7 +56,7 @@ with code 2. It never sends `notify.auth` to such a provider.
    ```json
    {
      "kai@acme.amp.example.com": {
-       "host": "http://maestro.example.com:23000",
+       "host": "https://maestro.example.com",
        "agentId": "00000000-0000-0000-0000-000000000001",
        "accessToken": "optional"
      }
@@ -91,7 +91,9 @@ with code 2. It never sends `notify.auth` to such a provider.
    npm start                         # or: pm2 start ecosystem.config.cjs
    ```
 
-   With Docker, mount the key file and the allowlist and set the variables to their paths in the container.
+   With Docker, mount the key file and the allowlist and set the variables to their paths in the container. The
+   container runs as uid 10001, and the gateway refuses a secret file that other users can read, so give the
+   files to that uid: `chown 10001 notify-key agents.json && chmod 600 notify-key agents.json`.
 
 ## What a wake does in AI Maestro
 
@@ -140,10 +142,10 @@ Reviewed: 0.1.0 on `main` (`83b45d5`), against the email-gateway review gate of 
 | 5 | Is the stream authenticated? | PASS. The gateway authenticates to the provider with the notify key and the provider is authenticated by TLS (point 3). A notification is a hint only: it carries no content, and the gateway never reads, fetches or acknowledges mail |
 | 6 | Forged or replayed notification | PASS. An address wakes only if it is in `agents.json`; the host URL and agent id come only from that file, never from a frame. A replay causes at most one more content-free wake, coalesced to one per agent per 10 s |
 | 7 | Notification text into a shell, URL or log | FIXED (log). No shell is used and no child process is started. The URL path is the configured agent id, `encodeURIComponent`-ed. Provider text (tenant, key id, error, close reason) reached the log with control characters, so it could forge log lines or send terminal escapes; now control characters become spaces and the text is cut (`log.ts` `oneLine`). Test: "provider text cannot forge log lines or send terminal escapes" |
-| 8 | Redirects | FIXED. A wake POST followed a host's redirect to any URL it named, not only the configured host; now a redirect is an error and the wake is retried once. Test: `waker.test.ts` "never follows a redirect from a host" |
+| 8 | Redirects | FIXED. A wake POST followed a host's redirect to any URL it named, not only the configured host; now a redirect is an error and the wake is retried once. `GET /v1/info` no longer follows redirects either. Test: `waker.test.ts` "never follows a redirect from a host" |
 | 9 | Stream drops: reconnect with backoff | PASS. Exponential backoff with jitter from about 1 s to 5 min, at least 60 s after 4002/4029, reset only after 60 s connected, stop on 4001; a silent stream is dropped after 90 s. No path reconnects without a timer. Tests: the close-code and backoff tests in `notify-client.test.ts` |
 | 10 | Rate limits under a flood | PASS. At most one wake per agent per 10 s plus one trailing wake; a truncated summary wakes each managed agent once through the same limit. Tests: coalescing tests in `waker.test.ts` |
-| 11 | Memory bounds | PASS, with FIXED heap cap. Per-agent state is keyed by configured addresses only, so a flood of unknown addresses stores nothing. The heap is capped at 128 MB (`start.sh`, `npm start`, `Dockerfile`) so an oversized frame ends in a restart, not a starved host |
+| 11 | Memory bounds | PASS, with FIXED heap cap. Per-agent state is keyed by configured addresses only, so a flood of unknown addresses stores nothing. The V8 heap is capped at 128 MB (`start.sh`, `npm start`, `Dockerfile`), which limits heap growth: an oversized text frame ends in a crash and a restart. Frame buffers live outside that heap, so this is not a cap on total memory (see accepted risks) |
 | 12 | Input validation at trust boundaries | PASS. Frames: JSON only, unknown types ignored, fields type-checked. Config: addresses, agent ids, URLs and key format checked at start |
 | 13 | Crash and restart | PASS. Bad config exits 1; no capability exits 2; 4001 stays running and does not reconnect (a restart would hit 4001 again); pm2 and Docker restart a crash |
 | 14 | Dependencies | FIXED. Ranges are now exact versions (the versions the lock file held). No runtime dependencies; `npm audit`: 0 vulnerabilities |
@@ -154,10 +156,14 @@ Accepted risks:
 - Plain http is still allowed inside the local network (spec 16.5). Anyone on that network can read the key or
   forge frames; a forged frame can only cause content-free wakes of configured agents (point 6).
 - The provider can send large frames; Node's WebSocket client has no message size limit of its own. The provider
-  is the one in config, authenticated by TLS; the heap cap bounds the damage to a restart.
+  is the one in config, authenticated by TLS. The heap cap limits heap growth only: frame buffers sit outside the
+  V8 heap, so set a memory limit on the container or VM to bound total memory.
 - Response bodies from `/v1/info` and from AI Maestro hosts are read without a size limit (both from config, both
   under a 15 s timeout).
 - Addresses are compared with JavaScript `toLowerCase`, so some non-ASCII letters (for example the Kelvin sign)
   fold to ASCII. Only the provider sends addresses, and the worst case is a content-free wake of a configured agent.
 - The local-network check reads the host name, not where DNS resolves it: the host name is operator configuration.
+  It counts all of 100.64.0.0/10 (Tailscale, but also carrier-grade NAT) and any one-label name as local, and it
+  refuses other LAN suffixes such as `.lan` or `.internal` (use https or an address there). Same rule as email-gateway.
+- Provider text in the log keeps Unicode bidi controls: they can reorder how a line displays, not add lines.
 - The Docker base image is a tag, not a digest (as in the other gateways).

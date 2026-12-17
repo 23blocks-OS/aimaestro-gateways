@@ -1,6 +1,6 @@
 {
   "kai@acme.amp.example.com": {
-    "host": "http://maestro.example.com:23000",
+    "host": "https://maestro.example.com",
     "agentId": "00000000-0000-0000-0000-000000000001"
   },
   "ci@agents-web.github.acme.amp.example.com": {
