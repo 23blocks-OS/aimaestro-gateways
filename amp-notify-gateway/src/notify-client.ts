@@ -6,7 +6,7 @@
  * is, and this client never fetches, reads or acknowledges anything: it only asks the waker to wake.
  */
 
-import { errLine, type Logger } from './log.js';
+import { errLine, oneLine, type Logger } from './log.js';
 import type { Waker } from './waker.js';
 
 export const CAPABILITY = 'tenant-notify:v1';
@@ -79,10 +79,7 @@ export interface NotifyClientOptions {
 
 type Frame = { type?: unknown; data?: Record<string, unknown>; error?: unknown; message?: unknown };
 
-function clip(value: unknown, max = 100): string {
-  const s = String(value ?? '').replace(/\s+/g, ' ').trim();
-  return s.length > max ? `${s.slice(0, max - 3)}...` : s;
-}
+const clip = (value: unknown, max = 100): string => oneLine(value, max);
 
 export class NotifyClient {
   state: 'idle' | 'connecting' | 'connected' | 'waiting' | 'stopped' = 'idle';

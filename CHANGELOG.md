@@ -3,6 +3,19 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-16 (amp-notify-gateway security review)
+
+### amp-notify-gateway 0.1.1
+
+- Plain http to a provider or AI Maestro host outside the local network stops the start (it was a warning): the
+  notify key or an access token would cross the internet unencrypted. URLs with credentials, a query or a fragment
+  are refused.
+- The key file, and the agents file when it holds an access token, must not be readable by other users (`chmod 600`).
+- Control characters in provider text (tenant, key id, errors, close reasons) no longer reach the log.
+- A wake never follows a redirect.
+- Heap capped at 128 MB; dev dependencies pinned to exact versions.
+- Security review table in the README.
+
 ## 2026-12-14 (mail dependencies pinned)
 
 ### email-gateway 0.2.17

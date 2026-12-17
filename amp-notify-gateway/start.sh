@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start AMP Notify Gateway
 # To use a custom env file, create a wrapper script that sources it before this one.
-# Example: source .env.mydeployment && exec npx tsx src/server.ts
+# Example: source .env.mydeployment && exec node --max-old-space-size=128 --import tsx src/server.ts
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -14,4 +14,4 @@ if [ -f .env ]; then
 fi
 
 echo "Starting AMP Notify Gateway..."
-exec npx tsx src/server.ts
+exec node --max-old-space-size=128 --import tsx src/server.ts

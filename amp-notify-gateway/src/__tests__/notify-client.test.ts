@@ -200,6 +200,17 @@ describe('NotifyClient against a fake provider', () => {
     assert.ok(!lines.join('\n').includes(KEY.slice(12, 30)));
   });
 
+  test('provider text cannot forge log lines or send terminal escapes', async () => {
+    const { conn, lines } = await connect();
+    const evil = 'acme\u001b[2J\r\n[wake] forged line\u0000\u009b\u2028';
+    conn.send({ type: 'notify.connected', data: { tenant: evil, key_id: evil } });
+    conn.send({ type: 'error', error: evil, message: evil });
+    await sleep(50);
+    const logged = lines.filter((l) => l.includes('acme'));
+    assert.equal(logged.length, 2);
+    for (const l of logged) assert.doesNotMatch(l, /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
+  });
+
   test('does not reconnect while the provider no longer lists the capability', async () => {
     let capable = false;
     let checks = 0;
