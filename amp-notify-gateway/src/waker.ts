@@ -16,7 +16,7 @@ import { errLine, type Logger } from './log.js';
 const PULL_OFF_LOG_MS = 60 * 60_000;
 
 export interface WakeTarget {
-  /** AI Maestro base URL, e.g. http://maestro.example.com:23000 */
+  /** AI Maestro base URL, e.g. https://maestro.example.com (plain http only inside the local network) */
   host: string;
   /** AI Maestro agent id */
   agentId: string;
@@ -56,7 +56,8 @@ export function createWaker(opts: WakerOptions): Waker {
     const url = `${target.host.replace(/\/+$/, '')}/api/agents/${encodeURIComponent(target.agentId)}/${route}`;
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (target.accessToken) headers.Authorization = `Bearer ${target.accessToken}`;
-    return doFetch(url, { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(timeoutMs) });
+    // An AI Maestro host never redirects a wake: following one would send the POST (and the token) elsewhere
+    return doFetch(url, { method: 'POST', headers, body: '{}', redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
   }
 
   /** true when done (or retrying cannot help), false when it should be retried */

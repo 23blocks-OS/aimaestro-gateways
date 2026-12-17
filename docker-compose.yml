@@ -76,7 +76,8 @@ services:
 
   amp-notify-gateway:
     build: ./amp-notify-gateway
-    # No port: the gateway only connects out. Mount the notify key and the allowlist read-only.
+    # No port: the gateway only connects out. Mount the notify key and the allowlist read-only,
+    # owned by uid 10001 (the container user) with mode 0600: the gateway refuses files others can read.
     environment:
       AMP_NOTIFY_KEY_FILE: /run/secrets/notify-key
       NOTIFY_AGENTS_FILE: /app/config/agents.json

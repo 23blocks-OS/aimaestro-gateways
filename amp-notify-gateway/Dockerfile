@@ -9,11 +9,12 @@ RUN npm run build
 
 FROM node:24-alpine
 
-RUN addgroup -S gateway && adduser -S gateway -G gateway
+# A fixed uid, so a mounted key file can be chowned to it and kept at mode 0600
+RUN addgroup -S -g 10001 gateway && adduser -S -u 10001 gateway -G gateway
 WORKDIR /app
 COPY package.json ./
 COPY --from=build /app/dist ./dist
 USER gateway
 
 # No runtime dependencies and no listening port: the gateway only makes outbound connections
-CMD ["node", "dist/server.js"]
+CMD ["node", "--max-old-space-size=128", "dist/server.js"]

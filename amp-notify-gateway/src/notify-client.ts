@@ -6,7 +6,7 @@
  * is, and this client never fetches, reads or acknowledges anything: it only asks the waker to wake.
  */
 
-import { errLine, type Logger } from './log.js';
+import { errLine, oneLine, type Logger } from './log.js';
 import type { Waker } from './waker.js';
 
 export const CAPABILITY = 'tenant-notify:v1';
@@ -57,7 +57,7 @@ export function wsUrlOf(providerUrl: string): string {
 
 /** Whether the provider's /v1/info lists tenant-notify:v1. Throws when /v1/info cannot be read. */
 export async function hasTenantNotify(providerUrl: string, doFetch: typeof fetch = fetch): Promise<boolean> {
-  const res = await doFetch(providerUrl.replace(/\/+$/, '') + '/v1/info', { signal: AbortSignal.timeout(15_000) });
+  const res = await doFetch(providerUrl.replace(/\/+$/, '') + '/v1/info', { redirect: 'error', signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(`GET /v1/info answered HTTP ${res.status}`);
   const info = (await res.json()) as { capabilities?: unknown };
   return Array.isArray(info.capabilities) && info.capabilities.includes(CAPABILITY);
@@ -79,10 +79,7 @@ export interface NotifyClientOptions {
 
 type Frame = { type?: unknown; data?: Record<string, unknown>; error?: unknown; message?: unknown };
 
-function clip(value: unknown, max = 100): string {
-  const s = String(value ?? '').replace(/\s+/g, ' ').trim();
-  return s.length > max ? `${s.slice(0, max - 3)}...` : s;
-}
+const clip = (value: unknown, max = 100): string => oneLine(value, max);
 
 export class NotifyClient {
   state: 'idle' | 'connecting' | 'connected' | 'waiting' | 'stopped' = 'idle';

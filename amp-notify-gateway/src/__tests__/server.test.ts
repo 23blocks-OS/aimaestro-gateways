@@ -40,7 +40,7 @@ function agentsFile(host: string): string {
   fs.writeFileSync(file, JSON.stringify({
     'kai@acme.amp.example.com': { host, agentId: 'agent-kai', accessToken: 'tok-example' },
     'lee@acme.amp.example.com': { host, agentId: 'agent-lee' },
-  }));
+  }), { mode: 0o600 });
   return file;
 }
 
@@ -82,7 +82,7 @@ describe('gateway process', () => {
 
     const provider = await startFakeProvider();
     const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amp-notify-key-'));
-    fs.writeFileSync(path.join(keyDir, 'key'), KEY + '\n');
+    fs.writeFileSync(path.join(keyDir, 'key'), KEY + '\n', { mode: 0o600 });
     const gw = startGateway({ AMP_PROVIDER_URL: provider.url, AMP_NOTIFY_KEY_FILE: path.join(keyDir, 'key'), NOTIFY_AGENTS_FILE: agentsFile(host) });
     try {
       const conn = await provider.nextAuthed(0);

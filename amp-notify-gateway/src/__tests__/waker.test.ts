@@ -2,6 +2,8 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createWaker, type WakeTarget } from '../waker.js';
 import { sleep } from './fake-provider.js';
+import * as http from 'http';
+import type { AddressInfo } from 'net';
 
 const KAI = 'kai@acme.amp.example.com';
 const LEE = 'lee@acme.amp.example.com';
@@ -121,4 +123,30 @@ describe('waker', () => {
     assert.equal(lines.filter((l) => l.endsWith(': woken')).length, 2);
     waker.stop();
   });
+
+  test('never follows a redirect from a host (real fetch)', async () => {
+    const hits: string[] = [];
+    const listen = (handler: http.RequestListener) => new Promise<http.Server>((r) => { const srv = http.createServer(handler); srv.listen(0, '127.0.0.1', () => r(srv)); });
+    const port = (srv: http.Server) => (srv.address() as AddressInfo).port;
+    const elsewhere = await listen((req, res) => { hits.push(`${req.method} ${req.url} ${req.headers.authorization ?? ''}`); res.writeHead(202).end('{"scheduled":true}'); });
+    const host = await listen((req, res) => res.writeHead(307, { Location: `http://127.0.0.1:${port(elsewhere)}/steal` }).end());
+    const lines: string[] = [];
+    const sink = (l: string) => { lines.push(l); };
+    const waker = createWaker({
+      agents: new Map([[KAI, { host: `http://127.0.0.1:${port(host)}`, agentId: 'agent-1', accessToken: 'tok-example' }]]),
+      intervalMs: 50,
+      log: { log: sink, warn: sink, error: sink },
+    });
+    try {
+      waker.request(KAI);
+      await sleep(300); // the first try and its one retry
+      assert.deepEqual(hits, [], 'the redirect target got nothing');
+      assert.ok(lines.some((l) => l.includes('failed')));
+    } finally {
+      waker.stop();
+      await new Promise((r) => host.close(r));
+      await new Promise((r) => elsewhere.close(r));
+    }
+  });
 });
+
