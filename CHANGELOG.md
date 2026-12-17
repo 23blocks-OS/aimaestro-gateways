@@ -12,7 +12,9 @@ gateway versions they changed.
   are refused.
 - The key file, and the agents file when it holds an access token, must not be readable by other users (`chmod 600`).
 - Control characters in provider text (tenant, key id, errors, close reasons) no longer reach the log.
-- A wake never follows a redirect.
+- Neither a wake nor the `/v1/info` check follows a redirect.
+- The Docker image runs as uid 10001: chown the mounted key file and allowlist to it and keep them at mode 0600.
+- Breaking for some setups: an `agents.json` or provider URL with plain http to a public name now stops the start.
 - Heap capped at 128 MB; dev dependencies pinned to exact versions.
 - Security review table in the README.
 
