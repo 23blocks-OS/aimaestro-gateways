@@ -1,7 +1,8 @@
 /**
  * The mailbox, read-only. Every folder is opened with EXAMINE and every fetch is BODY.PEEK, so
  * nothing the gateway does can set \Seen, store a flag, move, copy or delete. One TLS connection
- * per poll, certificate checked.
+ * per poll, certificate checked. The gateway's one write, the APPEND of a missing Sent copy, is in
+ * sent-copy.ts (a subclass), never reachable from the poll.
  *
  * Library: imapflow (maintained; streams partial fetches, so a message is never held whole in
  * memory). The bridge's `imap` package is unmaintained since 2017.
@@ -56,7 +57,8 @@ export class ImapFlowMailbox implements MailboxClient {
 
   constructor(private account: ImapAccount, private test: ImapTestOptions = {}) {}
 
-  private get c(): ImapFlow {
+  /** protected: SentCopyMailbox (sent-copy.ts) adds the one APPEND; this class itself never writes */
+  protected get c(): ImapFlow {
     if (!this.client) throw new Error('not connected');
     return this.client;
   }
@@ -88,6 +90,11 @@ export class ImapFlowMailbox implements MailboxClient {
   async specialUse(flag: string): Promise<string | null> {
     const list = await this.c.list();
     return list.find((f) => f.specialUse === flag)?.path ?? null;
+  }
+
+  /** Every folder with its special-use flag (the one-shot check, mailbox-tools.ts) */
+  async folders(): Promise<Array<{ path: string; specialUse: string | null }>> {
+    return (await this.c.list()).map((f) => ({ path: f.path, specialUse: f.specialUse || null }));
   }
 
   async uidsAfter(sinceUid: number, limit: number): Promise<number[]> {

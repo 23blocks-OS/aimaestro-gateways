@@ -31,6 +31,8 @@ export interface FakeImapOptions {
   dropMidFetch?: boolean;
   /** A full-message fetch past its first chunk: send half the chunk, then answer nothing more on this connection */
   stallMidFetch?: boolean;
+  /** The Sent copy (G12): APPEND to an existing folder is taken and recorded in `appended`, not a violation */
+  appendable?: boolean;
 }
 
 const STOP = Symbol('stop');
@@ -39,6 +41,7 @@ const MUTATING = /^(SELECT|STORE|COPY|MOVE|EXPUNGE|APPEND|DELETE|RENAME|CREATE|S
 export async function fakeImap(opts: FakeImapOptions) {
   const commands: string[] = [];
   const violations: string[] = [];
+  const appended: Array<{ folder: string; flags: string; raw: Buffer }> = [];
   let logins = 0;
 
   const server = tls.createServer({ key: TEST_KEY, cert: TEST_CA }, (sock) => {
@@ -131,6 +134,19 @@ export async function fakeImap(opts: FakeImapOptions) {
         uidCmd = true;
       }
       commands.push(`${uidCmd ? 'UID ' : ''}${cmd} ${cmd === 'LOGIN' ? '***' : args}`.trim());
+      if (cmd === 'APPEND' && opts.appendable) {
+        // The literal was folded into the line as a JSON string (see the reader below)
+        const am = /^("(?:[^"\\]|\\.)*"|\S+)\s+(?:\(([^)]*)\)\s+)?("(?:[^"\\]|\\.)*")$/s.exec(args.trim());
+        const folder = am ? am[1].replace(/^"|"$/g, '') : '';
+        const f = opts.folders[folder];
+        if (!am || !f) { violations.push(`APPEND ${args.slice(0, 80)}`); return send(`${tag} NO [TRYCREATE] no such folder\r\n`); }
+        const raw = Buffer.from(JSON.parse(am[3]) as string, 'utf8');
+        const uid = f.uidNext ?? Math.max(0, ...f.messages.map((x) => x.uid)) + 1;
+        f.messages.push({ uid, raw });
+        f.uidNext = uid + 1;
+        appended.push({ folder, flags: am[2] ?? '', raw });
+        return send(`${tag} OK [APPENDUID ${f.uidValidity} ${uid}] APPEND completed\r\n`);
+      }
       if (MUTATING.test(cmd)) {
         violations.push(`${uidCmd ? 'UID ' : ''}${cmd} ${args}`);
         return send(`${tag} NO not allowed here\r\n`);
@@ -246,6 +262,7 @@ export async function fakeImap(opts: FakeImapOptions) {
     options: opts,
     commands,
     violations,
+    appended,
     get logins() { return logins; },
     close: () => new Promise<void>((r) => server.close(() => r())),
   };

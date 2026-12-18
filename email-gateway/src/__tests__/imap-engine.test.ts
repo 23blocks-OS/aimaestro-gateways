@@ -43,6 +43,16 @@ describe('IMAP engine: cursors', () => {
     assert.strictEqual(h.deliveries.length, 2);
   });
 
+  it('counts the bytes it reads from the mailbox, headers and bodies (G14)', async () => {
+    const h = await afterFirstRun();
+    h.client.folders.INBOX.messages.push(m(1));
+    await h.poll();
+    const read = Object.values(h.st.counters).reduce((n, c) => n + (c['imap-bytes'] ?? 0), 0);
+    const raw = h.client.folders.INBOX.messages[0].raw;
+    // The header block once per group (each group's header fetch: support, sales, rest) and the whole mail once
+    assert.strictEqual(read, 3 * (raw.indexOf('\r\n\r\n') + 4) + raw.length);
+  });
+
   it('UIDVALIDITY changed: no replay, new mail still delivered, the Message-ID dedupe holds', async () => {
     const h = await afterFirstRun();
     h.client.folders.INBOX.messages.push(m(1));

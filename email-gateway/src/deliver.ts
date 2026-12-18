@@ -12,7 +12,7 @@ import { logEvent } from './api/activity-log.js';
 import { safeSegment } from './safe-path.js';
 import { errLine, clip } from './log-hygiene.js';
 import { fetchRoute, signRoute } from './amp-sign.js';
-import { domainOf, plainMessageId, type InboundAttachment, type InboundEmail } from './inbound-email.js';
+import { domainOf, plainMessageId, referenceIds, trimReferences, type InboundAttachment, type InboundEmail } from './inbound-email.js';
 import type { RouteResult } from './router.js';
 import type { AMPRouteRequest, AMPRouteResponse, GatewayConfig } from './types.js';
 
@@ -191,6 +191,8 @@ export function buildRouteRequest(
           copy: email.copy || undefined,
           messageId: plainMessageId(email.messageId),
           inReplyTo: plainMessageId(email.inReplyTo),
+          // G11: pass it back as emailReply.references; the gateway adds this mail's messageId to the chain
+          references: trimReferences(referenceIds(email.references).ids).join(' ') || null,
         },
         security: {
           trust: sanitized.trust.level,

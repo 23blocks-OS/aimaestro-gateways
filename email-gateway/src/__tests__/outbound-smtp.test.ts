@@ -6,8 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import nodemailer from 'nodemailer';
 import { SMTPServer } from 'smtp-server';
-import { scanInbox, checkReply, isAgent, hideAddresses, outboundStatus, setSentListener, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
+import { scanInbox, checkReply, isAgent, hideAddresses, outboundStatus, setSentListener, setSentCopierForTests, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
 import { setTransportFactoryForTests, sendViaSmtp, smtpMode, transportOptions, buildMail, SmtpSendError, isTransient } from '../smtp.js';
+import { MAX_REFERENCES } from '../inbound-email.js';
+import type { SentCopy } from '../sent-copy.js';
 import { parse as parseYaml } from 'yaml';
 import { parseRouting } from '../mail-config.js';
 import type { GatewayConfig } from '../types.js';
@@ -30,6 +32,9 @@ let connections = 0;
 let received: string[] = [];
 let rcptErrors: ({ code: number; text: string } | null)[] = [];
 let logins: string[] = [];
+// The Sent copy step (G12) without IMAP: what it was asked, and what it answers
+let sentCopies: Array<{ mailbox: string; user: string; messageId: string }> = [];
+let sentCopyAnswer: SentCopy = 'provider';
 const PASS2 = 'CANARY-SECRET-HR-987654';
 
 // --- Fake AI Maestro and Mandrill, through fetch ---
@@ -106,7 +111,7 @@ imap:
       "nocred@acme.example": { mailbox: other-desk, agents: [acme-sales] }
       "nosmtp@acme.example": { mailbox: imap-only, agents: [acme-sales] }
       "people@acme.example": { mailbox: acme-hr, agents: [acme-people] }
-      "careers@acme.example": { mailbox: acme-desk, agents: [acme-people] }
+      "careers@acme.example": { mailbox: acme-desk, agents: [acme-people], from_name: "Ana from Acme", signature: "Ana · AI team member, Acme\\nacme.example" }
 `));
   // careers@ must be live on acme-desk to send by SMTP
   config.routing.imap!.mailboxes.find(m => m.name === 'acme-desk')!.liveAliases.push({ alias: 'careers@acme.example', fromUid: 1, untilUid: null, folder: 'INBOX' });
@@ -193,6 +198,7 @@ after(async () => {
   Object.assign(console, realConsole);
   globalThis.fetch = realFetch;
   setTransportFactoryForTests(null);
+  setSentCopierForTests(null);
   await new Promise<void>(r => smtp.close(() => r()));
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -205,6 +211,8 @@ beforeEach(() => {
   process.env.MAIL_SMTP_MODE = 'live';
   setTransportFactoryForTests(o => nodemailer.createTransport({ ...o, tls: { ...o.tls, ca: cert } }));
   connections = 0; received = []; rcptErrors = []; logins = []; routed = []; mandrill = []; logs = [];
+  sentCopies = []; sentCopyAnswer = 'provider';
+  setSentCopierForTests(async (mailbox, cred, mail) => { sentCopies.push({ mailbox: mailbox.name, user: cred.user, messageId: mail.messageId }); return sentCopyAnswer; });
   mandrillReply = async () => new Response(JSON.stringify([{ email: 'x', status: 'sent', _id: 'm1' }]));
 });
 
@@ -427,7 +435,7 @@ describe('send-as per agent and per mailbox (company records)', () => {
     await scanInbox(config);
     assert.strictEqual(received.length, 2);
     assert.match(received[0], /^From: people@acme\.example$/m);
-    assert.match(received[1], /^From: careers@acme\.example$/m);
+    assert.match(received[1], /^From: Ana from Acme <careers@acme\.example>$/m);
     assert.deepStrictEqual(logins, ['people@acme.example', 'desk@acme.example']);
     assert.ok(!logs.join('\n').includes(PASS2));
   });
@@ -713,7 +721,35 @@ ${outbound}
       '    send_as: { "Sales@Acme.Example": { mailbox: m, agents: [acme-sales] } }');
     assert.deepStrictEqual(imap.mailboxes[0].smtp, { host: 'smtp.acme.example', port: 465 });
     assert.deepStrictEqual(imap.mailboxes[0].liveAliases, [{ alias: 'sales@acme.example', fromUid: 7, untilUid: null, folder: 'INBOX' }]);
-    assert.deepStrictEqual(imap.sendAs, { 'sales@acme.example': { mailbox: 'm', agents: ['acme-sales'] } });
+    assert.deepStrictEqual(imap.sendAs, { 'sales@acme.example': { mailbox: 'm', agents: ['acme-sales'], fromName: null, signature: null } });
+  });
+
+  it('reads from_name, signature (G13) and max_sends_per_day (G14)', () => {
+    const imap = base('      smtp: { host: smtp.acme.example }\n      max_sends_per_day: 1800',
+      '    send_as: { "sales@acme.example": { mailbox: m, agents: [acme-sales], from_name: " Ana from Acme ", signature: "Ana · AI team member\\r\\nAcme" } }');
+    assert.deepStrictEqual(imap.sendAs['sales@acme.example'], { mailbox: 'm', agents: ['acme-sales'], fromName: 'Ana from Acme', signature: 'Ana · AI team member\nAcme' });
+    assert.strictEqual(imap.mailboxes[0].limits.maxSendsPerDay, 1800);
+    assert.strictEqual(base('      smtp: { host: smtp.acme.example }', '    send_as: {}').mailboxes[0].limits.maxSendsPerDay, null);
+  });
+
+  it('leaves out a send_as whose from_name or signature could break a header (G13)', () => {
+    const imap = base('      smtp: { host: smtp.acme.example }',
+      '    send_as:\n' +
+      '      "a@acme.example": { mailbox: m, agents: [x], from_name: "Ana\\r\\nBcc: victim@outside.example" }\n' +
+      '      "b@acme.example": { mailbox: m, agents: [x], signature: "ok\\u0000" }\n' +
+      '      "c@acme.example": { mailbox: m, agents: [x], from_name: 7 }\n' +
+      '      "d@acme.example": { mailbox: m, agents: [x], from_name: "" }\n' +
+      '      "e@acme.example": { mailbox: m, agents: [x], signature: "two\\nlines" }');
+    assert.deepStrictEqual(Object.keys(imap.sendAs), ['e@acme.example']);
+    assert.match(imap.sendAsErrors['a@acme.example'], /from_name holds a line break/);
+    assert.match(imap.sendAsErrors['b@acme.example'], /signature holds a control character/);
+    assert.match(imap.sendAsErrors['c@acme.example'], /from_name must be text/);
+    assert.match(imap.sendAsErrors['d@acme.example'], /from_name must be 1 to 100 characters/);
+  });
+
+  it('refuses a max_sends_per_day that is not a positive whole number', () => {
+    const imap = base('      smtp: { host: smtp.acme.example }\n      max_sends_per_day: 0', '    send_as: {}');
+    assert.match(imap.mailboxErrors.m, /max_sends_per_day must be a positive whole number/);
   });
 
   it('leaves out a send_as with an unknown mailbox or no agents, and keeps the rest', () => {
@@ -819,5 +855,111 @@ describe('SMTP transport', () => {
     assert.deepStrictEqual(Object.keys(mail.attachments[0]).sort(), ['content', 'contentType', 'encoding', 'filename']);
     assert.strictEqual(mail.disableFileAccess, true);
     assert.strictEqual(mail.disableUrlAccess, true);
+  });
+});
+
+describe('threads, sender name, Sent copy and the daily cap (G11, G12, G13, G14)', () => {
+  const PEOPLE = 'acme-people@acme.aimaestro.local';
+  const ledger = () => fs.readFileSync(path.join(stateDir, 'sent-ledger.jsonl'), 'utf-8').trim().split('\n').map(l => JSON.parse(l));
+
+  it('References carries the parent\'s References plus the parent\'s Message-ID, each once (G11)', async () => {
+    request(sales({ inReplyTo: '<c@outside.example>', references: '<a@outside.example> <b@outside.example><c@outside.example>' }));
+    await scanInbox(config);
+    assert.match(received[0], /^In-Reply-To: <c@outside\.example>$/m);
+    assert.match(received[0].replace(/\r?\n[ \t]+/g, ' '), /^References: <a@outside\.example> <b@outside\.example> <c@outside\.example>$/m);
+  });
+
+  it('a long chain keeps its root and the newest ids', async () => {
+    const ids = Array.from({ length: 40 }, (_, i) => `<r${i}@outside.example>`);
+    request(sales({ inReplyTo: '<parent@outside.example>', references: ids.join(' ') }));
+    await scanInbox(config);
+    const refs = /^References: (.*)$/m.exec(received[0].replace(/\r?\n[ \t]+/g, ' '))![1].split(' ');
+    assert.strictEqual(refs.length, MAX_REFERENCES);
+    assert.strictEqual(refs[0], '<r0@outside.example>');
+    assert.strictEqual(refs.at(-1), '<parent@outside.example>');
+    assert.strictEqual(refs.at(-2), '<r39@outside.example>');
+  });
+
+  it('refuses references that are not Message-IDs, or hold a line break', () => {
+    assert.match(checkReply(sales({ references: '<a@outside.example> hello' }) as never)!, /references must be Message-IDs/);
+    assert.match(checkReply(sales({ references: '<a@outside.example>\r\nBcc: x@outside.example' }) as never)!, /line break or control character in references/);
+    assert.match(checkReply(sales({ references: 7 }) as never)!, /references is not text/);
+    assert.strictEqual(checkReply(sales({ references: '<a@outside.example>' }) as never), null);
+  });
+
+  it('the alias\'s from_name replaces the agent\'s fromName, and its signature is added to text and HTML (G13)', async () => {
+    request({ from: 'careers@acme.example', fromName: 'Not Ana', to: OUTSIDE, subject: SUBJECT, body: `${BODY}\n\n`, html: '<html><body><p>Hi</p></body></html>' }, PEOPLE);
+    await scanInbox(config);
+    const raw = received[0];
+    assert.match(raw, /^From: Ana from Acme <careers@acme\.example>$/m);
+    assert.ok(!raw.includes('Not Ana'));
+    const mail = await import('mailparser').then(m => m.simpleParser(raw));
+    assert.strictEqual(mail.text, `${BODY}\n\n-- \nAna · AI team member, Acme\nacme.example\n`);
+    assert.match(String(mail.html), /<p>Hi<\/p><p>-- <br>Ana · AI team member, Acme<br>acme\.example<\/p><\/body>/);
+  });
+
+  it('an HTML signature is escaped', async () => {
+    const { withSender } = await import('../outbound.js');
+    const out = withSender({ from: 'a@acme.example', to: OUTSIDE, subject: 's', body: 'b', html: '<p>x</p>' }, { fromName: null, signature: '<script>alert(1)</script> & "q"' });
+    assert.strictEqual(out.html, '<p>x</p><p>-- <br>&#60;script&#62;alert(1)&#60;/script&#62; &#38; &#34;q&#34;</p>');
+    assert.strictEqual(out.fromName, undefined);
+  });
+
+  it('after a send, the Sent copy step runs once with the mailbox login, and the ledger and the answer report it (G12)', async () => {
+    sentCopyAnswer = 'appended';
+    request(sales({ cc: 'a@outside.example, b@outside.example', bcc: 'c@outside.example' }));
+    await scanInbox(config);
+    assert.strictEqual(sentCopies.length, 1);
+    assert.deepStrictEqual({ ...sentCopies[0], messageId: undefined }, { mailbox: 'acme-desk', user: 'desk@acme.example', messageId: undefined });
+    assert.match(received[0], new RegExp(`^Message-ID: ${sentCopies[0].messageId}$`, 'm'));
+    const [l] = ledger();
+    assert.deepStrictEqual([l.mailbox, l.recipients, l.sentCopy, l.status], ['acme-desk', 4, 'appended', 'sent']);
+    assert.match(lastConfirmation().message, /Copy in Sent: yes \(added by the gateway\)/);
+    assertCleanLogs();
+  });
+
+  it('a failed Sent copy never fails the send', async () => {
+    sentCopyAnswer = 'failed';
+    request(sales());
+    await scanInbox(config);
+    assert.match(lastConfirmation().subject, /^\[EMAIL-SENT\]/);
+    assert.match(lastConfirmation().message, /Copy in Sent: no/);
+    assert.strictEqual(ledger()[0].sentCopy, 'failed');
+  });
+
+  it('no Sent copy step for a send the server refused', async () => {
+    rcptErrors = [{ code: 550, text: '5.1.1 no such user' }];
+    request(sales());
+    await scanInbox(config);
+    assert.strictEqual(sentCopies.length, 0);
+  });
+
+  it('refuses the next send once the mailbox reached max_sends_per_day in 24 hours, with the reason (G14)', async () => {
+    const hr = config.routing.imap!.mailboxes.find(m => m.name === 'acme-hr')!;
+    hr.limits.maxSendsPerDay = 2;
+    try {
+      // A send from 25 hours ago and a failed one do not count; one from before 0.2.18 (no mailbox field) does
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.writeFileSync(path.join(stateDir, 'sent-ledger.jsonl'), [
+        { time: new Date(Date.now() - 25 * 3600_000).toISOString(), alias: 'people@acme.example', recipientDomain: 'x', transport: 'smtp', status: 'sent', mailbox: 'acme-hr' },
+        { time: new Date().toISOString(), alias: 'people@acme.example', recipientDomain: 'x', transport: 'smtp', status: 'failed', mailbox: 'acme-hr' },
+        { time: new Date().toISOString(), alias: 'people@acme.example', recipientDomain: 'x', transport: 'smtp', status: 'sent' },
+      ].map(e => JSON.stringify(e) + '\n').join(''));
+      request({ from: 'people@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, PEOPLE);
+      await scanInbox(config);
+      assert.match(lastConfirmation().subject, /^\[EMAIL-SENT\]/);
+      request({ from: 'people@acme.example', to: OUTSIDE, subject: SUBJECT, body: BODY }, PEOPLE);
+      await scanInbox(config);
+      assert.strictEqual(received.length, 1);
+      assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/);
+      assert.match(lastConfirmation().message, /daily send limit reached: mailbox acme-hr sent 2 of its 2 mails in the last 24 hours/);
+      // Another mailbox is not held by acme-hr's cap
+      request(sales());
+      await scanInbox(config);
+      assert.strictEqual(received.length, 2);
+      assertCleanLogs();
+    } finally {
+      hr.limits.maxSendsPerDay = null;
+    }
   });
 });

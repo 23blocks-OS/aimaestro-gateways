@@ -183,7 +183,11 @@ export function shownDomain(raw: string): string {
   return /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(s) ? s : '(unreadable)';
 }
 
-export interface LedgerEntry { time: string; alias: string; recipientDomain: string; transport: string; status: string }
+export interface LedgerEntry {
+  time: string; alias: string; recipientDomain: string; transport: string; status: string;
+  /** SMTP sends since 0.2.18: the mailbox, To + Cc + Bcc, and the copy in Sent (G12, G14) */
+  mailbox?: string; recipients?: number; sentCopy?: string;
+}
 
 export function ledgerFile(stateDir: string): string {
   return path.join(path.resolve(stateDir), 'sent-ledger.jsonl');
@@ -236,7 +240,7 @@ export function pruneLedger(stateDir: string, nowMs: number): { kept: number; dr
 }
 
 /** Sum the hourly buckets that overlap (fromMs, toMs] */
-function sumCounters(counters: Record<string, Record<string, number>>, fromMs: number, toMs: number): Record<string, number> {
+export function sumCounters(counters: Record<string, Record<string, number>>, fromMs: number, toMs: number): Record<string, number> {
   const out: Record<string, number> = {};
   for (const [hour, c] of Object.entries(counters)) {
     const start = Date.parse(`${hour}:00:00Z`);
