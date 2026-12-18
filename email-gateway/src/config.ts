@@ -15,6 +15,7 @@ import dotenv from 'dotenv';
 import { parse as parseYaml } from 'yaml';
 import { bootstrapAMP } from './amp-bootstrap.js';
 import { hasSigningKey } from './amp-sign.js';
+import { parseAttachmentOrigins } from './amp-attachments.js';
 import { smtpMode } from './smtp.js';
 import { parseSpamDropScore } from './inbound-guard.js';
 import type { GatewayConfig } from './types.js';
@@ -223,6 +224,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
       tenant: ampTenant,
       inboxDir: ampInboxDir,
       signingKeyFile: process.env.AMP_SIGNING_KEY_FILE || undefined,
+      attachmentOrigins: parseAttachmentOrigins(process.env.AMP_ATTACHMENT_ORIGINS),
     },
     mandrill: {
       apiKey: mandrill.api_key || '',

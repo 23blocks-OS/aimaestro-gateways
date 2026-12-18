@@ -3,6 +3,8 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { deliverInbound, ROUTE_MAX_BYTES } from '../deliver.js';
+import { ampFilename } from '../amp-attachments.js';
+import { createHash } from 'node:crypto';
 import { fromMandrill, type InboundEmail } from '../inbound-email.js';
 import { getEvents } from '../api/activity-log.js';
 import type { RouteResult } from '../router.js';
@@ -79,6 +81,9 @@ describe('Mandrill path through the shared InboundEmail', () => {
     plusNew.payload.context.channel.transport = 'mandrill';
     plusNew.payload.context.email.alias = 'sales@acme.example';
     plusNew.payload.context.email.deliveryId = deliveryId;
+    // G10: this fake AI Maestro has no attachment API, so the file stays a local path, and the message says so
+    plusNew.payload.context.email.attachments[0].via = 'local';
+    plusNew.payload.message += "\n[1 attachment(s) saved only on the email gateway's host: an agent on another host cannot open them]";
     assert.deepStrictEqual(body, plusNew);
     // External content is wrapped; the attachment is on disk under inbox/
     assert.match(body.payload.context.email.textBody, /^<external-content source="email"/);
@@ -605,5 +610,94 @@ describe('saved attachments: modes, names, folders (spec 3.12)', () => {
     ], false, new Date('2026-12-14T15:00:00Z'));
     const names = saved.map((a) => path.basename(a.path).toLowerCase());
     assert.strictEqual(new Set(names).size, 2, names.join(' '));
+  });
+});
+
+describe('attachments carried with the message as AMP attachments (G10)', () => {
+  let refuse: number | null = null;
+  let amp: Awaited<ReturnType<typeof fakeMaestro>>;
+  before(async () => { amp = await fakeMaestro({ attachments: { refuse: () => refuse } }); });
+  after(async () => { await amp.close(); });
+  const ampDeps = () => ({ config: testConfig({}, { amp: { ...testConfig({}).amp, maestroUrl: amp.url } }), securityConfig: security, now: () => NOW });
+  const lastAmp = () => amp.routes[amp.routes.length - 1].body;
+  const PDF = Buffer.from('%PDF-1.4 quote');
+
+  it('uploads each saved file to the own AI Maestro (never to the mesh URL it answers), lists it in payload.attachments, keeps the path', async () => {
+    refuse = null;
+    await deliverInbound(imapMail({ textBody: 'plain', attachments: [{ name: 'Quote 2026 (final).pdf', type: 'application/pdf', size: PDF.length, content: PDF }] }), target, ampDeps());
+    const p = lastAmp().payload;
+    assert.strictEqual(p.attachments.length, 1);
+    const a = p.attachments[0];
+    assert.match(a.id, /^att_\d+_[0-9a-f]+$/);
+    assert.strictEqual(a.filename, 'Quote_2026_final_.pdf');
+    assert.deepStrictEqual([a.content_type, a.size, a.scan_status], ['application/pdf', PDF.length, 'basic_clean']);
+    assert.strictEqual(a.digest, `sha256:${createHash('sha256').update(PDF).digest('hex')}`);
+    assert.match(a.url, /\/api\/v1\/attachments\/att_[^/]+\/content\?token=dl-/);
+    assert.deepStrictEqual(amp.attachments.get(a.id)!.bytes, PDF);
+    // The PUT went to the configured AI Maestro (this fake), though the upload URL named 192.0.2.7
+    assert.ok(amp.attachmentCalls.includes(`PUT /api/v1/attachments/${a.id}/content`));
+    const e = p.context.email.attachments[0];
+    assert.deepStrictEqual([e.via, e.ampId], ['amp', a.id]);
+    assert.strictEqual(fs.readFileSync(e.path).toString(), PDF.toString());
+    assert.match(p.message, /\[1 attachment\(s\) carried with this message as AMP attachments\]/);
+    assert.doesNotMatch(p.message, /only on the email gateway's host/);
+  });
+
+  it('a file in quarantine (by type, or the whole mail) is never uploaded', async () => {
+    refuse = null;
+    const before = amp.attachmentCalls.length;
+    await deliverInbound(imapMail({ textBody: 'plain', attachments: [{ name: 'tool.exe', type: 'application/octet-stream', size: 2, content: Buffer.from('MZ') }] }), target, ampDeps());
+    assert.strictEqual(lastAmp().payload.attachments, undefined);
+    assert.strictEqual(lastAmp().payload.context.email.attachments[0].via, 'local');
+    await deliverInbound(imapMail({ textBody: 'plain', spamFolder: true, attachments: [{ name: 'a.pdf', type: 'application/pdf', size: PDF.length, content: PDF }] }), target, ampDeps());
+    assert.strictEqual(lastAmp().payload.attachments, undefined);
+    assert.match(lastAmp().payload.context.email.attachments[0].path, /\/quarantine\//);
+    assert.strictEqual(amp.attachmentCalls.length, before);
+  });
+
+  it('an upload that fails leaves the file a local path, says so, and the mail is still delivered', async () => {
+    refuse = 500;
+    const { out } = await captureConsole(() => deliverInbound(imapMail({ textBody: 'plain', attachments: [
+      { name: 'CANARY-NAME-1.pdf', type: 'application/pdf', size: PDF.length, content: PDF },
+      { name: 'b.pdf', type: 'application/pdf', size: PDF.length, content: PDF },
+    ] }), target, ampDeps()));
+    const p = lastAmp().payload;
+    assert.strictEqual(p.attachments, undefined);
+    assert.deepStrictEqual(p.context.email.attachments.map((a: any) => a.via), ['local', 'local']);
+    assert.match(p.message, /\[2 attachment\(s\) saved only on the email gateway's host/);
+    assert.match(out, /AMP attachment upload failed, kept as a local path/);
+    assert.doesNotMatch(out, /CANARY-NAME/);
+  });
+
+  it('no attachment API (404): one try per mail, the rest stay local', async () => {
+    refuse = 404;
+    const before = amp.attachmentCalls.length;
+    await captureConsole(() => deliverInbound(imapMail({ textBody: 'plain', attachments: [
+      { name: 'a.pdf', type: 'application/pdf', size: PDF.length, content: PDF },
+      { name: 'b.pdf', type: 'application/pdf', size: PDF.length, content: PDF },
+    ] }), target, ampDeps()));
+    assert.strictEqual(amp.attachmentCalls.length - before, 1);
+    refuse = null;
+  });
+
+  it('at most 10 files are carried (the AMP limit); the rest stay local', async () => {
+    refuse = null;
+    const many = Array.from({ length: 12 }, (_, i) => ({ name: `f${i}.txt`, type: 'text/plain', size: 1, content: Buffer.from('x') }));
+    await deliverInbound(imapMail({ textBody: 'plain', attachments: many }), target, ampDeps());
+    const p = lastAmp().payload;
+    assert.strictEqual(p.attachments.length, 10);
+    assert.strictEqual(p.context.email.attachments.filter((a: any) => a.via === 'local').length, 2);
+  });
+});
+
+describe('ampFilename', () => {
+  it('only [a-zA-Z0-9._-], no leading dot, no path, no reserved name', () => {
+    assert.strictEqual(ampFilename('../../etc/passwd x.txt'), 'etc_passwd_x.txt');
+    assert.strictEqual(ampFilename('.hidden'), 'hidden');
+    assert.strictEqual(ampFilename('CON.txt'), 'file-CON.txt');
+    assert.strictEqual(ampFilename('résumé.pdf'), 'resume.pdf');
+    assert.strictEqual(ampFilename('...'), 'attachment');
+    assert.ok(ampFilename(`${'a'.repeat(300)}.pdf`).length <= 200);
+    assert.ok(ampFilename(`${'a'.repeat(300)}.pdf`).endsWith('.pdf'));
   });
 });

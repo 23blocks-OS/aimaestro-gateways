@@ -3,6 +3,33 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-17 (email-gateway: send mode per address and attachments carried by AMP, F170 G5 G10)
+
+### email-gateway 0.2.20
+
+- Send mode per address (G5): `imap.outbound.send_as.<alias>.mode: off | shadow | live`, independent of
+  `live_aliases`. An entry without `mode` behaves exactly as before. With `mode`, `MAIL_SMTP_MODE` is the ceiling
+  (`off` refuses all, `shadow` makes every alias with a mode shadow); `off` refuses; `shadow` makes every check of a
+  live send, sends nothing and answers the agent `[EMAIL-SHADOW]`; `live` sends without a `live_aliases` entry (send
+  without receive). Shadow sends are ledger lines with `status: shadow`, counted per alias in `/api/stats`
+  `mailboxes.<name>.shadowSends`; the daily cap, the sent report and the digest never count them. A gateway-wide
+  `MAIL_SMTP_MODE=shadow` over an entry without `mode` still answers `[EMAIL-FAILED]` "gateway in shadow mode", and
+  is now counted the same way.
+- Attachments carried with the message (G10), inbound: each attachment saved under `inbox/` is uploaded to the
+  gateway's own AI Maestro through the AMP attachment flow and listed in `payload.attachments`, so agents on other
+  hosts and remote agents get the file. The path stays for same-host agents; `context.email.attachments[].via` says
+  `amp` (with `ampId`) or `local`, and the message says how many of each. Quarantined files, files past AI Maestro's
+  limits (10 per mail, 25 MB each, 100 MB in all) and files whose upload fails stay local; a failed upload never fails
+  the delivery. The `PUT` always goes to `AIMAESTRO_URL`, never to the host AI Maestro's upload URL names.
+- Attachments carried with the message (G10), outbound: an `emailReply` may carry AMP attachments in
+  `payload.attachments`. Declared sizes and count are checked with the inline attachments before any fetch; each is
+  fetched by reference last, after every other check: only AI Maestro's attachment content
+  path with its token, from an origin in the new `AMP_ATTACHMENT_ORIGINS` or else from the gateway's own AI Maestro,
+  no redirect, read up to the declared size, sent only when size and SHA-256 match. `afp://` references and a scan
+  status other than `clean`/`basic_clean` are refused. The 20-attachment and 20 MB caps cover inline and fetched
+  attachments together.
+- `/health` lists `features` (the names AI Maestro gates on), now with `send-mode` and `attachments-amp`.
+
 ## 2026-12-17 (email-gateway: the foundation for AI Maestro's Settings → Email page, F170 G0 G2 G3 G4 G8)
 
 ### email-gateway 0.2.19

@@ -12,6 +12,7 @@ import { logEvent } from './api/activity-log.js';
 import { safeSegment } from './safe-path.js';
 import { errLine, clip } from './log-hygiene.js';
 import { fetchRoute, signRoute } from './amp-sign.js';
+import { AMP_MAX_ATTACHMENTS, AMP_MAX_ATTACHMENT_BYTES, AMP_MAX_TOTAL_BYTES, uploadAttachment, type AmpAttachment } from './amp-attachments.js';
 import { domainOf, plainMessageId, referenceIds, trimReferences, type InboundAttachment, type InboundEmail } from './inbound-email.js';
 import type { RouteResult } from './router.js';
 import type { AMPRouteRequest, AMPRouteResponse, GatewayConfig } from './types.js';
@@ -23,6 +24,8 @@ export interface SavedAttachment {
   path: string;
   /** Why this file went to quarantine/ when the rest of the mail did not (its type, spec 3.12) */
   quarantined?: string;
+  /** G10: the AMP attachment id when the file is carried with the message */
+  amp?: string;
 }
 
 /**
@@ -122,7 +125,7 @@ export function buildRouteRequest(
   target: RouteResult,
   sanitized: ReturnType<typeof sanitizeEmail>,
   savedAttachments: SavedAttachment[],
-  ctx: { bridgeAgent: string; deliveryId: string; now: Date; cutToFit?: boolean },
+  ctx: { bridgeAgent: string; deliveryId: string; now: Date; cutToFit?: boolean; ampAttachments?: AmpAttachment[] },
 ): AMPRouteRequest {
   const hasSecurityFlags = sanitized.flags.length > 0;
   const kept = email.attachments.filter((a) => !a.dropped);
@@ -140,8 +143,13 @@ export function buildRouteRequest(
   if (dropped.length > 0) message += `\n[${dropped.length} attachment(s) not saved: over the size or count limit]`;
   const quarantined = savedAttachments.filter((a) => a.quarantined).length;
   if (quarantined > 0) message += `\n[${quarantined} attachment(s) put in quarantine by their type]`;
+  const carried = savedAttachments.filter((a) => a.amp).length;
+  if (carried > 0) message += `\n[${carried} attachment(s) carried with this message as AMP attachments]`;
+  if (savedAttachments.length > carried) {
+    message += `\n[${savedAttachments.length - carried} attachment(s) saved only on the email gateway's host: an agent on another host cannot open them]`;
+  }
 
-  return {
+  const req: AMPRouteRequest = {
     to: target.agentAddress,
     // An outside sender's display name is never in the one-line subject an inbox list shows: only its address
     subject: `[EMAIL]${external ? '[external]' : ''} From: ${(!external && fromName) || fromAddress} - ${neutralize(cleanHeaderText(email.subject))}`,
@@ -180,6 +188,9 @@ export function buildRouteRequest(
             size: a.size,
             path: a.path,
             quarantined: a.quarantined,
+            // G10: amp = in payload.attachments (any host); local = the path above only (the gateway's host)
+            via: a.amp ? 'amp' : 'local',
+            ampId: a.amp,
           })) : undefined,
           attachmentsNotSaved: dropped.length > 0
             ? dropped.map((a) => ({ name: neutralize(cleanHeaderText(a.name)), size: a.size, reason: a.dropped }))
@@ -208,6 +219,37 @@ export function buildRouteRequest(
       },
     },
   };
+  if (ctx.ampAttachments?.length) req.payload.attachments = ctx.ampAttachments;
+  return req;
+}
+
+/**
+ * G10: upload the saved files AI Maestro may carry (not quarantined, within the AMP limits) and mark each with its
+ * AMP id. A file that is not uploaded stays a local path only; the delivery never fails for it.
+ */
+async function carryAttachments(config: GatewayConfig, saved: SavedAttachment[], fetchImpl?: typeof fetch): Promise<AmpAttachment[]> {
+  const out: AmpAttachment[] = [];
+  let total = 0;
+  let unavailable = false;
+  for (const s of saved) {
+    // Quarantined files are for a person to look at: they never leave the gateway's host
+    if (s.quarantined || unavailable || out.length >= AMP_MAX_ATTACHMENTS) continue;
+    if (s.size > AMP_MAX_ATTACHMENT_BYTES || total + s.size > AMP_MAX_TOTAL_BYTES) continue;
+    try {
+      const a = await uploadAttachment(config, s, fetchImpl);
+      out.push(a);
+      total += a.size;
+      s.amp = a.id;
+    } catch (err) {
+      // The file name is the sender's text: never logged
+      console.warn(`  AMP attachment upload failed, kept as a local path: ${errLine(err)}`);
+      // No attachment API, the key refused, or AI Maestro not answering: the rest of this mail would fail the same way
+      const e = err as Error;
+      if (/answered (401|403|404)\b/.test(e.message) || e.name === 'TimeoutError' || e.name === 'AbortError' || e.name === 'TypeError') unavailable = true;
+    }
+  }
+  if (saved.length > 0) console.log(`  attachments: ${out.length} carried by AMP, ${saved.length - out.length} local path only`);
+  return out;
 }
 
 /**
@@ -249,6 +291,7 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
   }
 
   const savedAttachments: SavedAttachment[] = [];
+  let mailQuarantined = false;
   const kept = email.attachments.filter((a) => !a.dropped);
   if (kept.length > 0) {
     // The sender writes the Message-ID: a long one is cut and keeps a hash, so it never fails the path. Each delivery
@@ -259,6 +302,7 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
     const msgId = `${idPart}-${deliveryId.slice(0, 8)}`;
     // The whole mail: a flagged injection scan or the spam folder; else each file by its type (magic bytes)
     const mailQuarantine = hasSecurityFlags ? 'injection patterns in the text' : email.spamFolder ? 'from the spam folder' : null;
+    mailQuarantined = mailQuarantine !== null;
     try {
       const checked = await Promise.all(kept.map(async (a) => {
         const v = await inspectAttachment(a);
@@ -278,8 +322,11 @@ export async function deliverInbound(email: InboundEmail, target: RouteResult, d
     }
   }
 
+  // G10: a whole mail in quarantine keeps every file on this host
+  const ampAttachments = mailQuarantined ? [] : await carryAttachments(config, savedAttachments, deps.fetchImpl);
+
   // AI Maestro refuses a request over 1 MiB: cut the longer body (never the wrapping) until it fits, with a marker
-  const ctx = { bridgeAgent: config.amp.agentAddress, deliveryId, now, cutToFit: false };
+  const ctx = { bridgeAgent: config.amp.agentAddress, deliveryId, now, cutToFit: false, ampAttachments };
   const encode = (s: ReturnType<typeof sanitizeEmail>) => JSON.stringify(signRoute(buildRouteRequest(email, target, s, savedAttachments, ctx), config.amp));
   let body = encode(sanitized);
   let fitted = email;

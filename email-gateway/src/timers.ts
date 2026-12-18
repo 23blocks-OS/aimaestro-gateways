@@ -193,8 +193,11 @@ export function ledgerFile(stateDir: string): string {
   return path.join(path.resolve(stateDir), 'sent-ledger.jsonl');
 }
 
-/** The sent ledger's entries since `fromMs` (unreadable lines are skipped). */
-export function readLedger(stateDir: string, fromMs: number): LedgerEntry[] {
+/**
+ * The sent ledger's entries since `fromMs` (unreadable lines are skipped). Shadow lines (G5: checked, never sent) only
+ * with `withShadow`: no report, digest or daily cap counts them as sends.
+ */
+export function readLedger(stateDir: string, fromMs: number, withShadow = false): LedgerEntry[] {
   let text: string;
   try {
     text = fs.readFileSync(ledgerFile(stateDir), 'utf8');
@@ -206,7 +209,7 @@ export function readLedger(stateDir: string, fromMs: number): LedgerEntry[] {
     if (!line.trim()) continue;
     try {
       const e = JSON.parse(line);
-      if (isObj(e) && typeof e.time === 'string' && Date.parse(e.time) >= fromMs) out.push(e as LedgerEntry);
+      if (isObj(e) && typeof e.time === 'string' && Date.parse(e.time) >= fromMs && (withShadow || e.status !== 'shadow')) out.push(e as LedgerEntry);
     } catch { /* a torn line */ }
   }
   return out;

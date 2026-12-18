@@ -105,7 +105,15 @@ export interface SendAsEntry {
   fromName: string | null;
   /** G13: added under the body of every mail from this alias */
   signature: string | null;
+  /**
+   * G5: this address's own send mode, independent of live_aliases. null (not set): today's rule, MAIL_SMTP_MODE
+   * decides and the alias must be live in live_aliases. off: refused. shadow: checked, logged and counted, never sent.
+   * live: sent (MAIL_SMTP_MODE still stops it when off, and makes it shadow when shadow), live_aliases not needed.
+   */
+  mode: SendMode | null;
 }
+
+export type SendMode = 'off' | 'shadow' | 'live';
 
 export interface ImapConfig {
   timezone: string;
@@ -507,7 +515,8 @@ function parseSendAs(raw: unknown, out: ImapConfig): void {
     try {
       if (!ADDRESS.test(alias)) throw new ConfigError(`${where}: not an email address`);
       if (!isObj(e)) throw new ConfigError(`${where}: must be { mailbox, agents }`);
-      knownKeys(e, ['mailbox', 'agents', 'from_name', 'signature'], where);
+      knownKeys(e, ['mailbox', 'agents', 'from_name', 'signature', 'mode'], where);
+      if (e.mode !== undefined && e.mode !== 'off' && e.mode !== 'shadow' && e.mode !== 'live') throw new ConfigError(`${where}.mode must be off, shadow or live`);
       const mb = out.mailboxes.find((m) => m.name === e.mailbox);
       if (!mb) throw new ConfigError(`${where}.mailbox: "${String(e.mailbox)}" is not a valid mailbox`);
       if (!mb.smtp) throw new ConfigError(`${where}.mailbox: ${mb.name} has no smtp`);
@@ -517,6 +526,7 @@ function parseSendAs(raw: unknown, out: ImapConfig): void {
         mailbox: mb.name, agents: agents.map((a) => a.toLowerCase()),
         fromName: optionalText(e.from_name, `${where}.from_name`, 100, false),
         signature: optionalText(e.signature, `${where}.signature`, 500, true),
+        mode: (e.mode as SendMode | undefined) ?? null,
       };
     } catch (err) {
       if (!(err instanceof ConfigError)) throw err;

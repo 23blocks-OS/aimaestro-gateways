@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, reloadRouting } from '../config.js';
+import { parseAttachmentOrigins } from '../amp-attachments.js';
 import { tmpDir, captureConsole } from './helpers.js';
 
 const ROUTING = `defaults:
@@ -375,5 +376,15 @@ describe('loadConfig: credentials from an inherited descriptor (G2, CREDENTIALS_
     const got = JSON.parse(out.trim().split('\n').at(-1)!);
     assert.deepStrictEqual(got, { mailboxes: ['acme-desk'], passwordFromPipe: true, ampKeyFromPipe: true, adminTokenFromPipe: true, fdOpen: false });
     for (const s of ['pw-from-fd', 'amp-from-fd', 'admin-from-fd']) assert.ok(!out.split('\n').slice(0, -2).join('\n').includes(s), `${s} never logged`);
+  });
+});
+
+describe('AMP_ATTACHMENT_ORIGINS (G10)', () => {
+  it('a comma list of http(s) origins; anything else stops the start', () => {
+    assert.deepStrictEqual(parseAttachmentOrigins(' http://192.0.2.7:23000/ , https://peer.acme.example '), ['http://192.0.2.7:23000', 'https://peer.acme.example']);
+    assert.deepStrictEqual(parseAttachmentOrigins(undefined), []);
+    assert.throws(() => parseAttachmentOrigins('file:///etc'), /not http or https/);
+    assert.throws(() => parseAttachmentOrigins('peer'), /not a URL/);
+    assert.throws(() => parseAttachmentOrigins('http://u:p@peer.acme.example'), /user or password/);
   });
 });

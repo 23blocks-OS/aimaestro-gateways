@@ -103,8 +103,29 @@ security, attachment storage, signed `POST /api/v1/route`). Spec: `docs/IMAP-SMT
      `routing.yaml`). A tenant default does not give send rights.
 5. Sends by SMTP when `from` is a send-as alias and `MAIL_SMTP_MODE=live`; otherwise via Mandrill `messages/send`
    (text, HTML, and attachments), and only while Mandrill is configured
-6. Answers `[EMAIL-SENT]` or `[EMAIL-FAILED]` to the requesting agent. Every refusal, a Mandrill error and a send
-   that throws get `[EMAIL-FAILED]` with the reason; a request is never dropped silently
+6. Answers `[EMAIL-SENT]`, `[EMAIL-SHADOW]` (a send-as address in shadow send mode: checked, not sent) or
+   `[EMAIL-FAILED]` to the requesting agent. Every refusal, a Mandrill error and a send that throws get
+   `[EMAIL-FAILED]` with the reason; a request is never dropped silently
+
+**AMP attachments on a send (G10).** Besides inline `attachments` (base64), a request may carry AMP attachments in
+its `payload.attachments` (the provider form: `id`, `filename`, `content_type`, `size`, `digest`, `url`,
+`scan_status`), as `amp-send.sh --attach` writes them. The agent then needs no path on the gateway's host. The
+declared sizes and count are checked with the inline attachments before anything is fetched; the gateway fetches
+each one last, after every other check passed (send-as, send mode, live alias, credential, daily cap), and sends it
+as a mail attachment:
+
+- Only AI Maestro's attachment download URL is taken: `http(s)://<host>/api/v1/attachments/<id>/content?token=...`,
+  with the attachment's own id, `token` as the only query key, no user or password. Anything else (another path, an
+  `afp://` reference, a `scan_status` other than `clean` or `basic_clean`, a digest that is not `sha256:<hex>`) is
+  refused before anything is fetched.
+- A URL whose origin is in `AMP_ATTACHMENT_ORIGINS` is fetched there. Any other is fetched from the gateway's own AI
+  Maestro (`AIMAESTRO_URL`), with the path and token only: an agent cannot make the gateway call a host nobody listed.
+  An attachment uploaded on another host whose origin is not listed fails with that host named in the reason.
+- No redirect is followed. The body is read up to the declared size (a longer one stops the read), then its size and
+  SHA-256 must match the declared ones.
+- The count and size caps (20 attachments, 20 MB each and in all, counted at base64 size) cover the inline and the
+  AMP attachments together, on the declared sizes before any fetch and again on what was fetched. A file name with a
+  control, format or line-separator character (such as U+202E) is refused. An expired download link (410) says so. A refusal answers `[EMAIL-FAILED]` with the reason; nothing is sent.
 
 ### SMTP send-as
 
@@ -137,8 +158,22 @@ mailboxes:
 - Checked by `mail-config.ts` at start and on reload: a `send_as` entry whose mailbox is unknown or invalid, has no
   `smtp`, or has no agents is left out with one `[CONFIG]` line (that alias cannot send by SMTP); a bad `smtp` or
   `live_aliases` entry stops its mailbox. The app password is read once at start, with the other mailbox credentials.
-- In `live` mode an alias sends only while it is in its mailbox's `live_aliases` without `until_uid`; otherwise the
-  agent gets `[EMAIL-FAILED]` "alias not live on the gateway".
+- **Send mode per address** (G5, optional): `mode: off | shadow | live` on a `send_as` entry, independent of
+  `live_aliases` (receiving). `MAIL_SMTP_MODE` stays the ceiling for every address:
+
+  | `MAIL_SMTP_MODE` | entry without `mode` (as before 0.2.20) | `mode: off` | `mode: shadow` | `mode: live` |
+  |---|---|---|---|---|
+  | `off` | refused | refused | refused | refused |
+  | `shadow` | not sent, `[EMAIL-FAILED]` "gateway in shadow mode" | refused | `[EMAIL-SHADOW]` | `[EMAIL-SHADOW]` |
+  | `live` | sent only while the alias is in `live_aliases` without `until_uid`, else `[EMAIL-FAILED]` "alias not live on the gateway" | refused | `[EMAIL-SHADOW]` | sent; `live_aliases` not needed |
+
+  `[EMAIL-SHADOW]` comes only after every check a live send makes (send-as, allowed recipients, AMP attachments
+  fetched and checked, the mailbox's credential, the daily cap): it says the mail would have gone, to whom and through
+  which mailbox, and that nothing was delivered. A shadow send is logged (`result=would-send`, no subject, body or
+  outside address), written to the sent ledger with `status: shadow`, and counted per alias in `/api/stats`
+  `mailboxes.<name>.shadowSends` (last 24 hours). The daily cap, the sent report, the postmaster digest and
+  `last24h.mailsSent` never count shadow lines, and a shadow send is no answer for the urgent watchdog. A `mode`
+  other than `off`, `shadow` or `live` leaves the entry out (that alias cannot send by SMTP).
 - An agent in `agents` is an AMP agent name, compared as the full AMP address `name@<tenant>.aimaestro.local` with
   the request's envelope `from`.
 - A `from` on the domain of any configured alias that is not in `send_as` is refused ("not a send-as alias"), so
@@ -439,7 +474,17 @@ Attachments are saved to the file server, isolated per agent:
   name ends in such an extension, or whose content does not match its declared type or extension. Such a file is
   listed in the message with `quarantined: <reason>` (`src/attachment-type.ts`)
 - **`_metadata.json`**: Saved alongside files with agent, timestamp, and file info
-- File paths (not content) are forwarded in the AI Maestro message
+- File paths are forwarded in the AI Maestro message (`context.email.attachments[].path`), for agents on the gateway's host
+- **Carried as AMP attachments** (G10): each file saved under `inbox/` is also uploaded to the gateway's own AI
+  Maestro through the AMP attachment flow (`POST /api/v1/attachments/upload`, `PUT` the bytes, `confirm`, status) and
+  listed in the message's `payload.attachments`, so an agent on another host, or a remote agent, downloads it by its
+  URL. The file name is made `[a-zA-Z0-9._-]` (AI Maestro's rule); the type is the one read from the bytes. The `PUT`
+  always goes to `AIMAESTRO_URL` with the upload URL's path and token, never to the host the upload URL names. Each
+  entry of `context.email.attachments` says `via: "amp"` (with `ampId`) or `via: "local"` (the path only), and the
+  message says how many of each. Never uploaded: a file in `quarantine/` (by its type, or the whole mail flagged or
+  from the spam folder), past 10 files or 100 MB per mail, or over 25 MB (AI Maestro's limits). An upload that fails
+  (an AI Maestro without the attachment API answers 404) leaves the file a local path and the mail is still
+  delivered; after a 401, 403, 404, a timeout or a network error the rest of that mail is not tried.
 
 ## Email Routing
 
@@ -598,7 +643,8 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `ROUTING_FILE` | `./routing.yaml` | Local routing fallback |
 | `OUTBOUND_POLL_INTERVAL_MS` | `30000` | How often to check for outbound requests |
 | `OUTBOUND_SOURCE` | `files` | `files` (local AMP inbox) or `amp-pending` (AI Maestro's pending queue); anything else turns outbound off with an error |
-| `MAIL_SMTP_MODE` | `off` | `off`, `shadow` or `live`: SMTP send-as for aliases under `imap.outbound.send_as` |
+| `MAIL_SMTP_MODE` | `off` | `off`, `shadow` or `live`: SMTP send-as for aliases under `imap.outbound.send_as`; the ceiling over each alias's `mode` |
+| `AMP_ATTACHMENT_ORIGINS` | (empty) | Comma list of `http(s)://host:port` origins of other AI Maestro hosts an agent's AMP attachment may be fetched from (G10). Unlisted URLs are fetched from `AIMAESTRO_URL` only. A bad entry stops the start |
 | `STATE_DIR` | `./data` | Gateway state: IMAP cursors (`imap-state.json`, `tmp/`, `shadow/`), SMTP retry queue (`outbound-retry/`) and the sent ledger (`sent-ledger.jsonl`) |
 | `MAIL_IMAP_MODE` | `off` | `off`, `shadow` or `live`: IMAP inbound from `imap.mailboxes` |
 | `MAIL_ALLOW_FIRST_RUN` | `false` | `true` for one start: a live mailbox with no state may take a first run |

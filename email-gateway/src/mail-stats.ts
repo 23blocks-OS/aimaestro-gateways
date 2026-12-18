@@ -43,6 +43,8 @@ export interface MailboxStats {
   trial: Record<string, number>;
   /** Spoofed mail set aside, last 24 hours */
   quarantined: Record<string, number>;
+  /** G5: sends checked and not sent (shadow send mode) per alias, last 24 hours */
+  shadowSends: Record<string, number>;
   /** Mail counted in the spam folder (spam.mode count), last 24 hours */
   spamFolder: Record<string, number>;
   /** Each live_aliases entry: taken, refused (its from_uid was already passed), or waiting for its group's next check */
@@ -53,7 +55,9 @@ export interface MailboxStats {
 
 export function mailStats(config: GatewayConfig, imap: ImapStatus | null, nowMs: number): Record<string, MailboxStats> {
   const from = nowMs - DAY_MS;
-  const ledger = readLedger(config.stateDir, from);
+  const all = readLedger(config.stateDir, from, true);
+  const ledger = all.filter((e) => e.status !== 'shadow');
+  const shadow = all.filter((e) => e.status === 'shadow');
   const out: Record<string, MailboxStats> = {};
   for (const cfg of config.routing.imap?.mailboxes ?? []) {
     const st = imap?.mailboxes.find((m) => m.cfg.name === cfg.name)?.st ?? null;
@@ -65,6 +69,8 @@ export function mailStats(config: GatewayConfig, imap: ImapStatus | null, nowMs:
       maxSendsPerDay: cfg.limits.maxSendsPerDay,
       trial: perAlias(c, 'not-live'),
       quarantined: perAlias(c, 'spoofed'),
+      shadowSends: shadow.filter((e) => ledgerMailbox(config, e) === cfg.name)
+        .reduce<Record<string, number>>((o, e) => ({ ...o, [e.alias]: (o[e.alias] ?? 0) + 1 }), {}),
       spamFolder: perAlias(c, 'spam'),
       liveAliases: cfg.liveAliases.map((l) => {
         // The entry is keyed by the folder's UIDVALIDITY (imap-engine liveKey): the one its cursor reads now

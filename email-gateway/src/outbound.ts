@@ -25,7 +25,8 @@
  *       bcc: "bcc@example.com" (optional),
  *       attachments: [{ type: "...", name: "...", content: "base64..." }] (optional)
  *     }
- *   }
+ *   },
+ *   attachments: [ AMP attachment objects ] (optional, G10: fetched by reference, see amp-attachments.ts)
  * }
  */
 
@@ -42,6 +43,7 @@ import {
   buildMail, newMessageId, sendViaSmtp, smtpCredential, smtpMode, type SmtpCredential, type SmtpSendError,
 } from './smtp.js';
 import { ensureSentCopy, rawMessage, SentCopyMailbox, type SentCopy } from './sent-copy.js';
+import { checkAmpAttachments, fetchAmpAttachments } from './amp-attachments.js';
 import { DAY_MS, sentThrough } from './mail-stats.js';
 import { readLedger } from './timers.js';
 import type { MailboxConfig, SendAsEntry } from './mail-config.js';
@@ -347,7 +349,7 @@ function notifySent(agent: string, inReplyTo: string | undefined): void {
 
 /** One line per send, either transport (spec 3.8). No subject, no body, recipient domain only. */
 function appendLedger(config: GatewayConfig, entry: {
-  alias: string; recipientDomain: string; transport: 'smtp' | 'mandrill'; status: 'sent' | 'partial' | 'failed'; ampMessageId?: string;
+  alias: string; recipientDomain: string; transport: 'smtp' | 'mandrill'; status: 'sent' | 'partial' | 'failed' | 'shadow'; ampMessageId?: string;
   mailbox?: string; recipients?: number;
 }): void {
   try {
@@ -421,8 +423,42 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   const mode = smtpMode();
   // A send-as alias is a company mailbox: it goes out by its own SMTP or not at all, never through Mandrill (spec 3.7)
   if (sendAs && mode === 'off') return fail(`SMTP is off on this gateway, so ${alias} cannot send; it is never sent through Mandrill`);
+  // G5: the address's own send mode; null keeps the rule from before it (live_aliases decides)
+  const addrMode = sendAs?.mode ?? null;
+  if (addrMode === 'off') {
+    console.warn(`[OUTBOUND] smtp alias=${alias} send mode off: refused`);
+    return fail(`sending is off for ${alias} (its send mode is off)`);
+  }
+
+  // G10: AMP attachments. Their declared sizes and count are checked with the inline ones now, before any fetch;
+  // they are fetched last, once every cheaper check passed (the agent may send as this address)
+  const ampList = msg.payload?.attachments;
+  const inlineBytes = Buffer.byteLength(reply.body) + Buffer.byteLength(reply.html || '')
+    + (reply.attachments ?? []).reduce((n, a) => n + Buffer.byteLength(a.content), 0);
+  const ampProblem = checkAmpAttachments(ampList, { count: reply.attachments?.length ?? 0, bytes: inlineBytes },
+    { maxCount: OUTBOUND_LIMITS.maxAttachments, maxBase64: OUTBOUND_LIMITS.maxAttachmentBytes, maxTotal: OUTBOUND_LIMITS.maxOutboundBytes });
+  if (ampProblem) {
+    console.warn(`[OUTBOUND] Refused request from ${sender}: ${ampProblem}`);
+    return fail(ampProblem);
+  }
+  const ampCount = ampList?.length ?? 0;
+  /** Fetch the AMP attachments into reply.attachments; the reason when that fails */
+  const loadAmp = async (): Promise<string | null> => {
+    if (ampCount === 0) return null;
+    try {
+      reply.attachments = [...(reply.attachments ?? []), ...await fetchAmpAttachments(config, ampList!)];
+    } catch (err) {
+      console.warn(`[OUTBOUND] AMP attachment refused for ${sender}: ${errLine(err)}`);
+      return errLine(err);
+    }
+    // The caps again over what was really fetched
+    return checkReply(reply);
+  };
+
   if (!sendAs) {
     if (!config.mandrill?.apiKey) return fail('Mandrill is not configured on this gateway');
+    const ampFailed = await loadAmp();
+    if (ampFailed) return fail(ampFailed);
     return sendMandrill(config, msg, reply, sender, alias, rcpt, fail);
   }
 
@@ -433,14 +469,14 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   }
   const server = mailbox.smtp;
   const messageId = attempt.messageId || newMessageId(alias, msg.envelope?.id);
-  const mail = { ...buildMail(withSender(reply, sendAs), messageId), date: new Date() };
   const cred = smtpCredential(config.mailboxCredentials, mailbox.credential);
 
-  if (mode === 'shadow') {
-    console.log(`[OUTBOUND] shadow smtp alias=${alias} mailbox=${sendAs.mailbox} rcpt=${rcpt} attachments=${mail.attachments.length} credential=${cred ? 'present' : 'missing'} result=not-sent`);
+  if (mode === 'shadow' && addrMode === null) {
+    appendLedger(config, { alias, recipientDomain: rcpt, transport: 'smtp', status: 'shadow', ampMessageId: msg.envelope?.id, mailbox: mailbox.name });
+    console.log(`[OUTBOUND] shadow smtp alias=${alias} mailbox=${sendAs.mailbox} rcpt=${rcpt} attachments=${(reply.attachments?.length ?? 0) + ampCount} credential=${cred ? 'present' : 'missing'} result=not-sent`);
     return fail('gateway in shadow mode');
   }
-  if (!mailbox.liveAliases.some(l => l.alias === alias && l.untilUid === null)) {
+  if (addrMode === null && !mailbox.liveAliases.some(l => l.alias === alias && l.untilUid === null)) {
     console.warn(`[OUTBOUND] AUDIT smtp alias=${alias} not in live_aliases: refused`);
     return fail('alias not live on the gateway');
   }
@@ -456,6 +492,20 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
       logEvent('security', `Send refused: daily send limit of mailbox ${mailbox.name} reached`, { from: alias, error: 'daily send limit' });
       return fail(`daily send limit reached: mailbox ${mailbox.name} sent ${sent} of its ${cap} mails in the last 24 hours (max_sends_per_day). Try again later`);
     }
+  }
+  const ampFailed = await loadAmp();
+  if (ampFailed) return fail(ampFailed);
+  const mail = { ...buildMail(withSender(reply, sendAs), messageId), date: new Date() };
+  // G5 shadow (the address's, or MAIL_SMTP_MODE=shadow over an address that has a mode): every check above passed
+  if (addrMode === 'shadow' || mode === 'shadow') {
+    appendLedger(config, { alias, recipientDomain: rcpt, transport: 'smtp', status: 'shadow', ampMessageId: msg.envelope?.id, mailbox: mailbox.name });
+    console.log(`[OUTBOUND] shadow smtp alias=${alias} mailbox=${mailbox.name} rcpt=${rcpt} attachments=${mail.attachments.length} result=would-send`);
+    logEvent('outbound', `Email not sent, shadow mode: ${alias} -> ${rcpt}`, { from: alias, to: rcpt, ampMessageId: msg.envelope?.id, deliveryStatus: 'shadow' });
+    await sendConfirmation(config, sender, `[EMAIL-SHADOW] ${subject}`,
+      `Not sent: ${alias} is in trial (shadow) mode, so nothing was delivered to anyone.\n`
+      + `Every check passed: with send mode live this mail would go to ${reply.to} through mailbox ${mailbox.name}`
+      + ` with ${mail.attachments.length} attachment(s)${ampCount ? ` (${ampCount} fetched by AMP reference)` : ''}.\nSubject: ${subject}`);
+    return {};
   }
 
   let rejected: string[];
@@ -484,6 +534,7 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   // Not retried: the accepted recipients already have it.
   await sendConfirmation(config, sender, `[EMAIL-SENT] ${subject}`,
     `Email sent to ${reply.to}\nSubject: ${subject}\nStatus: ${status}\nTransport: smtp\nMessage-ID: ${messageId}`
+    + (mail.attachments.length ? `\nAttachments: ${mail.attachments.length}${ampCount ? ` (${ampCount} fetched by AMP reference)` : ''}` : '')
     + (rejected.length ? `\nNot delivered to (refused by the server): ${rejected.join(', ')}` : ''));
   return {};
 }
