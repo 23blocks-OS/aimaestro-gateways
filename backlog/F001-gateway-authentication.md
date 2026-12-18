@@ -69,6 +69,9 @@ file, restart the VM" (mail spec 3.9).
 Proposed: Google Workspace mail over OAuth (XOAUTH2 for IMAP and SMTP) in place of the app password; a
 credential reload signal or endpoint (behind `ADMIN_TOKEN`) so a rotated secret is used without a restart.
 
+Email, done in 0.2.21 (F170 G1): XOAUTH2 for IMAP and SMTP with Google and Microsoft, the access token renewed by the
+gateway, a rotated refresh token handed back on `TOKEN_UPDATES_FD`. The credential reload is still open.
+
 ### 3. Gateway → AI Maestro
 
 Today: each gateway registers with AI Maestro and keeps an AMP API key in its `.env` (`amp-bootstrap.ts`), sent as

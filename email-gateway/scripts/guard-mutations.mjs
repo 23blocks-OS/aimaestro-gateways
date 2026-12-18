@@ -28,6 +28,7 @@ const DELIVER = '__tests__/deliver.test.ts';
 const HB = '__tests__/heartbeat.test.ts';
 const HEALTH = '__tests__/health.test.ts';
 const ATT = '__tests__/attachment-type.test.ts';
+const OAUTH = '__tests__/oauth.test.ts';
 const rows = [
   // [guard, file under src/, text, replacement, test file under src/, test name pattern]
   ['send-as: agent must be in the alias agents', 'outbound.ts',
@@ -965,6 +966,40 @@ const rows = [
   ['G2: no bootstrap with CREDENTIALS_FD', 'config.ts',
     "process.env.AMP_AUTO_BOOTSTRAP, true) && !fromFd;", 'process.env.AMP_AUTO_BOOTSTRAP, true);',
     '__tests__/config-load.test.ts', 'never bootstraps a new identity'],
+  // F170 phase 2 (G1 XOAUTH2, G9 STARTTLS)
+  ['G1: a rotated refresh token never goes to stdin, stdout or stderr', 'oauth.ts',
+    "if (!/^\\d+$/.test(v) || Number(v) < 3) {", 'if (false) {',
+    OAUTH, 'never to stdout or stderr'],
+  ['G1: one token refresh at a time per credential', 'oauth.ts',
+    'this.inflight ??= this.refresh()', 'this.inflight = this.refresh()',
+    OAUTH, 'never sent twice'],
+  ['G1: a revoked sign-in makes no more token requests', 'oauth.ts',
+    'if (this.revokedFlag) throw new OAuthRevoked(this.credential);', '',
+    OAUTH, 'invalid_grant: revoked'],
+  ['G1: the Microsoft tenant is a plain name, never a path in the token URL', 'oauth.ts',
+    " || !TENANT.test(tenant))) return null;", ')) return null;',
+    OAUTH, 'anything else is left out'],
+  ['G1: an entry with an app password and oauth is left out', 'mail-config.ts',
+    'const oauth = password === undefined ? parseOAuth(c.oauth) : null;', 'const oauth = parseOAuth(c.oauth);',
+    OAUTH, 'anything else is left out'],
+  ['G1: IMAP renews a refused access token', 'imap-client.ts',
+    'await this.open(await token.accessToken(true));', 'await this.open(await token.accessToken());',
+    OAUTH, 'a refused token is renewed once, then the poll goes on'],
+  ['G1: SMTP renews a refused access token once per send, never twice', 'smtp.ts',
+    'if (!cred.token || renewed || cred.token.revoked', 'if (!cred.token || cred.token.revoked',
+    OAUTH, 'is renewed once, never twice'],
+  ['G1: a revoked mailbox stops polling', 'imap-service.ts',
+    'if (cred.token?.revoked) return this.stopRevoked(mb.name);', '',
+    OAUTH, 'no more polls or token requests'],
+  ['G1: --credential-stdin and --user must name the same mailbox', 'mailbox-tools.ts',
+    "if (f['--user'] !== undefined && f['--user'] !== c.username) throw", 'if (false) throw',
+    OAUTH, 'refuses a bad entry'],
+  ['G9: STARTTLS is required, never a plain-text fallback', 'smtp.ts',
+    'requireTLS: starttls,', 'requireTLS: false,',
+    OAUTH, 'no plain-text fallback'],
+  ['G9: smtp.security is tls or starttls only', 'mail-config.ts',
+    "if (raw.smtp.security !== undefined && raw.smtp.security !== 'tls' && raw.smtp.security !== 'starttls') {", 'if (false) {',
+    OAUTH, 'anything else refuses the mailbox'],
 ];
 
 let failed = 0;

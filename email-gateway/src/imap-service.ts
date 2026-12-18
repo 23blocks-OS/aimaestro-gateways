@@ -23,6 +23,7 @@ import type { MailboxState } from './imap-state.js';
 import type { MailboxConfig, MailboxCredential } from './mail-config.js';
 import type { SecurityConfig } from './content-security.js';
 import type { GatewayConfig } from './types.js';
+import { credentialSecrets, OAuthRevoked, OAUTH_REVOKED } from './oauth.js';
 
 export const LOGIN_FAILURES_BEFORE_PAUSE = 3;
 export const LOGIN_PAUSE_MS = 60 * 60_000;
@@ -181,8 +182,10 @@ export class ImapService {
     if (nothingDue && now.getTime() - lastOk < KEEPALIVE_MS) return;
     const cred = Object.hasOwn(this.d.config.mailboxCredentials, mb.credential) ? this.d.config.mailboxCredentials[mb.credential] : undefined;
     if (!cred) return; // config validation already reported it
+    // A revoked sign-in (here or by a send) stops the mailbox until a restart brings a new token
+    if (cred.token?.revoked) return this.stopRevoked(mb.name);
 
-    const client = (this.d.makeClient ?? ((m, c) => new ImapFlowMailbox({ host: m.host, port: m.port, username: c.username, password: c.password })))(mb, cred);
+    const client = (this.d.makeClient ?? ((m, c) => new ImapFlowMailbox({ host: m.host, port: m.port, username: c.username, password: c.password, token: c.token })))(mb, cred);
     try {
       try {
         await client.connect();
@@ -238,13 +241,13 @@ export class ImapService {
         this.log(`[IMAP] ${err.message}`);
         return;
       }
+      if (err instanceof OAuthRevoked) return this.stopRevoked(mb.name);
       const step = Math.min((bo?.step ?? -1) + 1, NETWORK_BACKOFF_MS.length - 1);
       const until = now.getTime() + NETWORK_BACKOFF_MS[step];
       // The server's error text could echo the login: the password never reaches /health or the log
       // The password is taken out of the raw text, before errLine cuts or reflows it; /health gets the code only
-      const pw = Object.hasOwn(this.d.config.mailboxCredentials, mb.credential) ? this.d.config.mailboxCredentials[mb.credential].password : undefined;
       const e = err as { message?: unknown; code?: unknown; name?: unknown };
-      const line = errLineWithout(err, pw);
+      const line = errLineWithout(err, credentialSecrets(cred));
       const word = (v: unknown) => (typeof v === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(v) ? v : null);
       const kind = (err as object | null)?.constructor?.name;
       const code = word(e?.code) ?? (e?.name !== 'Error' ? word(e?.name) : null) ?? (kind !== 'Error' ? word(kind) : null) ?? 'network-error';
@@ -253,6 +256,12 @@ export class ImapService {
     } finally {
       await client.close().catch(() => {});
     }
+  }
+
+  private stopRevoked(name: string): void {
+    if (this.stopped.has(name)) return;
+    this.stopped.set(name, OAUTH_REVOKED);
+    this.log(`[IMAP] ${name}: STOPPED: the OAuth sign-in was revoked or expired (oauth-revoked); polling stops until a restart with a new sign-in`);
   }
 
   /** One delivery to AI Maestro; tracks since when deliveries fail (spec 3.13 healthy rule 5). */

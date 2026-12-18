@@ -6,6 +6,7 @@
  * alias, an address, a subject or a configuration value.
  */
 
+import { OAUTH_REVOKED } from './oauth.js';
 import { inBusinessHours, localTime, slotIndex } from './imap-schedule.js';
 import { SPAM_CURSOR, cursorKey } from './imap-engine.js';
 import { HEARTBEAT_DEFAULTS, WATCHDOG_DEFAULTS, type Schedule } from './mail-config.js';
@@ -97,7 +98,8 @@ export function conditions(i: HealthInput): Condition[] {
     const until = i.now - TICK_GRACE_MS;
     for (const m of i.imap.stateError ? [] : i.imap.mailboxes) {
       if (m.stopped) {
-        out.push({ key: `mailbox-stopped:${m.cfg.name}`, kind: 'mailbox-stopped', mailbox: m.cfg.name, detail: 'stopped: no IMAP state while aliases are live (first run refused)' });
+        out.push({ key: `mailbox-stopped:${m.cfg.name}`, kind: 'mailbox-stopped', mailbox: m.cfg.name,
+          detail: m.stopped === OAUTH_REVOKED ? 'stopped: the OAuth sign-in was revoked or expired (oauth-revoked)' : 'stopped: no IMAP state while aliases are live (first run refused)' });
         continue;
       }
       const stale: string[] = [];
@@ -193,7 +195,7 @@ export function mailHealth(i: HealthInput, conds = conditions(i)): MailHealth {
     const backoff = m.backoffUntil !== null && m.backoffUntil > i.now;
     mailboxes[m.cfg.name] = {
       state: m.stopped ? 'stopped' : paused || backoff ? 'login-backoff' : i.imap!.mode === 'shadow' ? 'shadow' : 'ok',
-      errors: m.stopped ? [{ path: 'state', code: 'first-run-refused' }]
+      errors: m.stopped ? [m.stopped === OAUTH_REVOKED ? { path: 'login', code: OAUTH_REVOKED } : { path: 'state', code: 'first-run-refused' }]
         : paused ? [{ path: 'login', code: 'login-refused' }] : backoff ? [{ path: 'connection', code: 'network-error' }] : [],
       lastLoginOkAt: st?.login.lastOkAt ?? null,
       deadLetters24h: dead24,
