@@ -188,10 +188,23 @@ describe('routing.yaml schema: one bad mailbox does not stop the others', () => 
     const r = parseRouting(f);
     assert.match(r.imap!.mailboxErrors['acme-desk'], /alias nobody@acme.example has no route and tenant acme has no default/);
   });
-  it('missing host, tenant, credential or authserv_id', () => {
-    for (const k of ['host', 'tenant', 'credential', 'authserv_id']) {
+  it('missing host, tenant or credential', () => {
+    for (const k of ['host', 'tenant', 'credential']) {
       assert.match(mailboxError((d) => { delete d[k]; }), new RegExp(`${k} is required`));
     }
+  });
+  it('authserv_id is optional (G8): left out, null or blank, the mailbox starts with none; a non-string is refused', () => {
+    const f = acme();
+    delete f.imap.mailboxes['acme-desk'].authserv_id;
+    const r = parseRouting(f);
+    assert.strictEqual(r.imap!.mailboxErrors['acme-desk'], undefined);
+    assert.strictEqual(r.imap!.mailboxes.find((m) => m.name === 'acme-desk')!.authservId, '');
+    for (const blank of [null, '', ' ']) {
+      const g = acme();
+      g.imap.mailboxes['acme-desk'].authserv_id = blank;
+      assert.strictEqual(parseRouting(g).imap!.mailboxes.find((m) => m.name === 'acme-desk')!.authservId, '', `blank ${JSON.stringify(blank)} is unset`);
+    }
+    assert.match(mailboxError((d) => { d.authserv_id = 5; }), /authserv_id is required/);
   });
   it('a bad spam mode, alert key or limit', () => {
     assert.match(mailboxError((d) => { d.spam.mode = 'read'; }), /spam.mode/);

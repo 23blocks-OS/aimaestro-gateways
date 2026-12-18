@@ -3,6 +3,36 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-17 (email-gateway: the foundation for AI Maestro's Settings → Email page, F170 G0 G2 G3 G4 G8)
+
+### email-gateway 0.2.19
+
+- Release file (G0): `npm run build:release` bundles the gateway and its dependencies into one
+  `email-gateway-<version>.mjs` (no `node_modules`, no `tsx`), with the admin UI as `email-gateway-ui-<version>.tar.gz`
+  and `SHA256SUMS`. The bundle runs the process tests from outside the source tree before it is kept. A tag
+  `email-gateway-v<version>` builds it in GitHub Actions (actions pinned by commit) and attaches the files to the
+  release; assets already there are never replaced. The build job has no write token and installs with
+  `--ignore-scripts`; only the upload job may write, and it runs no npm. A tag must be on `main`. `esbuild` 0.27.2 is a
+  pinned dev dependency.
+- Credentials from an inherited descriptor (G2): `CREDENTIALS_FD=<n>` (3 or more) reads the credentials as JSON, in
+  the credentials file's shape, once at start, and closes it; the file is then not read. Errors never quote the
+  content. The credentials (file or descriptor) may also hold `admin_token`. With the descriptor, its `admin_token`
+  and `amp.api_key` win over the environment (a stray `.env` cannot replace them), a wrong-typed one stops the start,
+  and no AMP identity is bootstrapped (bootstrap writes a key into `.env`).
+- Routing check (G3): `--validate-routing <file|-> [--credentials <names>]` prints `{ ok, errors }` and exits 0, 1 or
+  2, with no server started. `validateRouting` and `routingIssues` are exported from `mail-config.ts`.
+- Reload trigger (G4): `POST /api/config/reload` (admin token; `403` without one) and `SIGHUP` re-read `routing.yaml`,
+  also when `SETTINGS_READ_ONLY=true`. A refused, empty or missing file keeps the routing in use (a reload of an
+  empty or missing file used to drop every route). `SIGHUP` is handled from the first moment, so a signal during
+  the start no longer ends the gateway, and a closed terminal no longer stops it.
+- `authserv_id` is optional (G8): without it every sender of that mailbox is outside; trusted senders, sender rules
+  and urgent rules are off for it, and nothing is quarantined as spoofed (an allowlisted sender was quarantined
+  before). Left out, `null` or blank all mean unset. Logged once per mailbox. `full_body_senders` is off too.
+- A credential named like an Object method (`toString`) is no longer taken as present. `mandrill.webhook_keys` must
+  map each tenant to a non-empty key: a string there made one-character keys.
+- `.env`, `routing.yaml` and `ui/dist` are found from one place (`src/app-root.ts`): the source tree, `dist/`, or
+  beside the release file.
+
 ## 2026-12-17 (mailbox tools for Settings → Email: check, test send, Sent copy, sender name, daily cap)
 
 ### email-gateway 0.2.18

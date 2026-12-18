@@ -474,6 +474,27 @@ describe('IMAP engine: trust', () => {
     for (const s of ['SPOOF-SUBJECT', 'SPOOF-BODY', 'boss@']) assert.ok(!kept.includes(s), s);
     assert.strictEqual(h.st.spoofed[0].senderDomain, 'acme.example');
   });
+
+  it('no authserv_id (G8): every sender is outside; trusted senders, sender rules and urgent rules are off', async () => {
+    const r = acmeRouting();
+    delete r.imap.mailboxes['acme-desk'].authserv_id;
+    r.imap.mailboxes['acme-desk'].operator_senders = ['boss@acme.example'];
+    r.routes['alerts@acme.example'] = { agent: 'acme-ops', urgent_rules: [{ from: '@monitor.example', subject_prefix: '[ALERT', max_per_hour: 5 }] };
+    r.imap.mailboxes['acme-desk'].groups.rest.aliases.push('alerts@acme.example');
+    r.imap.mailboxes['acme-desk'].live_aliases.push({ alias: 'alerts@acme.example', from_uid: 0 });
+    const h = await afterFirstRun(r);
+    h.client.folders.INBOX.messages.push(
+      // Each would be operator, routed by the sender rule, or urgent with a working authserv_id
+      m(1, { from: 'boss@acme.example', ar: [AR_PASS] }),
+      m(2, { from: 'boss@acme.example', ar: [AR_FAIL] }),
+      m(3, { to: 'dev@acme.example', from: 'noreply@ci.example', ar: [`${AUTHSERV}; dkim=pass header.d=ci.example`] }),
+      m(4, { to: 'alerts@acme.example', from: 'alarm@monitor.example', subject: '[ALERT] disk', ar: [`${AUTHSERV}; dkim=pass header.d=monitor.example`] }),
+    );
+    await h.poll();
+    assert.deepStrictEqual(h.deliveries.map((d) => [d.email.uid, d.email.trust, d.target.agentName, d.target.urgent === true]),
+      [[1, 'external', 'acme-sales', false], [2, 'external', 'acme-sales', false], [3, 'external', 'acme-dev', false], [4, 'external', 'acme-ops', false]]);
+    assert.strictEqual(h.st.spoofed.length, 0, 'nothing quarantined: without an authserv_id no mail can be judged spoofed');
+  });
 });
 const AUTH = 'mx.example.com';
 

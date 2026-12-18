@@ -12,7 +12,7 @@ import { errLine, clip } from './log-hygiene.js';
 import express, { Request, Response, NextFunction } from 'express';
 import { timingSafeEqual } from 'crypto';
 import path from 'path';
-import { loadConfig, UI_DIST_PATH } from './config.js';
+import { loadConfig, reloadRouting, UI_DIST_PATH } from './config.js';
 import { resolveBindAddress, formatHttpUrl, exposureWarning, refusesToStart } from './bind-address.js';
 import { resolveAgents } from './router.js';
 import { deliverInbound, deliverMandrillEvent } from './deliver.js';
@@ -33,6 +33,7 @@ import { createActivityRouter } from './api/activity-api.js';
 import { createStatsRouter } from './api/stats-api.js';
 import type { GatewayConfig } from './types.js';
 import { isToolCommand, runTool } from './mailbox-tools.js';
+import { runValidateRouting } from './validate-routing-cli.js';
 
 
 function authMiddleware(adminToken: string) {
@@ -348,6 +349,9 @@ async function main(): Promise<void> {
     }, 10000);
   };
 
+  // A SIGHUP that came while the config was loading is applied now
+  started = true;
+  if (sighupPending) reloadOnSighup();
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
@@ -378,10 +382,30 @@ function healthInput(): HealthInput {
   };
 }
 
-// One-shot commands (--check-mailbox, --test-send) run without the server and exit
+/** G4: SIGHUP re-reads routing.yaml (allowed when read-only); a refused file keeps the routing in use */
+function reloadOnSighup(): void {
+  sighupPending = false;
+  try {
+    reloadRouting(config);
+  } catch (err) {
+    console.error(`[CONFIG] Reload on SIGHUP refused, the routing in use is kept: ${(err as Error)?.message ?? String(err)}`);
+  }
+}
+let sighupPending = false;
+let started = false;
+
+// One-shot commands (--check-mailbox, --test-send; --validate-routing) run without the server and exit
 if (isToolCommand(process.argv.slice(2))) {
   void runTool(process.argv.slice(2));
+} else if (process.argv[2] === '--validate-routing') {
+  // G3: check a routing file and exit; no server, no config load
+  const { code, out } = runValidateRouting(process.argv.slice(3));
+  process.stdout.write(`${out}\n`);
+  process.exitCode = code;
 } else {
+  // Registered before the config loads: SIGHUP's default action ends the process, and the parent may save settings
+  // (and signal) right after the start. Until the server is up it is only noted.
+  process.on('SIGHUP', () => { if (started) reloadOnSighup(); else sighupPending = true; });
   main().catch((err) => {
     console.error('Fatal error:', err);
     process.exit(1);

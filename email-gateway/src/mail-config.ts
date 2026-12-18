@@ -336,7 +336,8 @@ function parseMailbox(
   const tenant = str('tenant');
   const host = str('host');
   const credential = str('credential');
-  const authservId = str('authserv_id').toLowerCase();
+  // Optional (G8): without it every sender is outside and sender rules, urgent rules and trusted senders are off
+  const authservId = raw.authserv_id === null || (typeof raw.authserv_id === 'string' && !raw.authserv_id.trim()) ? '' : str('authserv_id', false).toLowerCase();
   const port = raw.port === undefined ? 993 : positiveInt(raw.port, 993, `${where}.port`);
   const folder = raw.folder === undefined ? 'INBOX' : str('folder');
 
@@ -683,7 +684,7 @@ export function parseMailboxCredentials(raw: unknown): Record<string, MailboxCre
 /** Mailboxes whose credential is missing are moved to mailboxErrors (they never start). */
 export function requireCredentials(imap: ImapConfig, creds: Record<string, MailboxCredential>): void {
   imap.mailboxes = imap.mailboxes.filter((mb) => {
-    if (creds[mb.credential]) return true;
+    if (Object.hasOwn(creds, mb.credential)) return true;
     imap.mailboxErrors[mb.name] = `imap.mailboxes.${mb.name}: credential "${mb.credential}" is not in the credentials file (mailboxes.${mb.credential}.username and app_password)`;
     return false;
   });
@@ -696,4 +697,44 @@ export function parseMailMode(raw: string | undefined, key: string): MailMode {
   if (v === '' || v === 'off') return 'off';
   if (v === 'shadow' || v === 'live') return v;
   throw new ConfigError(`${key} must be off, shadow or live (got "${raw}")`);
+}
+
+/** One reason the gateway would refuse a routing file or a part of it (G3: AI Maestro shows it next to the control) */
+export interface RoutingIssue {
+  /** file: the whole file is refused; imap: the imap section; mailbox: one mailbox; send_as: one send-as alias */
+  scope: 'file' | 'imap' | 'mailbox' | 'send_as';
+  /** The mailbox name or the alias, for mailbox and send_as */
+  name?: string;
+  message: string;
+}
+
+/** Every refused part of a parsed routing file */
+export function routingIssues(r: RoutingConfig): RoutingIssue[] {
+  if (!r.imap) return [];
+  return [
+    ...(r.imap.error ? [{ scope: 'imap' as const, message: r.imap.error }] : []),
+    ...Object.entries(r.imap.mailboxErrors).map(([name, message]) => ({ scope: 'mailbox' as const, name, message })),
+    ...Object.entries(r.imap.sendAsErrors).map(([name, message]) => ({ scope: 'send_as' as const, name, message })),
+  ];
+}
+
+/**
+ * The gateway's own check of a routing file (G3): parseRouting, then requireCredentials when the credential names
+ * the gateway will have are given (names only, never a secret). ok means the gateway takes every part of it.
+ */
+export function validateRouting(data: unknown, credentialNames?: string[]): { ok: boolean; errors: RoutingIssue[] } {
+  // The gateway starts with an empty file, but a reload refuses one: a writer never means it
+  if (data === null || data === undefined) return { ok: false, errors: [{ scope: 'file', message: 'routing file is empty' }] };
+  let r: RoutingConfig;
+  try {
+    r = parseRouting(data);
+  } catch (err) {
+    if (!(err instanceof ConfigError)) throw err;
+    return { ok: false, errors: [{ scope: 'file', message: err.message }] };
+  }
+  if (r.imap && credentialNames) {
+    requireCredentials(r.imap, Object.fromEntries(credentialNames.map((n) => [n, { username: '', password: '' }])));
+  }
+  const errors = routingIssues(r);
+  return { ok: errors.length === 0, errors };
 }

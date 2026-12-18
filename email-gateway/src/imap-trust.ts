@@ -187,9 +187,10 @@ export function classifySender(fromAddress: string, headers: Header[], cfg: { al
   };
   // via: our server vouched for the From domain (also decides whether a sender rule applies, spec 3.4)
   const via = authenticated(ours, fromAddress) ?? undefined;
+  // No authserv_id (G8): nothing can be authenticated, so an allowlisted sender is outside, not quarantined
+  if (!cfg.authservId) return { cls: 'external', reason: 'authserv_id is not set: every sender is outside', seenIds, auth };
   if (!onAllowlist(fromAddress, cfg.allowlist)) return { cls: 'external', reason: 'sender not on the allowlist', via, seenIds, auth };
   if (via) return { cls: 'operator', reason: `allowlisted and authenticated (${via})`, via, seenIds, auth };
-  const why = !cfg.authservId ? 'authserv_id is not set'
-    : seenIds.includes(cfg.authservId.toLowerCase()) ? 'authentication did not pass' : 'no Authentication-Results from our server';
+  const why = seenIds.includes(cfg.authservId.toLowerCase()) ? 'authentication did not pass' : 'no Authentication-Results from our server';
   return { cls: 'spoofed', reason: `allowlisted but not authenticated (${why})`, seenIds, auth };
 }

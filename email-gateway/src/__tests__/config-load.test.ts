@@ -3,6 +3,8 @@ import assert from 'node:assert';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { loadConfig, reloadRouting } from '../config.js';
 import { tmpDir, captureConsole } from './helpers.js';
 
@@ -109,6 +111,19 @@ describe('reloadRouting', () => {
     fs.writeFileSync(path.join(dir, 'routing.yaml'), ROUTING.replace('credential: acme-desk', 'credential: other'));
     reloadRouting(c);
     assert.match(c.routing.imap!.mailboxErrors['acme-desk'], /credential "other"/);
+  });
+  it('an empty file is refused (a writer that truncates first): the routing in use is kept', async () => {
+    files(ROUTING, CREDS_MANDRILL + CREDS_MAILBOX, 'live');
+    const c = await loadConfig();
+    const before = c.routing;
+    fs.writeFileSync(path.join(dir, 'routing.yaml'), '');
+    assert.throws(() => reloadRouting(c), /is empty/);
+    assert.strictEqual(c.routing, before);
+  });
+  it('a credential named like an Object method is not a credential', async () => {
+    files(ROUTING.replace('credential: acme-desk', 'credential: toString'), CREDS_MANDRILL + CREDS_MAILBOX, 'live');
+    const c = await loadConfig();
+    assert.match(c.routing.imap!.mailboxErrors['acme-desk'], /credential "toString"/);
   });
 });
 
@@ -271,3 +286,94 @@ describe('loadConfig: secret files', () => {
   });
 });
 
+
+describe('loadConfig: credentials from an inherited descriptor (G2, CREDENTIALS_FD)', () => {
+  const CREDS = { mandrill: { api_key: 'md-test', webhook_keys: { acme: 'k' } }, mailboxes: { 'acme-desk': { username: 'desk@acme.example', app_password: 'pw-from-fd' } }, amp: { api_key: 'amp-from-fd' }, admin_token: 'admin-from-fd' };
+  /** A descriptor on a temp file holding the text (a regular file reads the same way as the pipe) */
+  const fdOf = (text: string) => {
+    const f = path.join(dir, 'creds.json');
+    fs.writeFileSync(f, text, { mode: 0o600 });
+    const fd = fs.openSync(f, 'r');
+    fs.unlinkSync(f);
+    return fd;
+  };
+
+  it('reads the credentials file\'s shape as JSON, the file is not read, the descriptor is closed', async () => {
+    files(ROUTING, 'not: [valid', 'live');
+    fs.unlinkSync(path.join(dir, 'credentials.yaml')); // never read: it is gone
+    delete process.env.AMP_API_KEY;
+    delete process.env.ADMIN_TOKEN;
+    const fd = fdOf(JSON.stringify(CREDS));
+    process.env.CREDENTIALS_FD = String(fd);
+    const c = await loadConfig();
+    assert.strictEqual(c.mailboxCredentials['acme-desk'].password, 'pw-from-fd');
+    assert.strictEqual(c.amp.apiKey, 'amp-from-fd');
+    assert.strictEqual(c.adminToken, 'admin-from-fd');
+    assert.strictEqual(c.mandrill.apiKey, 'md-test');
+    assert.throws(() => fs.fstatSync(fd), /EBADF/, 'closed after the read');
+  });
+
+  it('the descriptor wins over the environment (a stray .env cannot replace what the parent passed)', async () => {
+    files(ROUTING, '', 'live');
+    process.env.ADMIN_TOKEN = 'admin-env';
+    process.env.CREDENTIALS_FD = String(fdOf(JSON.stringify(CREDS)));
+    const c = await loadConfig();
+    assert.strictEqual(c.adminToken, 'admin-from-fd');
+    assert.strictEqual(c.amp.apiKey, 'amp-from-fd');
+  });
+
+  it('a secret of the wrong type stops the start; no AMP key never bootstraps a new identity', async () => {
+    files(ROUTING, '', 'live');
+    for (const bad of [{ admin_token: 42 }, { admin_token: ' ' }, { amp: { api_key: ['x'] } }]) {
+      process.env.CREDENTIALS_FD = String(fdOf(JSON.stringify({ ...CREDS, ...bad })));
+      await assert.rejects(loadConfig(), /CREDENTIALS_FD: (admin_token|amp.api_key) must be a non-empty string/);
+    }
+    delete process.env.AMP_API_KEY;
+    delete process.env.AMP_SIGNING_KEY_FILE;
+    process.env.CREDENTIALS_FD = String(fdOf(JSON.stringify({ ...CREDS, amp: undefined })));
+    await assert.rejects(loadConfig(), /refusing to register a new one/);
+  });
+
+  it('mandrill.webhook_keys must map tenants to keys (a string would make one-character keys)', async () => {
+    files(ROUTING, '', 'live');
+    process.env.CREDENTIALS_FD = String(fdOf(JSON.stringify({ ...CREDS, mandrill: { api_key: 'md', webhook_keys: 'abc' } })));
+    await assert.rejects(loadConfig(), /webhook_keys must map each tenant/);
+  });
+
+  it('bad JSON, a non-object or a bad descriptor stops the start, and the error never quotes the content', async () => {
+    files(ROUTING, '', 'live');
+    const cases: Array<[string, RegExp]> = [
+      [String(fdOf('{"mailboxes": {"acme-desk": {"app_password": "CANARY-SECRET-91"')), /is not valid JSON/],
+      [String(fdOf('{"amp": {"api_key": CANARY-SECRET-93}}')), /is not valid JSON/], // JSON.parse's own message would quote this
+      [String(fdOf('["CANARY-SECRET-92"]')), /must hold a JSON object/],
+      ['2', /descriptor number of 3 or more/],
+      ['three', /descriptor number of 3 or more/],
+      ['987', /could not be read \(EBADF\)/],
+    ];
+    for (const [fd, why] of cases) {
+      process.env.CREDENTIALS_FD = fd;
+      const { result: err, out } = await captureConsole(() => loadConfig().then(() => null, (e: Error) => e));
+      assert.ok(err, `refused: ${fd}`);
+      assert.match(err!.message, why);
+      assert.ok(!(err!.message + out).includes('CANARY-SECRET'), err!.message);
+    }
+  });
+
+  it('end to end: a child reads them from a real pipe on fd 3, as AI Maestro passes them', async () => {
+    files(ROUTING, '', 'live');
+    const child = spawn(process.execPath, ['--import', 'tsx', path.join(path.dirname(fileURLToPath(import.meta.url)), 'creds-fd-child.ts'), 'pw-from-fd', 'amp-from-fd', 'admin-from-fd'], {
+      env: { ...process.env, CREDENTIALS_FD: '3', CREDENTIALS_FILE: path.join(dir, 'missing.yaml'), AMP_API_KEY: '', ADMIN_TOKEN: '' },
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout!.on('data', (d) => { out += d; });
+    child.stderr!.on('data', (d) => { out += d; });
+    // Written after the child started: it waits for the end of the pipe
+    setTimeout(() => (child.stdio[3] as NodeJS.WritableStream).end(JSON.stringify(CREDS)), 200);
+    const code = await new Promise((r) => child.on('exit', r));
+    assert.strictEqual(code, 0, out);
+    const got = JSON.parse(out.trim().split('\n').at(-1)!);
+    assert.deepStrictEqual(got, { mailboxes: ['acme-desk'], passwordFromPipe: true, ampKeyFromPipe: true, adminTokenFromPipe: true, fdOpen: false });
+    for (const s of ['pw-from-fd', 'amp-from-fd', 'admin-from-fd']) assert.ok(!out.split('\n').slice(0, -2).join('\n').includes(s), `${s} never logged`);
+  });
+});

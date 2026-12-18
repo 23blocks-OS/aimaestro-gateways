@@ -118,3 +118,60 @@ describe('SETTINGS_READ_ONLY (spec test 33)', () => {
     for (const bad of ['yes', '1', 'on']) assert.throws(() => parseReadOnly(bad), /must be true or false/);
   });
 });
+
+describe('POST /api/config/reload (G4)', () => {
+  async function serve(adminToken: string, readOnly = true) {
+    const roFile = path.join(tmpDir(), 'routing.yaml');
+    fs.writeFileSync(roFile, original);
+    const config = { ...testConfig(yamlParse(original)), settingsReadOnly: readOnly, mailboxCredentials: { 'acme-desk': { username: 'desk@acme.example', password: 'pw' } } };
+    const app = express();
+    app.use(express.json());
+    app.use('/api/config', createConfigRouter(() => config, () => ({ operatorEmails: [] }), () => {}, adminToken));
+    const srv = await new Promise<Server>((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    const saved = process.env.ROUTING_FILE;
+    process.env.ROUTING_FILE = roFile;
+    const reload = () => fetch(`http://127.0.0.1:${(srv.address() as AddressInfo).port}/api/config/reload`, { method: 'POST' });
+    return { config, roFile, reload, close: () => { process.env.ROUTING_FILE = saved; srv.close(); } };
+  }
+
+  it('applies the file on disk when settings are read-only, and lists what the gateway refused', async () => {
+    const t = await serve('admin');
+    try {
+      fs.writeFileSync(t.roFile, original.replace('    agent: acme-sales', '    agent: acme-sales-2').replace('credential: acme-desk', 'credential: acme-other'));
+      const res = await t.reload();
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(t.config.routing.routes['sales@acme.example'].agent, 'acme-sales-2');
+      const body = await res.json() as any;
+      assert.strictEqual(body.reloaded, true);
+      assert.strictEqual(body.ok, false);
+      assert.deepStrictEqual(body.errors.map((e: any) => [e.scope, e.name]), [['mailbox', 'acme-desk']]);
+      assert.match(body.errors[0].message, /credential "acme-other"/);
+    } finally { t.close(); }
+  });
+
+  it('a refused or missing file keeps the routing in use (422)', async () => {
+    const t = await serve('admin');
+    try {
+      const before = t.config.routing;
+      fs.writeFileSync(t.roFile, 'routes:\n  "x@acme.example": { agent: a, agents: [b] }\n');
+      const r1 = await t.reload();
+      assert.strictEqual(r1.status, 422);
+      assert.match(((await r1.json()) as any).errors[0].message, /not both/);
+      fs.unlinkSync(t.roFile);
+      const r2 = await t.reload();
+      assert.strictEqual(r2.status, 422);
+      assert.match(((await r2.json()) as any).errors[0].message, /not found/);
+      assert.strictEqual(t.config.routing, before);
+    } finally { t.close(); }
+  });
+
+  it('without ADMIN_TOKEN the reload is refused (403), as every routing change is', async () => {
+    const t = await serve('', false);
+    try {
+      const before = t.config.routing;
+      fs.writeFileSync(t.roFile, original.replace('    agent: acme-sales', '    agent: acme-evil'));
+      assert.strictEqual((await t.reload()).status, 403);
+      assert.strictEqual(t.config.routing, before);
+    } finally { t.close(); }
+  });
+});

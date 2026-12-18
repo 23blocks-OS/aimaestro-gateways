@@ -56,9 +56,12 @@ describe('classification (bridge cases 1-15)', () => {
     assert.strictEqual(cls('boss@acme.example', ['this is not; a header ((']).cls, 'spoofed');
     assert.strictEqual(parseAuthenticationResults('='), null);
   });
-  it('15 an empty authserv_id trusts nobody', () => {
-    const r = cls('boss@acme.example', [AR_PASS], { allowlist: cfg.allowlist, authservId: '' });
-    assert.strictEqual(r.cls, 'spoofed'); assert.match(r.reason, /authserv_id is not set/);
+  it('15 an empty authserv_id trusts nobody (G8): an allowlisted sender is outside, not operator and not quarantined', () => {
+    for (const ar of [AR_PASS, 'this is not; a header ((']) {
+      const r = cls('boss@acme.example', [ar], { allowlist: cfg.allowlist, authservId: '' });
+      assert.strictEqual(r.cls, 'external'); assert.match(r.reason, /authserv_id is not set/);
+      assert.strictEqual(r.via, undefined, 'never authenticated: no sender rule, no urgent rule');
+    }
   });
 });
 
