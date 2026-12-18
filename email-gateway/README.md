@@ -492,7 +492,8 @@ imap:                                    # read by the IMAP transport (MAIL_IMAP
       host: imap.example.com
       port: 993                          # default
       credential: acme-desk              # key in the credentials file, never a password here
-      authserv_id: mx.example.com        # whose Authentication-Results to trust
+      authserv_id: mx.example.com        # whose Authentication-Results to trust; optional: left out or blank, every sender is outside
+                                         # (trusted senders, from_rules, urgent_rules and full_body_senders are off for the mailbox)
       folder: INBOX                      # default
       spam: { folder: auto, mode: count, every: 30m }   # ignore | count | deliver
       default_agent: acme-desk           # optional: unmatched mail (else the tenant default)
@@ -593,6 +594,7 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `BOT_AGENT` | `email-gateway` | Gateway's agent name in AI Maestro |
 | `HOST_ID` | `localhost` | Host identifier |
 | `CREDENTIALS_FILE` | `./credentials.yaml` | Path to Mandrill API key + webhook keys |
+| `CREDENTIALS_FD` | (unset) | A descriptor number (3 or more) the gateway inherits: the credentials as JSON, in the credentials file's shape, read once at start and closed. When set, `CREDENTIALS_FILE` is not read, the descriptor's `admin_token` and `amp.api_key` win over the environment (a stray `.env` cannot replace them), a wrong-typed one stops the start, and no AMP identity is ever bootstrapped. The writer must close its end |
 | `ROUTING_FILE` | `./routing.yaml` | Local routing fallback |
 | `OUTBOUND_POLL_INTERVAL_MS` | `30000` | How often to check for outbound requests |
 | `OUTBOUND_SOURCE` | `files` | `files` (local AMP inbox) or `amp-pending` (AI Maestro's pending queue); anything else turns outbound off with an error |
@@ -604,8 +606,8 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `OPERATOR_EMAILS` | (empty) | Comma-separated trusted sender emails |
 | `ATTACHMENTS_PATH` | `./attachments` | Root path for attachment storage (also holds `.inbound-dedup.json`) |
 | `EMAIL_SPAM_DROP_SCORE` | (unset: never drop) | Mandrill spam score at or above which inbound mail is dropped instead of forwarded |
-| `ADMIN_TOKEN` | (empty) | Bearer token for management API authentication. Required for config changes |
-| `SETTINGS_READ_ONLY` | `false` | `true` on the front desk: `PATCH /api/config/routing` and `/security` answer `409` and change nothing (another value than `true`/`false` stops the start) |
+| `ADMIN_TOKEN` | (empty) | Bearer token for management API authentication. Required for config changes. Also `admin_token` in the credentials (file or `CREDENTIALS_FD`); the variable wins |
+| `SETTINGS_READ_ONLY` | `false` | `true` on the front desk: `PATCH /api/config/routing` and `/security` answer `409` and change nothing (another value than `true`/`false` stops the start). The reload trigger (`POST /api/config/reload`, `SIGHUP`) still works: it applies the file on disk |
 | `BIND_ADDRESS` (or `HOST`) | `127.0.0.1` | Address the HTTP server binds to. The Docker image sets `0.0.0.0`; compose publishes on `127.0.0.1` only. Non-loopback with no `ADMIN_TOKEN` logs a security warning |
 | `DEBUG` | `false` | Enable debug logging |
 | `PLATFORM_URL` | (unset: no heartbeat) | The platform's base URL with its path prefix, `https://` only (heartbeat, see Monitoring) |
@@ -626,7 +628,32 @@ mailboxes:                 # IMAP mailbox credentials, by the mailbox's `credent
   acme-desk:
     username: desk@acme.example
     app_password: "..."
+amp:
+  api_key: "..."           # the gateway's AMP key (AMP_API_KEY wins)
+admin_token: "..."         # the management API token (ADMIN_TOKEN wins, except over CREDENTIALS_FD)
 ```
+
+The same content as JSON can come on an inherited descriptor instead of a file (`CREDENTIALS_FD=3`), so no secret
+is written to disk:
+
+```js
+const child = spawn(process.execPath, ['email-gateway-<version>.mjs'], { env: { ...env, CREDENTIALS_FD: '3' }, stdio: ['ignore', out, out, 'pipe'] });
+child.stdio[3].end(JSON.stringify({ mailboxes: { 'acme-desk': { username: 'desk@acme.example', app_password: '...' } }, amp: { api_key: '...' }, admin_token: '...' }));
+```
+
+### Reload and routing check
+
+- `POST /api/config/reload` (bearer `ADMIN_TOKEN`; refused with `403` when no token is set) and `SIGHUP` re-read
+  `routing.yaml`. Both work when `SETTINGS_READ_ONLY=true`. Answer: `200 { ok, reloaded: true, errors }`, or `422
+  { ok: false, reloaded: false, errors }` when the file is refused or gone (the routing in use is kept). A new
+  mailbox or a new password still needs a restart: credentials are read only at start. An empty file is refused like
+  a missing one; replace `routing.yaml` by rename (write a temp file, then `rename`), never truncate and write. `SIGHUP`
+  no longer stops the gateway: a closed terminal does not end a gateway started from it.
+- `node email-gateway-<version>.mjs --validate-routing <file|-> [--credentials <name,name>]` checks a routing file
+  without starting anything (`-` reads stdin). It prints one JSON line and exits `0` (ok), `1` (refused) or `2`
+  (usage). `--credentials` names the credentials the gateway will have (names only), so a mailbox whose credential
+  is missing is reported too.
+- Both use one error shape: `{ "scope": "file" | "imap" | "mailbox" | "send_as", "name"?: string, "message": string }`.
 
 The `mandrill` section may be left out only when `MAIL_IMAP_MODE` is `shadow` or `live` and at least one IMAP mailbox
 is valid (a company on IMAP alone); otherwise the gateway does not start. Without a Mandrill key the outbound poller
@@ -637,7 +664,9 @@ file at mode `0600`; it is never served by `/api/config`.
 
 | File | Purpose |
 |------|---------|
-| `src/server.ts` | Express server, webhook handlers, attachment saving, forwarding |
+| `src/server.ts` | Express server, webhook handlers, attachment saving, forwarding; `SIGHUP` reload; `--validate-routing` |
+| `src/validate-routing-cli.ts` | The `--validate-routing` check |
+| `src/app-root.ts` | The gateway's folder (`.env`, `routing.yaml`, `ui/dist`), from source or from the release file |
 | `src/outbound.ts` | Outbound poller, request and send-as checks, Mandrill send API, SMTP retries |
 | `src/smtp.ts` | SMTP send-as transport (nodemailer), mailbox credential, error sorting, References chain |
 | `src/sent-copy.ts` | The copy in Sent: the gateway's one mailbox write (APPEND only when missing) |
@@ -660,7 +689,7 @@ file at mode `0600`; it is never served by `/api/config`.
 | `src/inbound-guard.ts` | Spam signals and drop, duplicate Mandrill retry store |
 | `src/api/activity-log.ts` | Activity event logging |
 | `src/api/activity-api.ts` | Activity log REST endpoint |
-| `src/api/config-api.ts` | Config inspection REST endpoint |
+| `src/api/config-api.ts` | Config inspection REST endpoint; `POST /api/config/reload` |
 | `src/api/stats-api.ts` | Gateway metrics REST endpoint |
 | `routing.yaml` | Local routing fallback (tenant defaults) |
 | `ui/` | Management UI (Vite + React SPA) |
@@ -677,6 +706,16 @@ pm2 start ecosystem.config.cjs
 # Management UI
 open http://localhost:3020
 ```
+
+### Release file
+
+`npm run build:release` writes `release/email-gateway-<version>.mjs` (the gateway and every dependency in one file:
+no `node_modules`, no `tsx`), `release/email-gateway-ui-<version>.tar.gz` (the admin UI as `ui/dist/`, unpack it
+beside the `.mjs`) and `release/SHA256SUMS`. It runs the process tests against the bundle from a folder outside the
+source tree first (the server, the reload, `--validate-routing` and the `--check-mailbox` one-shot). The one-shots
+(`--check-mailbox`, `--test-send`, `--validate-routing`) run from the same file and never read `CREDENTIALS_FD`. `.env` and `routing.yaml` are looked for beside the `.mjs`. Run it with
+`node --max-old-space-size=192 email-gateway-<version>.mjs`. Pushing a tag `email-gateway-v<version>` runs the same
+build in GitHub Actions and attaches the three files to that release; files already on a release are never replaced.
 
 ## Key Design Decisions
 

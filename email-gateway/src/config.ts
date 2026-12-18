@@ -11,7 +11,6 @@
 
 import { readFileSync, existsSync, realpathSync, statSync, fstatSync, openSync, closeSync } from 'fs';
 import { resolve, dirname, relative, isAbsolute, sep, basename, join } from 'path';
-import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { parse as parseYaml } from 'yaml';
 import { bootstrapAMP } from './amp-bootstrap.js';
@@ -19,15 +18,13 @@ import { hasSigningKey } from './amp-sign.js';
 import { smtpMode } from './smtp.js';
 import { parseSpamDropScore } from './inbound-guard.js';
 import type { GatewayConfig } from './types.js';
+import { APP_ROOT } from './app-root.js';
 import { ConfigError, parseMailboxCredentials, parseMailMode, parsePlatform, parseRouting, requireCredentials, type MailMode, type RoutingConfig } from './mail-config.js';
-
-const __filename_local = fileURLToPath(import.meta.url);
-const __dirname_local = dirname(__filename_local);
 
 // Try multiple .env locations
 const envCandidates = [
-  resolve(__dirname_local, '..', '.env'),
-  resolve(__dirname_local, '..', '.env.local'),
+  resolve(APP_ROOT, '.env'),
+  resolve(APP_ROOT, '.env.local'),
 ];
 for (const envPath of envCandidates) {
   if (existsSync(envPath)) {
@@ -55,14 +52,41 @@ function loadYamlFile(path: string, secret = false): any {
   } finally {
     closeSync(fd);
   }
+  return parseYamlText(content, path);
+}
+
+/** YAML text to data; an error names the line only, never its text */
+export function parseYamlText(content: string, label: string): any {
   try {
     // Warnings off too: the parser prints them with the source line quoted, a secret in the credentials file
     return parseYaml(content, { logLevel: 'error' });
   } catch (err: any) {
     // The parser's message quotes the source line, which in the credentials file is a secret: the line number only
     const line = err?.linePos?.[0]?.line;
-    throw new Error(`${path} is not valid YAML${line ? ` (line ${line})` : ''}`);
+    throw new Error(`${label} is not valid YAML${line ? ` (line ${line})` : ''}`);
   }
+}
+
+/**
+ * The credentials as JSON (the credentials file's shape) from an inherited descriptor (G2): read to its end once, at
+ * start, then closed. Errors never quote the content: JSON.parse's own message shows part of the text.
+ */
+export function readCredentialsFd(raw: string): Record<string, unknown> {
+  const v = raw.trim();
+  if (!/^\d+$/.test(v) || Number(v) < 3) throw new Error('CREDENTIALS_FD must be a descriptor number of 3 or more');
+  const fd = Number(v);
+  let text: string;
+  try {
+    text = readFileSync(fd, 'utf-8');
+  } catch (err) {
+    throw new Error(`CREDENTIALS_FD ${fd} could not be read (${(err as NodeJS.ErrnoException)?.code ?? 'error'})`);
+  } finally {
+    try { closeSync(fd); } catch { /* already closed */ }
+  }
+  let data: unknown;
+  try { data = JSON.parse(text); } catch { throw new Error(`CREDENTIALS_FD ${fd} is not valid JSON`); }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`CREDENTIALS_FD ${fd} must hold a JSON object`);
+  return data as Record<string, unknown>;
 }
 
 /** A secret file (spec 3.9: mode 0600) that others may read or change stops the start; the mode, never the content */
@@ -97,24 +121,37 @@ function resolveInboxDir(agentAddress: string): string {
 export async function loadConfig(): Promise<GatewayConfig> {
   const maestroUrl = checkMaestroUrl(process.env.AMP_MAESTRO_URL || process.env.AIMAESTRO_URL || 'http://127.0.0.1:23000');
 
-  // Load credentials
-  const credentialsPath = process.env.CREDENTIALS_FILE
-    || resolve(__dirname_local, '..', '..', '..', 'credentials.yaml');
-  const credentials = loadYamlFile(credentialsPath, true);
+  // Load credentials: from an inherited descriptor (G2, no secrets file on disk) or from the file
+  const credentialsPath = process.env.CREDENTIALS_FD?.trim()
+    ? `CREDENTIALS_FD ${process.env.CREDENTIALS_FD.trim()}`
+    : process.env.CREDENTIALS_FILE || resolve(APP_ROOT, '..', '..', 'credentials.yaml');
+  const credentials = process.env.CREDENTIALS_FD?.trim()
+    ? readCredentialsFd(process.env.CREDENTIALS_FD)
+    : loadYamlFile(credentialsPath, true);
   // A missing key file is refused below with its own message; only an existing one has its mode checked here
   if (process.env.AMP_SIGNING_KEY_FILE && existsSync(process.env.AMP_SIGNING_KEY_FILE)) requirePrivateMode(process.env.AMP_SIGNING_KEY_FILE);
 
+  // With CREDENTIALS_FD the descriptor is the one source of secrets: it wins over the environment (a stray .env must
+  // not replace what the parent passed), a secret of the wrong type stops the start, and nothing is bootstrapped
+  // (bootstrap would write a key into .env, a secret on disk)
+  const fromFd = !!process.env.CREDENTIALS_FD?.trim();
+  if (fromFd) {
+    for (const [k, v] of [['admin_token', credentials?.admin_token], ['amp.api_key', credentials?.amp?.api_key]] as const) {
+      if (v !== undefined && (typeof v !== 'string' || !v.trim())) throw new Error(`CREDENTIALS_FD: ${k} must be a non-empty string`);
+    }
+  }
+  const fdString = (v: unknown) => (fromFd && typeof v === 'string' ? v : '');
   // The gateway's own AMP key: AMP_API_KEY, else `amp.api_key` in the credentials file (spec 3.9); else bootstrap
-  let ampApiKey = process.env.AMP_API_KEY || (typeof credentials?.amp?.api_key === 'string' ? credentials.amp.api_key : '');
+  let ampApiKey = fdString(credentials?.amp?.api_key) || process.env.AMP_API_KEY || (typeof credentials?.amp?.api_key === 'string' ? credentials.amp.api_key : '');
   let ampAgentAddress = process.env.AMP_AGENT_ADDRESS || '';
   let ampTenant = process.env.AMP_TENANT || '';
   let ampInboxDir = process.env.AMP_INBOX_DIR || '';
 
   // The front desk sets AMP_AUTO_BOOTSTRAP=false: a restart without an identity must not register a second one
   // A set AMP_SIGNING_KEY_FILE means the identity already exists: never register another one over it
-  const autoBootstrap = parseFlag('AMP_AUTO_BOOTSTRAP', process.env.AMP_AUTO_BOOTSTRAP, true);
+  const autoBootstrap = parseFlag('AMP_AUTO_BOOTSTRAP', process.env.AMP_AUTO_BOOTSTRAP, true) && !fromFd;
   if (!ampApiKey && (!autoBootstrap || process.env.AMP_SIGNING_KEY_FILE)) {
-    throw new Error(`No AMP identity (AMP_API_KEY or amp.api_key in the credentials file) and ${autoBootstrap ? 'AMP_SIGNING_KEY_FILE is set' : 'AMP_AUTO_BOOTSTRAP=false'}: refusing to register a new one`);
+    throw new Error(`No AMP identity (AMP_API_KEY or amp.api_key in the credentials file) and ${autoBootstrap ? 'AMP_SIGNING_KEY_FILE is set' : fromFd ? 'CREDENTIALS_FD is set' : 'AMP_AUTO_BOOTSTRAP=false'}: refusing to register a new one`);
   }
   // The key file signs as AMP_AGENT_ADDRESS: without it every route would be signed as nobody
   if (process.env.AMP_SIGNING_KEY_FILE && !ampAgentAddress) {
@@ -122,7 +159,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
   }
 
   if (!ampApiKey) {
-    const envFile = envCandidates.find(p => existsSync(p)) || resolve(__dirname_local, '..', '.env');
+    const envFile = envCandidates.find(p => existsSync(p)) || resolve(APP_ROOT, '.env');
     const result = await bootstrapAMP({
       agentName: process.env.AMP_AGENT_NAME || 'email-bot',
       maestroUrl,
@@ -142,7 +179,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
 
   // A key from the credentials file comes without the identity bootstrap writes to .env. Without AMP_TENANT every
   // agent address would be built as <name>@.aimaestro.local and every send-as check would fail: refuse to start.
-  if (!process.env.AMP_API_KEY && !ampTenant) {
+  if ((fromFd || !process.env.AMP_API_KEY) && !ampTenant) {
     throw new Error('amp.api_key is in the credentials file but AMP_TENANT is not set: set the gateway\'s AMP identity (AMP_TENANT, AMP_AGENT_ADDRESS) in .env');
   }
 
@@ -168,6 +205,10 @@ export async function loadConfig(): Promise<GatewayConfig> {
 
   // Build webhook keys from credentials
   const webhookKeys: Record<string, string> = mandrill.webhook_keys || {};
+  // A string or list here would make tenants '0', '1', ... with one-character keys: refused
+  if (typeof webhookKeys !== 'object' || Array.isArray(webhookKeys) || Object.values(webhookKeys).some((v) => typeof v !== 'string' || !v)) {
+    throw new Error('mandrill.webhook_keys must map each tenant to a non-empty key');
+  }
 
   // No built-in agent name (spec 3.9): unset means none; routing.yaml defaults and the default group decide
 
@@ -198,7 +239,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
     storage: {
       attachmentsPath: process.env.ATTACHMENTS_PATH || './attachments',
     },
-    adminToken: process.env.ADMIN_TOKEN || '',
+    adminToken: fdString(credentials?.admin_token) || process.env.ADMIN_TOKEN || (typeof credentials?.admin_token === 'string' ? credentials.admin_token : ''),
     settingsReadOnly: parseReadOnly(process.env.SETTINGS_READ_ONLY),
     emailBaseDomain: process.env.EMAIL_BASE_DOMAIN || 'example.com',
     spamDropScore: parseSpamDropScore(process.env.EMAIL_SPAM_DROP_SCORE),
@@ -251,7 +292,7 @@ function platformSettings(credentials: any): { platform: GatewayConfig['platform
 }
 
 /** The UI folder server.ts serves statically */
-export const UI_DIST_PATH = resolve(__dirname_local, '..', 'ui', 'dist');
+export const UI_DIST_PATH = resolve(APP_ROOT, 'ui', 'dist');
 
 /** A path with its links resolved: the nearest folder that exists is resolved, the rest appended */
 function realish(p: string): string {
@@ -302,7 +343,7 @@ export function checkMaestroUrl(raw: string): string {
 }
 
 export function getRoutingFilePath(): string {
-  return process.env.ROUTING_FILE || resolve(__dirname_local, '..', 'routing.yaml');
+  return process.env.ROUTING_FILE || resolve(APP_ROOT, 'routing.yaml');
 }
 
 /** IMAP is on and has at least one mailbox that will start. */
@@ -325,7 +366,19 @@ export function loadRouting(path = getRoutingFilePath()): RoutingConfig {
  * use is kept (the error is thrown to the caller).
  */
 export function reloadRouting(config: GatewayConfig): void {
-  const routing = loadRouting();
+  // A missing file at start means no routes; on a reload it would drop every route in use: refused instead
+  const path = getRoutingFilePath();
+  if (!existsSync(path)) throw new Error(`${path} not found: the routing in use is kept`);
+  // An empty file (a writer that truncates before it writes) would drop every route: refused too. Write by rename.
+  const data = loadYamlFile(path);
+  if (data === null || data === undefined) throw new Error(`${path} is empty: the routing in use is kept`);
+  let routing: RoutingConfig;
+  try {
+    routing = parseRouting(data);
+  } catch (err) {
+    if (err instanceof ConfigError) throw new ConfigError(`${path}: ${err.message}`);
+    throw err;
+  }
   if (routing.imap) requireCredentials(routing.imap, config.mailboxCredentials);
   config.routing = routing;
   logImapConfigErrors(config.routing);
@@ -342,4 +395,13 @@ export function logImapConfigErrors(routing: RoutingConfig): void {
   for (const [alias, why] of Object.entries(routing.imap.sendAsErrors)) {
     console.error(`[CONFIG] Send-as ${alias} left out: ${why}`);
   }
+  for (const mb of routing.imap.mailboxes) {
+    if (mb.authservId) { noAuthservLogged.delete(mb.name); continue; }
+    if (noAuthservLogged.has(mb.name)) continue;
+    noAuthservLogged.add(mb.name);
+    console.warn(`[CONFIG] Mailbox ${mb.name} has no authserv_id: every sender is outside; trusted senders, from_rules, urgent_rules and full_body_senders are off for it`);
+  }
 }
+
+/** Mailboxes already logged as having no authserv_id: once per process, not at every reload */
+const noAuthservLogged = new Set<string>();

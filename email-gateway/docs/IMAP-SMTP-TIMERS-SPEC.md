@@ -294,7 +294,7 @@ Ported from the bridge's `trust.ts`, with the same rules for the classes kept he
 
 - Authentication is read only from the **topmost** `Authentication-Results` header whose authserv-id equals the
   mailbox's `authserv_id` (for Google Workspace, `mx.google.com`). Every other such header, `Received-SPF`, `ARC-*`
-  and `X-*` count for nothing. The gateway never runs SPF or DKIM itself. An empty `authserv_id` trusts nobody.
+  and `X-*` count for nothing. The gateway never runs SPF or DKIM itself. An empty `authserv_id` trusts nobody. Without `authserv_id` (F170 G8: providers that add no `Authentication-Results`) every sender of that mailbox is outside: trusted senders, sender rules and urgent rules are off for it, nothing is quarantined as spoofed, and the start logs it once.
 - Passed means `dmarc=pass`, or `dkim=pass` with `header.d` aligned to the From domain, or `spf=pass` with
   `smtp.mailfrom` aligned, alignment by organisational domain (Public Suffix List, `tldts`).
 - Only the From **address** counts: not the display name, not `Reply-To`, not `Sender`.
@@ -509,7 +509,7 @@ Rotation: update the host settings file, restart the VM.
 | `AMP_MAESTRO_URL` | `http://127.0.0.1:23000` | existing; on the front desk it is the company's AI Maestro |
 | `AMP_DEFAULT_AGENT` | (unset) | existing; the built-in fallback name is removed |
 | `MAIL_ALLOW_FIRST_RUN` | `false` | `true` for one start to accept a first run while aliases are live (3.2) |
-| `SETTINGS_READ_ONLY` | `false` | `true` on the front desk: `PATCH /api/config/routing` and `PATCH /api/config/security` answer `409` (the settings disk is rewritten at every boot, so a runtime change would be lost and is not reviewed) |
+| `SETTINGS_READ_ONLY` | `false` | `true` on the front desk: `PATCH /api/config/routing` and `PATCH /api/config/security` answer `409` (the settings disk is rewritten at every boot, so a runtime change would be lost and is not reviewed). The reload trigger (`POST /api/config/reload`, `SIGHUP`, F170 G4) stays allowed: it applies the file on disk, it changes nothing |
 | `PLATFORM_URL` | (unset) | the platform's base URL for the heartbeat, with its path prefix (3.13); unset means no heartbeat |
 | `COMPANY_ID` | (unset) | the company's id on the platform; required when `PLATFORM_URL` is set |
 
@@ -566,7 +566,7 @@ imap:
       port: 993
       smtp: { host: smtp.gmail.com, port: 465 }   # required if any send_as uses this mailbox
       credential: acme-desk         # required; a key under mailboxes: in the credentials file
-      authserv_id: mx.google.com    # required; whose Authentication-Results to trust (3.5)
+      authserv_id: mx.google.com    # whose Authentication-Results to trust (3.5); optional (G8): without it every sender is outside
       folder: INBOX                 # default INBOX
       spam: { folder: auto, mode: deliver, every: 30m }   # 3.4.3; auto = the \Junk special-use folder; mode default count
       default_agent: acme-desk      # optional: unmatched mail goes here instead of the tenant default
@@ -681,8 +681,10 @@ poll itself (section 8).
   `imap`-scope or mailbox-scope errors is applied: what is broken stops, the rest runs. The errors are logged in
   full and shown in `/api/config` (behind `ADMIN_TOKEN`). `/health` shows only the path and an error code, never a
   value, because it has no token.
-- On the front desk every change comes with a VM restart (1). `reloadRouting` and the PATCH routes matter only on a
-  host without `SETTINGS_READ_ONLY`.
+- On the front desk every change comes with a VM restart (1). The PATCH routes matter only on a host without
+  `SETTINGS_READ_ONLY`. `reloadRouting` also runs from `POST /api/config/reload` (admin token) and `SIGHUP`, read-only
+  or not (F170 G4): AI Maestro writes `routing.yaml` and asks for a reload. A reload refuses a file that is missing or
+  empty (the routing in use is kept); writers replace the file by rename.
 - `PATCH /api/config/routing` validates the whole new file with the same function, keeps every key it does not change
   (today it drops them), and refuses an invalid file with `400` and the error list.
 
@@ -980,7 +982,7 @@ The repo's runner is `node --test` with `tsx`; the tests follow it (open questio
     fails (one case per rule in 3.13); a `403` is logged once with no token in the line.
 32. Missing state file: in `live` with a live alias, the mailbox stops and alarms; with no live alias, or with
     `MAIL_ALLOW_FIRST_RUN=true`, the first-run rule applies.
-33. `SETTINGS_READ_ONLY=true`: both PATCH routes answer `409` and change nothing.
+33. `SETTINGS_READ_ONLY=true`: both PATCH routes answer `409` and change nothing; `POST /api/config/reload` still applies the file on disk.
 
 ### 5.3 Guards and their negative controls
 
@@ -1087,6 +1089,8 @@ Reviewer: an independent agent that did not write the code. Reviewed: `email-gat
 | 13 | PASS | 273 of 273 guard rows caught by their tests in this run; the one Linux-only row (names compared in lower case) runs in CI. CI runs it after the tests (`.github/workflows`). |
 | 14 | PASS | `/health` has counts, states, mailbox and group names and config paths only (`health.ts:236-247`, `imap-service.ts:287-303`); the heartbeat is `node:https` only and `PLATFORM_URL` must be `https://` (`heartbeat.ts:84`, `mail-config.ts:613`). Tests: `health.test.ts` 284 and 311, `heartbeat.test.ts` 65 and 74. |
 | 15 | PASS (0.2.17) | `imapflow`, `mailparser`, `tldts` were exact. `nodemailer` (`^10.6.7`) and `smtp-server` (`^3.21.12`) were ranges on 0.2.16, although the 0.2.14 CHANGELOG said pinned; #46 (`b063a7a`) sets both to the exact versions the lock file already held (10.6.7, 3.21.12). `npm ci` clean, `npm audit` 0 vulnerabilities. |
+
+Since 0.2.19 (F170 G4) one non-GET is allowed when read-only: `POST /api/config/reload`, which re-reads the file on disk with the admin token and changes nothing itself (`api/config-api.ts`, registered before the 409 middleware). Tests: `config-api.test.ts` "POST /api/config/reload (G4)", `server-process.test.ts`.
 
 The three merges asked about:
 

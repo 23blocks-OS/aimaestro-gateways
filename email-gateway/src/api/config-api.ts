@@ -6,16 +6,14 @@
 
 import { Router, Request, Response } from 'express';
 import { readFile, writeFile, chmod } from 'fs/promises';
-import { resolve, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { resolve } from 'path';
+import { APP_ROOT } from '../app-root.js';
 import { parse as yamlParse, parseDocument } from 'yaml';
-import { ConfigError, parseRouting } from '../mail-config.js';
+import { ConfigError, parseRouting, routingIssues } from '../mail-config.js';
 import type { GatewayConfig } from '../types.js';
 import { reloadRouting, getRoutingFilePath } from '../config.js';
 import type { SecurityConfig } from '../content-security.js';
 
-const __filename_local = fileURLToPath(import.meta.url);
-const __dirname_local = dirname(__filename_local);
 
 export function createConfigRouter(
   getConfig: () => GatewayConfig,
@@ -24,6 +22,22 @@ export function createConfigRouter(
   adminToken?: string
 ): Router {
   const router = Router();
+
+  // G4: re-read routing.yaml from disk. Allowed when read-only: the file is the host's own settings (AI Maestro wrote
+  // it), so this applies them, never a change made here. Needs ADMIN_TOKEN like every other trigger that changes routing.
+  router.post('/reload', (req: Request, res: Response) => {
+    if (!adminToken) {
+      return res.status(403).json({ error: 'ADMIN_TOKEN required for configuration changes' });
+    }
+    const config = getConfig();
+    try {
+      reloadRouting(config);
+    } catch (err) {
+      return res.status(422).json({ ok: false, reloaded: false, errors: [{ scope: 'file', message: (err as Error).message }] });
+    }
+    const errors = routingIssues(config.routing);
+    res.json({ ok: errors.length === 0, reloaded: true, errors });
+  });
 
   // The front desk's settings come from the host settings file at every boot: a runtime change would be lost and is
   // never reviewed, so every write answers 409 before anything is read or changed (spec 3.9, SETTINGS_READ_ONLY)
@@ -222,7 +236,7 @@ const HEALTH_CACHE_TTL_MS = 30000;
 
 async function updateEnvVariable(key: string, value: string): Promise<void> {
   value = value.replace(/[\r\n]/g, '');
-  const envPath = resolve(__dirname_local, '..', '..', '.env');
+  const envPath = resolve(APP_ROOT, '.env');
   try {
     let content = await readFile(envPath, 'utf-8');
     const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

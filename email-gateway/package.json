@@ -1,6 +1,6 @@
 {
   "name": "@aimaestro/email-gateway",
-  "version": "0.2.18",
+  "version": "0.2.19",
   "description": "Email gateway for AI Maestro - routes inbound emails (Mandrill or IMAP) to agents, sends outbound replies via Mandrill or SMTP send-as",
   "main": "src/server.ts",
   "type": "module",
@@ -11,7 +11,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test src/__tests__/*.test.ts",
     "test:guards": "node scripts/guard-mutations.mjs",
-    "build:ui": "cd ui && npm install && npm run build"
+    "build:ui": "cd ui && npm install && npm run build",
+    "build:release": "node scripts/build-release.mjs"
   },
   "dependencies": {
     "dotenv": "^16.3.1",
@@ -28,6 +29,7 @@
     "@types/node": "^24.0.0",
     "@types/nodemailer": "^8.0.2",
     "@types/smtp-server": "^3.5.13",
+    "esbuild": "0.27.2",
     "smtp-server": "3.21.12",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0"

@@ -179,7 +179,7 @@ export class ImapService {
     const lastOk = st.login.lastOkAt ? new Date(st.login.lastOkAt).getTime() : 0;
     // Outside business hours no group may be due: log in and EXAMINE anyway, so a broken login shows (spec 3.13)
     if (nothingDue && now.getTime() - lastOk < KEEPALIVE_MS) return;
-    const cred = this.d.config.mailboxCredentials[mb.credential];
+    const cred = Object.hasOwn(this.d.config.mailboxCredentials, mb.credential) ? this.d.config.mailboxCredentials[mb.credential] : undefined;
     if (!cred) return; // config validation already reported it
 
     const client = (this.d.makeClient ?? ((m, c) => new ImapFlowMailbox({ host: m.host, port: m.port, username: c.username, password: c.password })))(mb, cred);
@@ -242,7 +242,7 @@ export class ImapService {
       const until = now.getTime() + NETWORK_BACKOFF_MS[step];
       // The server's error text could echo the login: the password never reaches /health or the log
       // The password is taken out of the raw text, before errLine cuts or reflows it; /health gets the code only
-      const pw = this.d.config.mailboxCredentials[mb.credential]?.password;
+      const pw = Object.hasOwn(this.d.config.mailboxCredentials, mb.credential) ? this.d.config.mailboxCredentials[mb.credential].password : undefined;
       const e = err as { message?: unknown; code?: unknown; name?: unknown };
       const line = errLineWithout(err, pw);
       const word = (v: unknown) => (typeof v === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(v) ? v : null);
