@@ -320,6 +320,6 @@ describe('/health carries no identity (spec 3.13, section 6 point 14)', () => {
 describe('/health lists the features AI Maestro gates on', () => {
   it('names send-mode (G5) and attachments-amp (G10) beside the earlier ones', () => {
     const body = healthBody(testConfig({}), { mode: 'off' }, {} as any) as { features: string[] };
-    for (const f of ['credentials-fd', 'reload', 'test-send', 'send-cap', 'optional-authserv', 'send-mode', 'attachments-amp']) assert.ok(body.features.includes(f), f);
+    for (const f of ['credentials-fd', 'reload', 'test-send', 'send-cap', 'optional-authserv', 'send-mode', 'attachments-amp', 'oauth', 'starttls']) assert.ok(body.features.includes(f), f);
   });
 });

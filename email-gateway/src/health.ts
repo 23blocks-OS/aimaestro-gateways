@@ -240,7 +240,7 @@ export function mailHealth(i: HealthInput, conds = conditions(i)): MailHealth {
  */
 export const FEATURES = [
   'credentials-fd', 'validate-routing', 'reload', 'check-mailbox', 'test-send', 'sender-identity', 'send-cap', 'optional-authserv',
-  'send-mode', 'attachments-amp',
+  'send-mode', 'attachments-amp', 'oauth', 'starttls',
 ] as const;
 
 /** The /health answer. It has no token: counts and states only; addresses, the AI Maestro URL and tenants are in /api/config */

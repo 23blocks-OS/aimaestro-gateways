@@ -33,7 +33,7 @@ gateway versions they changed.
 - STARTTLS (G9): `imap.mailboxes.<name>.smtp.security: tls | starttls`, by port when left out (587 `starttls`, any other
   port `tls`, as before). STARTTLS is required (`requireTLS`): a server that does not offer it is refused before AUTH. The
   certificate is always checked; there is no plain-text mode. `--test-send` takes `--smtp-security`.
-- For AI Maestro's feature list (the gateway has no list of its own): this release adds `oauth` and `starttls`.
+- `/health` `features` now also lists `oauth` and `starttls`.
 ## 2026-12-17 (email-gateway: send mode per address and attachments carried by AMP, F170 G5 G10)
 
 ### email-gateway 0.2.20
