@@ -316,7 +316,8 @@ describe('one-shot command line', () => {
       [['--check-mailbox', '--host', 'imap.example.com; rm -rf /', '--user', 'u@acme.example'], /--host must be a host name/],
       [['--check-mailbox', '--host', 'imap.example.com', '--user', 'desk'], /--domain is required/],
       [[...send, '--from-name', 'Ana\r\nBcc: victim@outside.example'], /control character/],
-      [[...send, '--to', 'victim@outside.example'], /--to must be the mailbox address or on the alias's domain/],
+      [[...send, '--to', 'victim@outside.example'], /unknown argument --to/],
+      [['--test-send', 'a@acme.example', '--host', 'h.example', '--smtp-host', 's.example', '--user', 'desk'], /--user must be the mailbox address/],
       [['--test-send', 'not-an-address', '--host', 'h.example', '--smtp-host', 's.example', '--user', 'desk@acme.example'], /alias address/],
       [[...check, 'stray'], /unknown argument/],
     ] as Array<[string[], RegExp, string?]>) {

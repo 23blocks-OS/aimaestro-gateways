@@ -11,11 +11,12 @@ gateway versions they changed.
   the special-use spam folder, the header blocks of the newest N mails (never a body), and prints one JSON object:
   the authserv-ids seen, whether own-domain mail is authenticated, and the own-domain addresses in `To`, `Cc` and
   `Delivered-To` with their counts. The password comes from stdin. Changes nothing in the mailbox.
-- `--test-send <alias>` (one-shot): sends one mail from the alias to the mailbox, finds it by Message-ID, and returns
+- `--test-send <alias>` (one-shot): sends one mail from the alias to the mailbox itself (no other recipient), finds it by Message-ID, and returns
   the `From` it arrived with and whether a copy is in `\Sent`.
 - **New mailbox write, the copy in Sent:** after each SMTP send the gateway looks for the Message-ID in the `\Sent`
   folder and APPENDs the mail only when it is missing (Gmail keeps its own copy; most providers do not). One APPEND,
-  never a flag, move or delete. The `[EMAIL-SENT]` answer and the sent ledger say `Copy in Sent`. Security notes in the
+  never a flag, move or delete. It runs after the send is recorded and answered, so it never delays or repeats a send;
+  `/api/stats` reports it per send. Security notes in the
   spec (6, "Security notes, 0.2.18").
 - Threads: a reply's `References` is the replied-to mail's `references` (now given to the agent with every mail as
   `email.references`) plus `inReplyTo`, each id once, at most 20. Agents pass `references` back in `emailReply`.

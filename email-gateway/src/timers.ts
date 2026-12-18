@@ -185,8 +185,8 @@ export function shownDomain(raw: string): string {
 
 export interface LedgerEntry {
   time: string; alias: string; recipientDomain: string; transport: string; status: string;
-  /** SMTP sends since 0.2.18: the mailbox, To + Cc + Bcc, and the copy in Sent (G12, G14) */
-  mailbox?: string; recipients?: number; sentCopy?: string;
+  /** SMTP sends since 0.2.18: the mailbox and To + Cc + Bcc (G14) */
+  mailbox?: string; recipients?: number; ampMessageId?: string;
 }
 
 export function ledgerFile(stateDir: string): string {

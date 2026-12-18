@@ -4,6 +4,7 @@
  */
 
 import { readLedger, sumCounters, type LedgerEntry } from './timers.js';
+import { sentCopyOf } from './outbound.js';
 import type { ImapStatus } from './imap-service.js';
 import type { CursorState } from './imap-state.js';
 import type { GatewayConfig } from './types.js';
@@ -73,7 +74,7 @@ export function mailStats(config: GatewayConfig, imap: ImapStatus | null, nowMs:
         return { alias: l.alias, folder: l.folder, fromUid: l.fromUid, untilUid: l.untilUid, state };
       }),
       recentSends: ledger.filter((e) => e.transport === 'smtp' && ledgerMailbox(config, e) === cfg.name).slice(-RECENT_SENDS)
-        .map((e) => ({ time: e.time, alias: e.alias, status: e.status, sentCopy: e.sentCopy ?? null })),
+        .map((e) => ({ time: e.time, alias: e.alias, status: e.status, sentCopy: sentCopyOf(e.ampMessageId) ?? null })),
     };
   }
   return out;

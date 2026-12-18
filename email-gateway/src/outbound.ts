@@ -348,7 +348,7 @@ function notifySent(agent: string, inReplyTo: string | undefined): void {
 /** One line per send, either transport (spec 3.8). No subject, no body, recipient domain only. */
 function appendLedger(config: GatewayConfig, entry: {
   alias: string; recipientDomain: string; transport: 'smtp' | 'mandrill'; status: 'sent' | 'partial' | 'failed'; ampMessageId?: string;
-  mailbox?: string; recipients?: number; sentCopy?: SentCopy;
+  mailbox?: string; recipients?: number;
 }): void {
   try {
     const dir = path.resolve(config.stateDir);
@@ -476,20 +476,45 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   }
   const status = rejected.length ? 'partial' : 'sent';
   console.log(`[OUTBOUND] smtp alias=${alias} rcpt=${rcpt} result=${status}${rejected.length ? ` refused=${rejected.length}` : ''}`);
-  const sentCopy = await sentCopier(mailbox, cred, mail, alias);
-  appendLedger(config, { alias, recipientDomain: rcpt, transport: 'smtp', status, ampMessageId: msg.envelope?.id, mailbox: mailbox.name, recipients: recipientCount(reply), sentCopy });
+  appendLedger(config, { alias, recipientDomain: rcpt, transport: 'smtp', status, ampMessageId: msg.envelope?.id, mailbox: mailbox.name, recipients: recipientCount(reply) });
+  // After the ledger, and not awaited: the request finishes now, so a restart during the IMAP step cannot send it again
+  queueSentCopy(msg.envelope?.id ?? messageId, () => sentCopier(mailbox, cred, mail, alias), alias);
   notifySent(sender, reply.inReplyTo);
   logEvent('outbound', `Email sent (smtp): ${alias} -> ${rcpt}`, { from: alias, to: rcpt, ampMessageId: msg.envelope?.id, deliveryStatus: status });
   // Not retried: the accepted recipients already have it.
   await sendConfirmation(config, sender, `[EMAIL-SENT] ${subject}`,
-    `Email sent to ${reply.to}\nSubject: ${subject}\nStatus: ${status}\nTransport: smtp\nMessage-ID: ${messageId}\nCopy in Sent: ${SENT_COPY_TEXT[sentCopy]}`
+    `Email sent to ${reply.to}\nSubject: ${subject}\nStatus: ${status}\nTransport: smtp\nMessage-ID: ${messageId}`
     + (rejected.length ? `\nNot delivered to (refused by the server): ${rejected.join(', ')}` : ''));
   return {};
 }
 
-const SENT_COPY_TEXT: Record<SentCopy, string> = {
-  provider: 'yes (saved by the provider)', appended: 'yes (added by the gateway)', 'no-sent-folder': 'no (the mailbox has no Sent folder)', failed: 'no (the gateway could not add it)',
-};
+/** One Sent copy at a time (one extra IMAP connection at most), each bounded */
+const SENT_COPY_TIMEOUT_MS = 120_000;
+const SENT_COPIES_KEPT = 500;
+// shortcut: results are kept in memory for /api/stats, so a restart forgets them (shown as null); a file if the page needs them across restarts
+const sentCopyResults = new Map<string, SentCopy>();
+let sentCopyQueue: Promise<void> = Promise.resolve();
+
+function queueSentCopy(key: string, run: () => Promise<SentCopy>, alias: string): void {
+  sentCopyQueue = sentCopyQueue.then(async () => {
+    let timer: NodeJS.Timeout | undefined;
+    const r = await Promise.race([run(), new Promise<SentCopy>((res) => { timer = setTimeout(() => res('failed'), SENT_COPY_TIMEOUT_MS); })])
+      .catch((): SentCopy => 'failed').finally(() => clearTimeout(timer));
+    console.log(`[OUTBOUND] smtp alias=${alias} sent-copy=${r}`);
+    sentCopyResults.set(key, r);
+    if (sentCopyResults.size > SENT_COPIES_KEPT) sentCopyResults.delete(sentCopyResults.keys().next().value!);
+  });
+}
+
+/** The Sent copy of a send, by its AMP message id (G12); undefined while pending or forgotten */
+export function sentCopyOf(ampMessageId: string | undefined): SentCopy | undefined {
+  return ampMessageId ? sentCopyResults.get(ampMessageId) : undefined;
+}
+
+/** Tests: resolves when every queued Sent copy is done */
+export function sentCopiesIdle(): Promise<void> {
+  return sentCopyQueue;
+}
 
 /** To + Cc + Bcc (checkReply already refused anything that is not a plain address list) */
 function recipientCount(reply: EmailReplyPayload): number {
@@ -506,7 +531,7 @@ export function withSender(reply: EmailReplyPayload, sendAs: Pick<SendAsEntry, '
     ...reply,
     alias: reply.from,
     fromName: sendAs.fromName ?? reply.fromName,
-    body: sig ? `${reply.body.replace(/\s+$/, '')}\n\n-- \n${sig}\n` : reply.body,
+    body: sig ? `${reply.body.trimEnd()}\n\n-- \n${sig}\n` : reply.body,
     html: sig && reply.html ? addHtmlSignature(reply.html, sig) : reply.html,
   };
 }

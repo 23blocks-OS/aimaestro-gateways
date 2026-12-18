@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import nodemailer from 'nodemailer';
 import { SMTPServer } from 'smtp-server';
-import { scanInbox, checkReply, isAgent, hideAddresses, outboundStatus, setSentListener, setSentCopierForTests, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
+import { scanInbox, checkReply, isAgent, hideAddresses, outboundStatus, setSentListener, setSentCopierForTests, sentCopiesIdle, sentCopyOf, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
 import { setTransportFactoryForTests, sendViaSmtp, smtpMode, transportOptions, buildMail, SmtpSendError, isTransient } from '../smtp.js';
 import { MAX_REFERENCES } from '../inbound-email.js';
 import type { SentCopy } from '../sent-copy.js';
@@ -898,6 +898,14 @@ describe('threads, sender name, Sent copy and the daily cap (G11, G12, G13, G14)
     assert.match(String(mail.html), /<p>Hi<\/p><p>-- <br>Ana · AI team member, Acme<br>acme\.example<\/p><\/body>/);
   });
 
+  it('a body of whitespace does not stall the signature step', async () => {
+    const { withSender } = await import('../outbound.js');
+    const t = Date.now();
+    const out = withSender({ from: 'a@acme.example', to: OUTSIDE, subject: 's', body: `a${' '.repeat(200_000)}a${' '.repeat(10)}` }, { fromName: null, signature: 'sig' });
+    assert.ok(Date.now() - t < 1000, `${Date.now() - t} ms`);
+    assert.ok(out.body.endsWith('a\n\n-- \nsig\n'));
+  });
+
   it('an HTML signature is escaped', async () => {
     const { withSender } = await import('../outbound.js');
     const out = withSender({ from: 'a@acme.example', to: OUTSIDE, subject: 's', body: 'b', html: '<p>x</p>' }, { fromName: null, signature: '<script>alert(1)</script> & "q"' });
@@ -905,16 +913,17 @@ describe('threads, sender name, Sent copy and the daily cap (G11, G12, G13, G14)
     assert.strictEqual(out.fromName, undefined);
   });
 
-  it('after a send, the Sent copy step runs once with the mailbox login, and the ledger and the answer report it (G12)', async () => {
+  it('after a send, the Sent copy step runs once with the mailbox login, after the ledger, and /api/stats can read it (G12)', async () => {
     sentCopyAnswer = 'appended';
     request(sales({ cc: 'a@outside.example, b@outside.example', bcc: 'c@outside.example' }));
     await scanInbox(config);
+    await sentCopiesIdle();
     assert.strictEqual(sentCopies.length, 1);
     assert.deepStrictEqual({ ...sentCopies[0], messageId: undefined }, { mailbox: 'acme-desk', user: 'desk@acme.example', messageId: undefined });
     assert.match(received[0], new RegExp(`^Message-ID: ${sentCopies[0].messageId}$`, 'm'));
     const [l] = ledger();
-    assert.deepStrictEqual([l.mailbox, l.recipients, l.sentCopy, l.status], ['acme-desk', 4, 'appended', 'sent']);
-    assert.match(lastConfirmation().message, /Copy in Sent: yes \(added by the gateway\)/);
+    assert.deepStrictEqual([l.mailbox, l.recipients, l.status], ['acme-desk', 4, 'sent']);
+    assert.strictEqual(sentCopyOf(l.ampMessageId), 'appended');
     assertCleanLogs();
   });
 
@@ -922,9 +931,9 @@ describe('threads, sender name, Sent copy and the daily cap (G11, G12, G13, G14)
     sentCopyAnswer = 'failed';
     request(sales());
     await scanInbox(config);
+    await sentCopiesIdle();
     assert.match(lastConfirmation().subject, /^\[EMAIL-SENT\]/);
-    assert.match(lastConfirmation().message, /Copy in Sent: no/);
-    assert.strictEqual(ledger()[0].sentCopy, 'failed');
+    assert.strictEqual(sentCopyOf(ledger()[0].ampMessageId), 'failed');
   });
 
   it('no Sent copy step for a send the server refused', async () => {

@@ -1148,16 +1148,19 @@ For the next review. Each point names the code and the test that holds it.
   Nothing else is written: no flag on an existing mail, no move, copy, expunge, delete or new folder (no `\Sent`
   folder means no copy). The APPEND is a method of `SentCopyMailbox` (`sent-copy.ts`), a subclass the poll never
   builds: the poll's `ImapFlowMailbox` has no write method. A resend with the same `Message-ID` finds the copy and
-  adds no second one. A failed copy is logged without the password or addresses and never fails the send. Tests:
+  adds no second one. The step runs after the send is in the ledger and answered, from a queue (one at a time, each
+  cut at 2 minutes), so a restart during it cannot send the mail twice. Accepted risks: a provider that files its own
+  copy more than 5 seconds after the send gets a second copy; the result is kept in memory only (`/api/stats` shows
+  `null` after a restart). A failed copy is logged without the password or addresses and never fails the send. Tests:
   `mailbox-tools.test.ts` "the Sent copy (G12)" (fake IMAP with `appendable`, violations empty, no STORE, COPY,
   MOVE, EXPUNGE, CREATE, DELETE or SELECT), `outbound-smtp.test.ts` "after a send, the Sent copy step runs once",
   guard row "G12".
-- **One-shot `--test-send` (G6 c)** sends one fixed text mail from the alias to the mailbox (`--to` must be the login
-  or an address on the alias's domain: it cannot mail anyone else), then reads one header block by `Message-ID` and
+- **One-shot `--test-send` (G6 c)** sends one fixed text mail from the alias to the mailbox (the login, which must be
+  an address; there is no recipient flag, so it cannot mail anyone else), then reads one header block by `Message-ID` and
   runs the Sent copy step above. It is run by the operator's settings page with the mailbox password; it does not go
   through `send_as`, `live_aliases` or `allowed_recipients`, which are for agents. Every flag value is refused with a
   control character; host names must be host names; the sender name and signature go to nodemailer as structured
-  fields. Tests: `mailbox-tools.test.ts` "--test-send", "refuses what could go wrong", guard row "G6: test-send".
+  fields. Tests: `mailbox-tools.test.ts` "--test-send", "refuses what could go wrong", and "refuses what could go wrong" (`--to` is unknown).
 - **One-shot `--check-mailbox` (G6 a)** is read-only: EXAMINE, `BODY.PEEK[HEADER]` of at most 1000 mails, never a
   body. Its answer holds own-domain addresses and counts, authserv-ids and folder names: no subject, no outside
   address. Test: "reports folders, spam and Sent ..." (no body fetch, no outside address, no violation).
@@ -1175,7 +1178,9 @@ For the next review. Each point names the code and the test that holds it.
   not passed on). `/health` is unchanged and still names no address. Test: `mail-stats.test.ts`.
 - **Daily cap (G14)**: `max_sends_per_day` counts sent and partial SMTP sends of the last 24 hours from the sent ledger
   (lines from before 0.2.18 are matched to their mailbox through `send_as`). Accepted limit: the ledger is read on each
-  send (it is pruned to 35 days). Test: "refuses the next send once the mailbox reached max_sends_per_day", guard row
+  send (it is pruned to 35 days). It counts mails, not recipients; a partial send counts its refused recipients;
+  pre-0.2.18 lines count one recipient; `--test-send` mails are not counted. `imapBytesRead` is approximate: a body
+  is counted when its read starts, and a header block over the cap counts 0. Test: "refuses the next send once the mailbox reached max_sends_per_day", guard row
   "G14".
 
 ## 7. Per-company setup checklist

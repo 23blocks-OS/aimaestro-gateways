@@ -156,10 +156,13 @@ mailboxes:
   the folder flagged `\Sent` (twice, 5 seconds apart) and, only when it is not there (Gmail files its own; most
   providers do not), APPENDs the mail as sent (without Bcc), flagged `\Seen`. That APPEND is the gateway's only write
   to a mailbox: it never flags, moves, copies or deletes a mail, and never makes a folder (no `\Sent` folder: no
-  copy). A failed copy never fails the send. The answer to the agent and the ledger say `Copy in Sent`:
-  `provider`, `appended`, `no-sent-folder` or `failed`.
+  copy). The step runs after the send is recorded and answered (one at a time, at most 2 minutes each), so it never
+  delays or fails a send, and a restart during it cannot send the mail again. `/api/stats` `recentSends[].sentCopy`
+  says `provider`, `appended`, `no-sent-folder`, `failed`, or `null` (pending, or from before the last restart).
 - **Daily cap** (optional, per mailbox): `max_sends_per_day` refuses an SMTP send once the mailbox sent that many mails
   in the last 24 hours (sent and partial sends in the ledger), with `[EMAIL-FAILED]` "daily send limit reached ...".
+  It counts mails, not recipients (Google also caps recipients: `/api/stats` shows them); `--test-send` mails are
+  not counted.
   Set it under the provider's own limit (Google: 2,000 a day), so the provider never stops the mailbox.
 - A 5xx answer, a refused login or a TLS/certificate error: `[EMAIL-FAILED]` at once. A recipient refused while the
   others were accepted is named in `[EMAIL-SENT]` (status `partial`). A 4xx, a timeout or a lost connection: the request moves
@@ -231,12 +234,12 @@ none of them.
 
 ```bash
 printf '%s' "$PASSWORD" | node --import tsx src/server.ts --test-send sales@acme.example --host imap.gmail.com \
-  --smtp-host smtp.gmail.com --user desk@acme.example [--port 993] [--smtp-port 465] [--to desk@acme.example] \
+  --smtp-host smtp.gmail.com --user desk@acme.example [--port 993] [--smtp-port 465] \
   [--from-name "Ana from Acme"] [--signature "Ana · AI team member, Acme"] [--folder INBOX] [--wait-seconds 60]
 ```
 
-Sends one mail from the alias to the mailbox (`--to`: the user by default; only the user or an address on the alias's
-domain), looks for it by `Message-ID` in the folder and the spam folder every 3 seconds until `--wait-seconds`, then
+Sends one mail from the alias to the mailbox itself (`--user`, which must be its address; there is no other
+recipient), looks for it by `Message-ID` in the folder and the spam folder every 3 seconds until `--wait-seconds`, then
 makes sure a copy is in `\Sent` exactly as after every send (one APPEND only when the provider kept none).
 
 ```json

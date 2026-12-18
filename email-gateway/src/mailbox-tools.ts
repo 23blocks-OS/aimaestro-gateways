@@ -10,7 +10,7 @@
  *     header blocks (BODY.PEEK[HEADER], never a body) of the newest N mails, signs out. Changes nothing.
  *
  *   --test-send <alias> --host <imap host> [--port 993] --smtp-host <host> [--smtp-port 465] --user <login>
- *               [--to <mailbox address>] [--from-name <name>] [--signature <text>] [--wait-seconds 60]
+ *               [--from-name <name>] [--signature <text>] [--wait-seconds 60]
  *     Sends one mail from the alias to the mailbox itself, finds it by Message-ID in the folder or the spam folder,
  *     returns the From it arrived with, and makes sure a copy is in \Sent (the same step as every send, G12: one
  *     APPEND when the provider kept none).
@@ -175,7 +175,7 @@ export async function testSend(input: TestSendInput, test: ImapTestOptions = {},
 
 const FLAGS: Record<string, string[]> = {
   '--check-mailbox': ['--host', '--port', '--user', '--folder', '--domain', '--headers'],
-  '--test-send': ['--host', '--port', '--smtp-host', '--smtp-port', '--user', '--to', '--from-name', '--signature', '--folder', '--wait-seconds'],
+  '--test-send': ['--host', '--port', '--smtp-host', '--smtp-port', '--user', '--from-name', '--signature', '--folder', '--wait-seconds'],
 };
 
 export function isToolCommand(argv: string[]): boolean {
@@ -222,10 +222,9 @@ export function parseToolArgs(argv: string[], password: string): { kind: 'check'
   }
   const alias = (f['--test-send'] ?? '').toLowerCase();
   if (!ADDRESS.test(alias)) throw new UsageError('--test-send needs the alias address');
-  const to = (f['--to'] ?? user).toLowerCase();
-  if (!ADDRESS.test(to)) throw new UsageError('--to must be the mailbox address (--user is not one)');
-  // Only to the mailbox itself or the alias's own domain: the test never mails anyone else
-  if (to !== user.toLowerCase() && domainOf(to) !== domainOf(alias)) throw new UsageError('--to must be the mailbox address or on the alias\'s domain');
+  // Only to the mailbox itself (its login): the test never mails anyone else
+  const to = user.toLowerCase();
+  if (!ADDRESS.test(to)) throw new UsageError('--user must be the mailbox address for --test-send');
   const text = (name: string, max: number) => {
     const v = f[name]?.trim();
     if (v === undefined) return null;
@@ -251,16 +250,20 @@ async function readStdin(): Promise<string> {
 
 /** Run one command, print its JSON, exit. Never prints the password. */
 export async function runTool(argv: string[]): Promise<void> {
+  let printed = false;
   const print = (r: ToolResult, code: number) => {
+    if (printed) return;
+    printed = true;
     process.stdout.write(JSON.stringify(r) + '\n', () => process.exit(code));
   };
+  // A caller or server that never answers must not leave AI Maestro waiting (armed before stdin is read)
+  const timeout = (ms: number) => setTimeout(() => print({ ok: false, error: 'timeout', message: `no answer in ${ms / 1000} s` }, 1), ms).unref();
+  const timer = timeout(120_000);
   let password = '';
   try {
     password = await readStdin();
     const parsed = parseToolArgs(argv, password);
-    const limitMs = (parsed.kind === 'send' ? parsed.input.waitMs : 0) + 120_000;
-    // A server that never answers must not leave AI Maestro waiting
-    setTimeout(() => print({ ok: false, error: 'timeout', message: `no answer in ${limitMs / 1000} s` }, 1), limitMs).unref();
+    if (parsed.kind === 'send') { clearTimeout(timer); timeout(parsed.input.waitMs + 120_000); }
     const r = parsed.kind === 'check' ? await checkMailbox(parsed.input) : await testSend(parsed.input);
     print(r, r.ok ? 0 : 1);
   } catch (err) {

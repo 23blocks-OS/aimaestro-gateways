@@ -49,7 +49,7 @@ describe('/api/stats per mailbox (G6 b, G12, G14)', () => {
     fs.mkdirSync(config.stateDir, { recursive: true });
     fs.writeFileSync(path.join(config.stateDir, 'sent-ledger.jsonl'), [
       { time: at(25).toISOString(), alias: 'sales@acme.example', recipientDomain: 'outside.example', transport: 'smtp', status: 'sent', mailbox: 'acme-desk', recipients: 9 },
-      { time: at(2).toISOString(), alias: 'sales@acme.example', recipientDomain: 'outside.example', transport: 'smtp', status: 'sent', mailbox: 'acme-desk', recipients: 3, sentCopy: 'appended' },
+      { time: at(2).toISOString(), alias: 'sales@acme.example', recipientDomain: 'outside.example', transport: 'smtp', status: 'sent', mailbox: 'acme-desk', recipients: 3 },
       { time: at(1).toISOString(), alias: 'sales@acme.example', recipientDomain: 'outside.example', transport: 'smtp', status: 'failed', mailbox: 'acme-desk' },
       // Before 0.2.18: no mailbox and no count; send_as says the mailbox, one recipient
       { time: at(1).toISOString(), alias: 'sales@acme.example', recipientDomain: 'outside.example', transport: 'smtp', status: 'partial' },
@@ -69,7 +69,7 @@ describe('/api/stats per mailbox (G6 b, G12, G14)', () => {
       ['quotes@acme.example', 'refused'],
       ['default', 'waiting'],
     ]);
-    assert.deepStrictEqual(s.recentSends.map((r) => [r.status, r.sentCopy]), [['sent', 'appended'], ['failed', null], ['partial', null]]);
+    assert.deepStrictEqual(s.recentSends.map((r) => [r.status, r.sentCopy]), [['sent', null], ['failed', null], ['partial', null]]);
     assert.ok(!JSON.stringify(s).includes('outside.example'), 'no recipient or sender domain');
   });
 
