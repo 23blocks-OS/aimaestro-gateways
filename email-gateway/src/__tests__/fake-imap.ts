@@ -33,6 +33,8 @@ export interface FakeImapOptions {
   stallMidFetch?: boolean;
   /** The Sent copy (G12): APPEND to an existing folder is taken and recorded in `appended`, not a violation */
   appendable?: boolean;
+  /** XOAUTH2 (G1): advertise AUTH=XOAUTH2 and SASL-IR, and take these access tokens (each seen one is in `tokensSeen`) */
+  accessTokens?: string[];
 }
 
 const STOP = Symbol('stop');
@@ -43,16 +45,19 @@ export async function fakeImap(opts: FakeImapOptions) {
   const violations: string[] = [];
   const appended: Array<{ folder: string; flags: string; raw: Buffer }> = [];
   let logins = 0;
+  const tokensSeen: string[] = [];
+  const caps = `IMAP4rev1 LITERAL+${opts.accessTokens ? ' AUTH=XOAUTH2 SASL-IR' : ''}`;
 
   const server = tls.createServer({ key: TEST_KEY, cert: TEST_CA }, (sock) => {
     let selected: FakeFolder | null = null;
     let stalled = false;
     let buf = Buffer.alloc(0);
+    let authFailTag: string | null = null;
     const send = (s: string | Buffer) => {
       if (opts.debug) console.error('S:', String(s).slice(0, 200));
       sock.write(s);
     };
-    send('* OK [CAPABILITY IMAP4rev1 LITERAL+] fake IMAP ready\r\n');
+    send(`* OK [CAPABILITY ${caps}] fake IMAP ready\r\n`);
 
     const literal = (b: Buffer) => Buffer.concat([Buffer.from(`{${b.length}}\r\n`), b]);
 
@@ -121,6 +126,8 @@ export async function fakeImap(opts: FakeImapOptions) {
     const handle = (line: string) => {
       if (opts.debug) console.error('C:', line.slice(0, 200));
       if (stalled) return;
+      // XOAUTH2 failure: the client answers the error continuation with an empty line, then gets NO
+      if (authFailTag !== null) { const t = authFailTag; authFailTag = null; return send(`${t} NO [AUTHENTICATIONFAILED] invalid token\r\n`); }
       const m = /^(\S+)\s+(\S+)\s*(.*)$/.exec(line);
       if (!m) return;
       const [, tag, cmdRaw, rest] = m;
@@ -133,7 +140,20 @@ export async function fakeImap(opts: FakeImapOptions) {
         args = mm[2];
         uidCmd = true;
       }
-      commands.push(`${uidCmd ? 'UID ' : ''}${cmd} ${cmd === 'LOGIN' ? '***' : args}`.trim());
+      commands.push(`${uidCmd ? 'UID ' : ''}${cmd} ${cmd === 'LOGIN' || cmd === 'AUTHENTICATE' ? '***' : args}`.trim());
+      if (cmd === 'AUTHENTICATE' && opts.accessTokens) {
+        const [mech, b64 = ''] = args.split(/\s+/);
+        const fields = Buffer.from(b64, 'base64').toString('utf8').split('\x01');
+        const user = fields.find((x) => x.startsWith('user='))?.slice(5);
+        const tok = fields.find((x) => x.startsWith('auth=Bearer '))?.slice(12) ?? '';
+        tokensSeen.push(tok);
+        if (mech.toUpperCase() === 'XOAUTH2' && user === (opts.user ?? 'desk@acme.example') && opts.accessTokens.includes(tok)) {
+          logins++;
+          return send(`${tag} OK [CAPABILITY ${caps}] authenticated\r\n`);
+        }
+        authFailTag = tag;
+        return send(`+ ${Buffer.from('{"status":"401","schemes":"bearer"}').toString('base64')}\r\n`);
+      }
       if (cmd === 'APPEND' && opts.appendable) {
         // The literal was folded into the line as a JSON string (see the reader below)
         const am = /^("(?:[^"\\]|\\.)*"|\S+)\s+(?:\(([^)]*)\)\s+)?("(?:[^"\\]|\\.)*")$/s.exec(args.trim());
@@ -153,7 +173,7 @@ export async function fakeImap(opts: FakeImapOptions) {
       }
       switch (cmd) {
         case 'CAPABILITY':
-          send('* CAPABILITY IMAP4rev1 LITERAL+\r\n');
+          send(`* CAPABILITY ${caps}\r\n`);
           return send(`${tag} OK done\r\n`);
         case 'LOGIN': {
           const parts = args.match(/"(?:[^"\\]|\\.)*"|\S+/g) ?? [];
@@ -263,6 +283,7 @@ export async function fakeImap(opts: FakeImapOptions) {
     commands,
     violations,
     appended,
+    tokensSeen,
     get logins() { return logins; },
     close: () => new Promise<void>((r) => server.close(() => r())),
   };

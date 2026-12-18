@@ -40,7 +40,7 @@ import { fetchRoute, signRoute } from './amp-sign.js';
 import { buildAddress, fetchEmailIndex, senderMatches } from './router.js';
 import { referenceIds } from './inbound-email.js';
 import {
-  buildMail, newMessageId, sendViaSmtp, smtpCredential, smtpMode, type SmtpCredential, type SmtpSendError,
+  buildMail, credentialSecrets, newMessageId, sendViaSmtp, smtpCredential, smtpMode, type SmtpCredential, type SmtpSendError,
 } from './smtp.js';
 import { ensureSentCopy, rawMessage, SentCopyMailbox, type SentCopy } from './sent-copy.js';
 import { checkAmpAttachments, fetchAmpAttachments } from './amp-attachments.js';
@@ -598,12 +598,12 @@ type SentCopier = (mailbox: MailboxConfig, cred: SmtpCredential, mail: ReturnTyp
 
 /** G12: one IMAP connection after the send; a failure is logged and reported, never fails the send */
 const realSentCopier: SentCopier = async (mailbox, cred, mail, alias) => {
-  const client = new SentCopyMailbox({ host: mailbox.host, port: mailbox.port, username: cred.user, password: cred.pass });
+  const client = new SentCopyMailbox({ host: mailbox.host, port: mailbox.port, username: cred.user, password: cred.pass, token: cred.token });
   try {
     await client.connect();
     return await ensureSentCopy(client, () => rawMessage(mail), mail.messageId);
   } catch (err) {
-    console.error(`[OUTBOUND] smtp alias=${alias} mailbox=${mailbox.name} copy in Sent failed: ${hideAddresses(errLineWithout(err, cred.pass))}`);
+    console.error(`[OUTBOUND] smtp alias=${alias} mailbox=${mailbox.name} copy in Sent failed: ${hideAddresses(errLineWithout(err, credentialSecrets(cred)))}`);
     return 'failed';
   } finally {
     await client.close();

@@ -301,7 +301,7 @@ describe('one-shot command line', () => {
     assert.strictEqual(r.kind, 'send');
     assert.deepStrictEqual(r.input, {
       account: { host: 'imap.example.com', port: 993, username: 'desk@acme.example', password: 'pw' },
-      smtp: { host: 'smtp.example.com', port: 465 }, alias: 'sales@acme.example', to: 'desk@acme.example',
+      smtp: { host: 'smtp.example.com', port: 465, security: 'tls' }, alias: 'sales@acme.example', to: 'desk@acme.example',
       fromName: 'Ana from Acme', signature: null, folder: 'INBOX', waitMs: 30_000,
     });
   });

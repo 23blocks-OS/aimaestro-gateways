@@ -9,6 +9,8 @@
  *   - mailbox: anything inside one mailbox (or its credential)                  -> that mailbox does not start
  */
 
+import { parseOAuth, TokenSource } from './oauth.js';
+
 export interface FromRule {
   /** Exact address ("noreply@example.com") or "@domain" for exactly that domain */
   from: string;
@@ -71,8 +73,8 @@ export interface MailboxConfig {
   /** Extra agents told about a bounce or a complaint on this mailbox, besides the owner */
   alerts: { bounce: string[]; complaint: string[] };
   limits: MailLimits;
-  /** SMTP host for send-as through this mailbox (implicit TLS); null: no send-as through it */
-  smtp: { host: string; port: number } | null;
+  /** SMTP host for send-as through this mailbox (implicit TLS, or STARTTLS with TLS required, G9); null: no send-as through it */
+  smtp: { host: string; port: number; security: SmtpSecurity } | null;
   /** Cut-over (spec section 8): aliases live on the gateway from a UID; an `untilUid` means rolled back */
   liveAliases: { alias: string; fromUid: number; untilUid: number | null; folder: string }[];
 }
@@ -97,6 +99,11 @@ export interface MailLimits {
   /** Spoofed-mail records kept in state per mailbox; the oldest are dropped and counted */
   maxSpoofedRecords: number;
 }
+
+/** G9: implicit TLS (465) or STARTTLS with TLS required (587); never plain text */
+export type SmtpSecurity = 'tls' | 'starttls';
+/** 587 is the submission port (STARTTLS); every other port keeps implicit TLS, as before 0.2.21 */
+export const defaultSmtpSecurity = (port: number): SmtpSecurity => (port === 587 ? 'starttls' : 'tls');
 
 export interface SendAsEntry {
   mailbox: string;
@@ -167,7 +174,8 @@ export interface RoutingConfig {
   allowedRecipients?: string[];
 }
 
-export interface MailboxCredential { username: string; password: string }
+/** An app password, or (G1) an OAuth sign-in: then `password` is empty and `token` renews the access token */
+export interface MailboxCredential { username: string; password: string; token?: TokenSource }
 
 export const DEFAULT_LIMITS: MailLimits = {
   maxFetchBytes: 25 * 1024 * 1024,
@@ -419,10 +427,14 @@ function parseMailbox(
 
   let smtp: MailboxConfig['smtp'] = null;
   if (raw.smtp !== undefined) {
-    if (!isObj(raw.smtp)) throw new ConfigError(`${where}.smtp must be { host, port }`);
-    knownKeys(raw.smtp, ['host', 'port'], `${where}.smtp`);
+    if (!isObj(raw.smtp)) throw new ConfigError(`${where}.smtp must be { host, port, security? }`);
+    knownKeys(raw.smtp, ['host', 'port', 'security'], `${where}.smtp`);
     if (typeof raw.smtp.host !== 'string' || !raw.smtp.host.trim()) throw new ConfigError(`${where}.smtp.host is required`);
-    smtp = { host: raw.smtp.host.trim(), port: positiveInt(raw.smtp.port, 465, `${where}.smtp.port`) };
+    const smtpPort = positiveInt(raw.smtp.port, 465, `${where}.smtp.port`);
+    if (raw.smtp.security !== undefined && raw.smtp.security !== 'tls' && raw.smtp.security !== 'starttls') {
+      throw new ConfigError(`${where}.smtp.security must be tls or starttls (there is no plain-text mode)`);
+    }
+    smtp = { host: raw.smtp.host.trim(), port: smtpPort, security: raw.smtp.security ?? defaultSmtpSecurity(smtpPort) };
   }
 
   if (raw.live_aliases !== undefined && !Array.isArray(raw.live_aliases)) throw new ConfigError(`${where}.live_aliases must be a list`);
@@ -684,7 +696,12 @@ export function parseMailboxCredentials(raw: unknown): Record<string, MailboxCre
   for (const [name, c] of Object.entries(raw)) {
     if (!isObj(c)) continue;
     const password = c.app_password ?? c.password;
-    if (typeof c.username === 'string' && c.username && typeof password === 'string' && password) {
+    if (typeof c.username !== 'string' || !c.username) continue;
+    // Either an app password or an OAuth sign-in (G1), never both: which one would be used must not be a guess
+    if (c.oauth !== undefined) {
+      const oauth = password === undefined ? parseOAuth(c.oauth) : null;
+      if (oauth) out[name] = { username: c.username, password: '', token: new TokenSource(name, oauth) };
+    } else if (typeof password === 'string' && password) {
       out[name] = { username: c.username, password };
     }
   }
@@ -695,7 +712,7 @@ export function parseMailboxCredentials(raw: unknown): Record<string, MailboxCre
 export function requireCredentials(imap: ImapConfig, creds: Record<string, MailboxCredential>): void {
   imap.mailboxes = imap.mailboxes.filter((mb) => {
     if (Object.hasOwn(creds, mb.credential)) return true;
-    imap.mailboxErrors[mb.name] = `imap.mailboxes.${mb.name}: credential "${mb.credential}" is not in the credentials file (mailboxes.${mb.credential}.username and app_password)`;
+    imap.mailboxErrors[mb.name] = `imap.mailboxes.${mb.name}: credential "${mb.credential}" is not in the credentials file (mailboxes.${mb.credential}.username and app_password, or username and oauth)`;
     return false;
   });
 }

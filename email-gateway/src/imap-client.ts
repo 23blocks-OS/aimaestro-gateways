@@ -10,6 +10,7 @@
 
 import { ImapFlow } from 'imapflow';
 import type { Readable } from 'stream';
+import type { TokenSource } from './oauth.js';
 
 export interface FolderInfo { uidValidity: number; uidNext: number }
 
@@ -47,6 +48,8 @@ export interface ImapAccount {
   port: number;
   username: string;
   password: string;
+  /** G1: sign in with XOAUTH2 (an access token from this source) instead of the password */
+  token?: TokenSource;
 }
 
 /** Test seam: extra TLS options (a test CA). Never set from configuration: TLS is always verified. */
@@ -64,11 +67,23 @@ export class ImapFlowMailbox implements MailboxClient {
   }
 
   async connect(): Promise<void> {
+    const token = this.account.token;
+    try {
+      await this.open(token ? await token.accessToken() : undefined);
+    } catch (err) {
+      if (!token || !isAuthFailure(err)) throw err;
+      // The server refused the access token (revoked early, or the clock is off): renew it once
+      this.client?.close();
+      await this.open(await token.accessToken(true));
+    }
+  }
+
+  private async open(accessToken: string | undefined): Promise<void> {
     this.client = new ImapFlow({
       host: this.account.host,
       port: this.account.port,
       secure: true,
-      auth: { user: this.account.username, pass: this.account.password },
+      auth: accessToken ? { user: this.account.username, accessToken } : { user: this.account.username, pass: this.account.password },
       tls: { rejectUnauthorized: true, minVersion: 'TLSv1.2', ...(this.test.ca ? { ca: this.test.ca } : {}), ...(this.test.servername ? { servername: this.test.servername } : {}) },
       logger: false,
       disableAutoIdle: true,

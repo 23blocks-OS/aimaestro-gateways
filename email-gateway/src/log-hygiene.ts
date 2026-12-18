@@ -12,12 +12,14 @@
 
 const MAX_ERR_LINE = 300;
 
-/** errLine with a secret taken out of the raw text first, before the line is cut or its spaces folded */
-export function errLineWithout(err: unknown, secret: string | undefined): string {
-  if (!secret) return errLine(err);
+/** errLine with the secrets taken out of the raw text first, before the line is cut or its spaces folded */
+export function errLineWithout(err: unknown, secret: string | string[] | undefined): string {
+  const secrets = (Array.isArray(secret) ? secret : [secret]).filter((s): s is string => !!s);
+  if (secrets.length === 0) return errLine(err);
+  const hide = (t: string) => secrets.reduce((acc, s) => acc.split(s).join('***'), t);
   const e = err as { message?: unknown; code?: unknown; data?: unknown } | null;
   const message = typeof e === 'object' && e !== null ? e.message : err;
-  return errLine({ message: String(message ?? '').split(secret).join('***'), code: e?.code, data: e?.data }).split(secret).join('***');
+  return hide(errLine({ message: hide(String(message ?? '')), code: e?.code, data: e?.data }));
 }
 
 /** Collapse any thrown value to a single line of at most 300 characters. No stack. */

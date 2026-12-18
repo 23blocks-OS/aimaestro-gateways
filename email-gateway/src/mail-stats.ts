@@ -5,6 +5,7 @@
 
 import { readLedger, sumCounters, type LedgerEntry } from './timers.js';
 import { sentCopyOf } from './outbound.js';
+import { OAUTH_REVOKED } from './oauth.js';
 import type { ImapStatus } from './imap-service.js';
 import type { CursorState } from './imap-state.js';
 import type { GatewayConfig } from './types.js';
@@ -37,6 +38,8 @@ function perAlias(c: Record<string, number>, kind: string): Record<string, numbe
 export type LiveState = 'accepted' | 'refused' | 'waiting';
 
 export interface MailboxStats {
+  /** Why the mailbox is stopped until a restart: oauth-revoked (sign in again) or first-run-refused; null while it runs */
+  error: string | null;
   last24h: { mailsSent: number; recipientsSent: number; imapBytesRead: number };
   maxSendsPerDay: number | null;
   /** Mail that would have been delivered to an alias that is not live (Trial), last 24 hours */
@@ -60,11 +63,14 @@ export function mailStats(config: GatewayConfig, imap: ImapStatus | null, nowMs:
   const shadow = all.filter((e) => e.status === 'shadow');
   const out: Record<string, MailboxStats> = {};
   for (const cfg of config.routing.imap?.mailboxes ?? []) {
-    const st = imap?.mailboxes.find((m) => m.cfg.name === cfg.name)?.st ?? null;
+    const status = imap?.mailboxes.find((m) => m.cfg.name === cfg.name);
+    const st = status?.st ?? null;
     const c = st ? sumCounters(st.counters, from, nowMs) : {};
     const sent = sentThrough(config, ledger, cfg.name);
     const cursors = Object.entries(st?.cursors ?? {}) as Array<[string, CursorState]>;
     out[cfg.name] = {
+      // The credential itself: a send can find the revoked sign-in while IMAP is off
+      error: config.mailboxCredentials[cfg.credential]?.token?.revoked || status?.stopped === OAUTH_REVOKED ? OAUTH_REVOKED : status?.stopped ? 'first-run-refused' : null,
       last24h: { mailsSent: sent.mails, recipientsSent: sent.recipients, imapBytesRead: c['imap-bytes'] ?? 0 },
       maxSendsPerDay: cfg.limits.maxSendsPerDay,
       trial: perAlias(c, 'not-live'),

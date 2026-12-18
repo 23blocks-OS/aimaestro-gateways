@@ -3,6 +3,37 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-17 (email-gateway: sign in with Google and Microsoft, SMTP on 587, F170 G1 G9)
+
+### email-gateway 0.2.21
+
+- OAuth (G1): a mailbox credential may be `{username, oauth: {provider: google|microsoft, client_id, client_secret?,
+  refresh_token, tenant?}}` instead of `{username, app_password}` (never both). IMAP signs in with XOAUTH2 (imapflow
+  `accessToken`) and SMTP with XOAUTH2 (nodemailer). The gateway renews the access token itself from the refresh token
+  (Google `https://oauth2.googleapis.com/token`; Microsoft `https://login.microsoftonline.com/<tenant|common|organizations>/oauth2/v2.0/token`
+  with `IMAP.AccessAsUser.All`, `SMTP.Send` and `offline_access`), 5 minutes before it expires and once when a server
+  refuses it (IMAP, the Sent copy and SMTP, whether the server answers with a 334 challenge or a 535). One refresh at
+  a time per credential, so a rotating refresh token is never sent twice. The tenant must be a plain name.
+- A refresh token the provider rotates (Microsoft) is kept in memory and written as one JSON line
+  `{"credential":"<name>","refresh_token":"..."}` to the descriptor `TOKEN_UPDATES_FD` (3 or more) when it is set.
+  The descriptor is checked once at start (it must be an open pipe, socket or file, so a number that was not
+  inherited can never name one of the gateway's own sockets) and taken out of the environment.
+- A server that refuses every token (SMTP AUTH off for the mailbox) costs at most one forced refresh per 30 seconds,
+  not one per send. Only an unreachable token endpoint is a send retry; a refused client (`invalid_client`) fails.
+- `invalid_grant` stops the mailbox with the code `oauth-revoked`: `/health` `mail.mailboxes.<name>.errors`
+  (`{path: "login", code: "oauth-revoked"}`, state `stopped`), and `/api/stats` `mailboxes.<name>.error` (new field:
+  `oauth-revoked`, `first-run-refused` or `null`). No more polls or token requests until a restart; a send through it
+  fails at once with `[EMAIL-FAILED]`, not as a retry. The token endpoint out of reach is a retry.
+- No token, client secret or token-endpoint answer is logged: errors carry the provider's `error` code only, and every
+  error line has the refresh token, client secret and access token taken out.
+- `--check-mailbox` and `--test-send` take `--credential-stdin`: stdin holds one credentials entry as JSON (either
+  shape) instead of a bare password, and `--user` may be left out (if given, it must match). The bare password on stdin
+  still works. A rotated token goes to `TOKEN_UPDATES_FD` as `{"credential":"stdin",...}`. New error codes:
+  `oauth-revoked`, `oauth-error`, `oauth-network`.
+- STARTTLS (G9): `imap.mailboxes.<name>.smtp.security: tls | starttls`, by port when left out (587 `starttls`, any other
+  port `tls`, as before). STARTTLS is required (`requireTLS`): a server that does not offer it is refused before AUTH. The
+  certificate is always checked; there is no plain-text mode. `--test-send` takes `--smtp-security`.
+- `/health` `features` now also lists `oauth` and `starttls`.
 ## 2026-12-17 (email-gateway: send mode per address and attachments carried by AMP, F170 G5 G10)
 
 ### email-gateway 0.2.20

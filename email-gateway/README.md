@@ -137,7 +137,9 @@ imap:
   mailboxes:
     acme-desk:
       credential: acme-desk                       # a key under mailboxes: in the credentials file
-      smtp: { host: smtp.gmail.com, port: 465 }   # required for send-as through this mailbox; implicit TLS
+      smtp: { host: smtp.gmail.com, port: 465 }   # required for send-as through this mailbox
+      # security: tls (implicit TLS, the default on any port but 587) or starttls (TLS required, the default on 587,
+      # e.g. smtp.office365.com). The certificate is always checked; there is no plain-text mode.
       max_sends_per_day: 1800                     # optional: SMTP sends in any 24 hours
       live_aliases:                               # in live mode, only these aliases send; each must be in a group
         - { alias: sales@acme.example, from_uid: 48390 }
@@ -153,7 +155,24 @@ mailboxes:
   acme-desk:
     username: desk@acme.example
     app_password: "..."
+  acme-people:                       # or sign in with Google or Microsoft (XOAUTH2), never both in one entry
+    username: people@acme.example
+    oauth:
+      provider: microsoft            # google or microsoft
+      client_id: "..."
+      client_secret: "..."           # optional: a Microsoft public client (PKCE) has none
+      refresh_token: "..."
+      tenant: organizations          # Microsoft only: a tenant id or domain, common (default) or organizations
 ```
+
+- **OAuth (XOAUTH2)**: the gateway renews the access token itself from the refresh token (Google
+  `oauth2.googleapis.com/token`; Microsoft `login.microsoftonline.com/<tenant>/oauth2/v2.0/token` with the scopes
+  `IMAP.AccessAsUser.All`, `SMTP.Send` and `offline_access`), 5 minutes before it expires, and once more when a server
+  refuses it. One refresh at a time per credential. A new refresh token from the provider (Microsoft rotates them) is
+  kept in memory and, when `TOKEN_UPDATES_FD` is set, written there as one line
+  `{"credential":"<name>","refresh_token":"..."}` for the process that stores it. When the provider answers
+  `invalid_grant`, the mailbox stops with the code `oauth-revoked` (in `/health` and `/api/stats`) until a restart with
+  a new sign-in; sends through it fail at once. No token, secret or token-endpoint answer is logged.
 
 - Checked by `mail-config.ts` at start and on reload: a `send_as` entry whose mailbox is unknown or invalid, has no
   `smtp`, or has no agents is left out with one `[CONFIG]` line (that alias cannot send by SMTP); a bad `smtp` or
@@ -217,6 +236,7 @@ and counts only: no subject, body, sender or recipient address. `/health` never 
 
 ```json
 {
+  "error": null,
   "last24h": { "mailsSent": 34, "recipientsSent": 51, "imapBytesRead": 120000000 },
   "maxSendsPerDay": 1800,
   "trial": { "sales@acme.example": 9, "default": 3 },
@@ -230,15 +250,20 @@ and counts only: no subject, body, sender or recipient address. `/health` never 
 `trial`: mail that would have gone to an agent if the alias were live. `liveAliases[].state`: `accepted` (taken),
 `refused` (the cursor had already passed `from_uid`; issue a new entry above it) or `waiting` (its group has not
 checked the folder since). `imapBytesRead`: header blocks and bodies read by the poll. `recentSends`: the last 20 SMTP
-sends.
+sends. `error`: why the mailbox is stopped until a restart, `oauth-revoked` (sign in again) or `first-run-refused`;
+`null` while it runs.
 
 ### One-shot commands (no server)
 
 Two commands for a settings page that sets a mailbox up. They need no running gateway, no `routing.yaml` and no
-credentials file: the mailbox password is read from **stdin** (never a flag), everything else from flags. The result
+credentials file: the mailbox password is read from **stdin** (never a flag), everything else from flags. With
+`--credential-stdin`, stdin holds one credentials entry as JSON instead (`{"username", "app_password"}` or
+`{"username", "oauth": {...}}`, as in the credentials file) and `--user` may be left out; a rotated refresh token is
+written to `TOKEN_UPDATES_FD` as `{"credential":"stdin","refresh_token":"..."}`. The result
 is one JSON object on stdout; exit 0 when the command ran, 1 on a failure (`ok: false`, `error` one of `login-refused`,
-`network-error`, `tls-error`, `too-many-connections`, `folder-missing`, `timeout`, `error`, and `message` without the
-password), 2 on a usage error. TLS certificates are always checked.
+`oauth-revoked`, `oauth-error`, `oauth-network`, `network-error`, `tls-error`, `too-many-connections`,
+`folder-missing`, `timeout`, `error`, and `message` without the password or tokens), 2 on a usage error. TLS
+certificates are always checked.
 
 ```bash
 printf '%s' "$PASSWORD" | node --import tsx src/server.ts --check-mailbox --host imap.gmail.com --user desk@acme.example \
@@ -269,7 +294,7 @@ none of them.
 
 ```bash
 printf '%s' "$PASSWORD" | node --import tsx src/server.ts --test-send sales@acme.example --host imap.gmail.com \
-  --smtp-host smtp.gmail.com --user desk@acme.example [--port 993] [--smtp-port 465] \
+  --smtp-host smtp.gmail.com --user desk@acme.example [--port 993] [--smtp-port 465] [--smtp-security tls|starttls] \
   [--from-name "Ana from Acme"] [--signature "Ana · AI team member, Acme"] [--folder INBOX] [--wait-seconds 60]
 ```
 
@@ -314,7 +339,7 @@ group names, config paths and error codes only: never an alias, an address, a su
 - `healthy` and `reasons` (the rules that fail, by code and name).
 - `errors`: configuration errors as `{ path, code }`.
 - `mailboxes.<name>`: `state` (`ok`, `off`, `shadow`, `config-error`, `state-error`, `login-backoff`, `stopped`),
-  `errors`, `lastLoginOkAt`, `deadLetters24h`, `deadLettersOpen` (dead-letter records kept in state), `heldOpen`,
+  `errors` (`stopped` has `first-run-refused` or `oauth-revoked`), `lastLoginOkAt`, `deadLetters24h`, `deadLettersOpen` (dead-letter records kept in state), `heldOpen`,
   `alarmsOpen`, and per cursor (`<folder>#<group>`, `#spam`): `lastPollOkAt`, `cursorAgeSeconds` (how long the
   cursor has not moved while mail waits; 0 when caught up), `pendingUids` (highest UID seen minus the cursor; UIDs of
   mail deleted before the poll do not count), `cursor`.
@@ -640,6 +665,7 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `HOST_ID` | `localhost` | Host identifier |
 | `CREDENTIALS_FILE` | `./credentials.yaml` | Path to Mandrill API key + webhook keys |
 | `CREDENTIALS_FD` | (unset) | A descriptor number (3 or more) the gateway inherits: the credentials as JSON, in the credentials file's shape, read once at start and closed. When set, `CREDENTIALS_FILE` is not read, the descriptor's `admin_token` and `amp.api_key` win over the environment (a stray `.env` cannot replace them), a wrong-typed one stops the start, and no AMP identity is ever bootstrapped. The writer must close its end |
+| `TOKEN_UPDATES_FD` | (unset) | A descriptor number (3 or more) the gateway inherits for writing: each refresh token a provider rotates, as one JSON line `{"credential":"<name>","refresh_token":"..."}`. Checked once at start (an open pipe, socket or file) and taken out of the environment. Unset or invalid: the new token is kept in memory only (lost at a restart) |
 | `ROUTING_FILE` | `./routing.yaml` | Local routing fallback |
 | `OUTBOUND_POLL_INTERVAL_MS` | `30000` | How often to check for outbound requests |
 | `OUTBOUND_SOURCE` | `files` | `files` (local AMP inbox) or `amp-pending` (AI Maestro's pending queue); anything else turns outbound off with an error |
