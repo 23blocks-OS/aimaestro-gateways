@@ -9,6 +9,9 @@ import { SMTPServer } from 'smtp-server';
 import { scanInbox, checkReply, isAgent, hideAddresses, outboundStatus, setSentListener, setSentCopierForTests, sentCopiesIdle, sentCopyOf, OUTBOUND_LIMITS, RETRY_DELAYS_MS } from '../outbound.js';
 import { setTransportFactoryForTests, sendViaSmtp, smtpMode, transportOptions, buildMail, SmtpSendError, isTransient } from '../smtp.js';
 import { MAX_REFERENCES } from '../inbound-email.js';
+import { readLedger } from '../timers.js';
+import { mailStats } from '../mail-stats.js';
+import { createHash } from 'node:crypto';
 import type { SentCopy } from '../sent-copy.js';
 import { parse as parseYaml } from 'yaml';
 import { parseRouting } from '../mail-config.js';
@@ -42,6 +45,9 @@ let routed: { to: string; subject: string; payload: { message: string } }[] = []
 let mandrill: { message: { from_email: string } }[] = [];
 let mandrillReply: () => Promise<Response> = async () => new Response(JSON.stringify([{ email: 'x', status: 'sent', _id: 'm1' }]));
 const realFetch = globalThis.fetch;
+// G10: AMP attachment downloads, by URL: what was asked, and what the fake AI Maestro answers
+let ampFetches: Array<{ url: string; redirect?: RequestRedirect }> = [];
+let ampServe: (url: string) => Promise<Response> = async () => new Response('not found', { status: 404 });
 
 // --- Captured console ---
 let logs: string[] = [];
@@ -112,6 +118,9 @@ imap:
       "nosmtp@acme.example": { mailbox: imap-only, agents: [acme-sales] }
       "people@acme.example": { mailbox: acme-hr, agents: [acme-people] }
       "careers@acme.example": { mailbox: acme-desk, agents: [acme-people], from_name: "Ana from Acme", signature: "Ana · AI team member, Acme\\nacme.example" }
+      "trial@acme.example": { mailbox: acme-desk, agents: [acme-sales], mode: shadow }
+      "sendonly@acme.example": { mailbox: acme-desk, agents: [acme-sales], mode: live }
+      "stopped@acme.example": { mailbox: acme-desk, agents: [acme-sales], mode: off }
 `));
   // careers@ must be live on acme-desk to send by SMTP
   config.routing.imap!.mailboxes.find(m => m.name === 'acme-desk')!.liveAliases.push({ alias: 'careers@acme.example', fromUid: 1, untilUid: null, folder: 'INBOX' });
@@ -180,6 +189,7 @@ before(async () => {
     const u = String(url);
     if (u.endsWith('/api/v1/route')) { routed.push(JSON.parse(String(init?.body))); return new Response('{}'); }
     if (u.includes('mandrillapp.com')) { mandrill.push(JSON.parse(String(init?.body))); return mandrillReply(); }
+    if (u.includes('/api/v1/attachments/')) { ampFetches.push({ url: u, redirect: init?.redirect }); return ampServe(u); }
     if (u.includes('/api/agents/email-index')) {
       return new Response(JSON.stringify({
         'desk@acme-mail.example': { agentId: 'a1', agentName: 'acme-desk', displayName: 'Desk', primary: true },
@@ -212,6 +222,7 @@ beforeEach(() => {
   setTransportFactoryForTests(o => nodemailer.createTransport({ ...o, tls: { ...o.tls, ca: cert } }));
   connections = 0; received = []; rcptErrors = []; logins = []; routed = []; mandrill = []; logs = [];
   sentCopies = []; sentCopyAnswer = 'provider';
+  ampFetches = []; ampServe = async () => new Response('not found', { status: 404 }); config.amp.attachmentOrigins = [];
   setSentCopierForTests(async (mailbox, cred, mail) => { sentCopies.push({ mailbox: mailbox.name, user: cred.user, messageId: mail.messageId }); return sentCopyAnswer; });
   mandrillReply = async () => new Response(JSON.stringify([{ email: 'x', status: 'sent', _id: 'm1' }]));
 });
@@ -518,7 +529,9 @@ describe('SMTP modes', () => {
     assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/);
     assert.match(lastConfirmation().message, /gateway in shadow mode/);
     assert.ok(logs.some(l => l.includes('shadow smtp alias=sales@acme.example') && l.includes('rcpt=outside.example')));
-    assert.ok(!fs.existsSync(path.join(stateDir, 'sent-ledger.jsonl')));
+    // G5: counted as a shadow line, which no send count, report or cap reads
+    assert.deepStrictEqual(readLedger(stateDir, 0), []);
+    assert.deepStrictEqual(readLedger(stateDir, 0, true).map(l => [l.alias, l.status]), [['sales@acme.example', 'shadow']]);
     assertCleanLogs();
   });
 
@@ -721,13 +734,13 @@ ${outbound}
       '    send_as: { "Sales@Acme.Example": { mailbox: m, agents: [acme-sales] } }');
     assert.deepStrictEqual(imap.mailboxes[0].smtp, { host: 'smtp.acme.example', port: 465 });
     assert.deepStrictEqual(imap.mailboxes[0].liveAliases, [{ alias: 'sales@acme.example', fromUid: 7, untilUid: null, folder: 'INBOX' }]);
-    assert.deepStrictEqual(imap.sendAs, { 'sales@acme.example': { mailbox: 'm', agents: ['acme-sales'], fromName: null, signature: null } });
+    assert.deepStrictEqual(imap.sendAs, { 'sales@acme.example': { mailbox: 'm', agents: ['acme-sales'], fromName: null, signature: null, mode: null } });
   });
 
   it('reads from_name, signature (G13) and max_sends_per_day (G14)', () => {
     const imap = base('      smtp: { host: smtp.acme.example }\n      max_sends_per_day: 1800',
       '    send_as: { "sales@acme.example": { mailbox: m, agents: [acme-sales], from_name: " Ana from Acme ", signature: "Ana · AI team member\\r\\nAcme" } }');
-    assert.deepStrictEqual(imap.sendAs['sales@acme.example'], { mailbox: 'm', agents: ['acme-sales'], fromName: 'Ana from Acme', signature: 'Ana · AI team member\nAcme' });
+    assert.deepStrictEqual(imap.sendAs['sales@acme.example'], { mailbox: 'm', agents: ['acme-sales'], fromName: 'Ana from Acme', signature: 'Ana · AI team member\nAcme', mode: null });
     assert.strictEqual(imap.mailboxes[0].limits.maxSendsPerDay, 1800);
     assert.strictEqual(base('      smtp: { host: smtp.acme.example }', '    send_as: {}').mailboxes[0].limits.maxSendsPerDay, null);
   });
@@ -970,5 +983,244 @@ describe('threads, sender name, Sent copy and the daily cap (G11, G12, G13, G14)
     } finally {
       hr.limits.maxSendsPerDay = null;
     }
+  });
+});
+
+describe('per-address send mode (G5)', () => {
+  const ledgerAll = () => readLedger(stateDir, 0, true).map(l => [l.alias, l.status]);
+
+  it('shadow: every check runs, nothing is sent, the agent gets [EMAIL-SHADOW] and /api/stats counts it per alias', async () => {
+    const seen: string[] = [];
+    setSentListener((agent) => seen.push(agent));
+    try {
+      request(sales({ from: 'trial@acme.example' }));
+      await scanInbox(config);
+    } finally {
+      setSentListener(null);
+    }
+    assert.strictEqual(connections, 0);
+    assert.strictEqual(received.length, 0);
+    assert.strictEqual(mandrill.length, 0);
+    assert.match(lastConfirmation().subject, /^\[EMAIL-SHADOW\]/);
+    assert.match(lastConfirmation().message, /Not sent: trial@acme\.example is in trial \(shadow\) mode/);
+    assert.deepStrictEqual(seen, [], 'shadow is not an answer for the urgent watchdog');
+    assert.deepStrictEqual(readLedger(stateDir, 0), [], 'no send count, report or cap sees it');
+    assert.deepStrictEqual(ledgerAll(), [['trial@acme.example', 'shadow']]);
+    const st = mailStats(config, null, Date.now())['acme-desk'];
+    assert.deepStrictEqual(st.shadowSends, { 'trial@acme.example': 1 });
+    assert.strictEqual(st.last24h.mailsSent, 0);
+    assert.ok(logs.some(l => l.includes('shadow smtp alias=trial@acme.example') && l.includes('result=would-send')));
+    assertCleanLogs();
+  });
+
+  it('shadow still refuses a non-owner and a recipient off the allow-list, and counts neither', async () => {
+    request(sales({ from: 'trial@acme.example' }), 'acme-finance@acme.aimaestro.local');
+    await scanInbox(config);
+    assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/);
+    assert.match(lastConfirmation().message, /not allowed to send as/);
+    config.routing.allowedRecipients = ['@acme.example'];
+    request(sales({ from: 'trial@acme.example' }));
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /not on the company's allowed recipient list/);
+    assert.deepStrictEqual(ledgerAll(), []);
+  });
+
+  it('shadow still refuses a mailbox with no credential (what live would do)', async () => {
+    config.mailboxCredentials = {};
+    request(sales({ from: 'trial@acme.example' }));
+    await scanInbox(config);
+    assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/);
+    assert.match(lastConfirmation().message, /no credential/);
+  });
+
+  it('live: sends without a live_aliases entry (Send without Receive Live)', async () => {
+    assert.ok(!config.routing.imap!.mailboxes.find(m => m.name === 'acme-desk')!.liveAliases.some(l => l.alias === 'sendonly@acme.example'));
+    request(sales({ from: 'sendonly@acme.example' }));
+    await scanInbox(config);
+    assert.strictEqual(received.length, 1);
+    assert.match(received[0], /^From: Acme Sales <sendonly@acme\.example>$/m);
+    assert.match(lastConfirmation().subject, /^\[EMAIL-SENT\]/);
+    assert.deepStrictEqual(ledgerAll(), [['sendonly@acme.example', 'sent']]);
+  });
+
+  it('off: refused with the reason, nothing sent or counted', async () => {
+    request(sales({ from: 'stopped@acme.example' }));
+    await scanInbox(config);
+    assert.strictEqual(connections, 0);
+    assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/);
+    assert.match(lastConfirmation().message, /sending is off for stopped@acme\.example/);
+    assert.deepStrictEqual(ledgerAll(), []);
+  });
+
+  it('MAIL_SMTP_MODE stays the ceiling: off refuses a live address, shadow makes it shadow', async () => {
+    process.env.MAIL_SMTP_MODE = 'off';
+    request(sales({ from: 'sendonly@acme.example' }));
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /SMTP is off on this gateway/);
+    process.env.MAIL_SMTP_MODE = 'shadow';
+    request(sales({ from: 'sendonly@acme.example' }));
+    await scanInbox(config);
+    assert.match(lastConfirmation().subject, /^\[EMAIL-SHADOW\]/);
+    assert.strictEqual(connections, 0);
+  });
+
+  it('no mode: the rule from before (an alias that is not live is refused)', async () => {
+    request(sales({ from: 'notlive@acme.example' }));
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /alias not live on the gateway/);
+  });
+
+  it('reads mode and refuses a mode that is not off, shadow or live', () => {
+    const r = parseRouting(parseYaml(`
+defaults: { acme: { agent: acme-desk } }
+imap:
+  schedules: { s: { every: 5m } }
+  mailboxes:
+    m: { tenant: acme, host: imap.acme.example, credential: c, smtp: { host: smtp.acme.example, port: 465 }, groups: { all: { schedule: s, default: true } } }
+  outbound:
+    send_as:
+      "a@acme.example": { mailbox: m, agents: [x], mode: shadow }
+      "b@acme.example": { mailbox: m, agents: [x], mode: on }
+`)).imap!;
+    assert.strictEqual(r.sendAs['a@acme.example'].mode, 'shadow');
+    assert.ok(!r.sendAs['b@acme.example']);
+    assert.match(r.sendAsErrors['b@acme.example'], /mode must be off, shadow or live/);
+  });
+});
+
+describe('AMP attachments on a send (G10)', () => {
+  const FILE = Buffer.from('CANARY-ATTACHMENT quote table\n');
+  const ID = 'att_1765000000_0123abcd';
+  const digest = (b: Buffer) => `sha256:${createHash('sha256').update(b).digest('hex')}`;
+  const att = (over: Record<string, unknown> = {}) => ({
+    id: ID, filename: 'quote.txt', content_type: 'text/plain', size: FILE.length, digest: digest(FILE),
+    url: `http://192.0.2.7:23000/api/v1/attachments/${ID}/content?token=tok`, scan_status: 'basic_clean',
+    uploaded_at: '2026-12-17T00:00:00Z', expires_at: '2026-12-24T00:00:00Z', ...over,
+  });
+  /** The request file with AMP attachments in its payload, as amp-send.sh --attach writes them */
+  function withAmp(file: string, list: unknown): void {
+    const m = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    m.payload.attachments = list;
+    fs.writeFileSync(file, JSON.stringify(m));
+  }
+  const serveFile = (bytes = FILE) => { ampServe = async () => new Response(new Uint8Array(bytes), { status: 200 }); };
+
+  it('fetches by reference from the own AI Maestro (path and token only), checks the digest, and sends it', async () => {
+    serveFile();
+    withAmp(request(sales()), [att()]);
+    await scanInbox(config);
+    assert.deepStrictEqual(ampFetches, [{ url: `http://maestro.test/api/v1/attachments/${ID}/content?token=tok`, redirect: 'error' }]);
+    assert.strictEqual(received.length, 1);
+    assert.match(received[0], /filename=quote\.txt/);
+    assert.ok(received[0].replace(/\r?\n/g, '').includes(FILE.toString('base64').replace(/=+$/, '')));
+    assert.match(lastConfirmation().message, /Attachments: 1 \(1 fetched by AMP reference\)/);
+  });
+
+  it('a URL on an origin in AMP_ATTACHMENT_ORIGINS is fetched there', async () => {
+    serveFile();
+    config.amp.attachmentOrigins = ['http://peer.acme.test:23000'];
+    withAmp(request(sales()), [att({ url: `http://peer.acme.test:23000/api/v1/attachments/${ID}/content?token=tok` })]);
+    await scanInbox(config);
+    assert.strictEqual(ampFetches[0].url, `http://peer.acme.test:23000/api/v1/attachments/${ID}/content?token=tok`);
+    assert.strictEqual(received.length, 1);
+  });
+
+  it('an unlisted host is never called, and the agent is told which setting is missing', async () => {
+    withAmp(request(sales()), [att({ url: `http://peer.acme.test:23000/api/v1/attachments/${ID}/content?token=tok` })]);
+    await scanInbox(config);
+    assert.ok(ampFetches.every(f => f.url.startsWith('http://maestro.test/')));
+    assert.strictEqual(received.length, 0);
+    assert.match(lastConfirmation().message, /on peer\.acme\.test:23000, which is not in this gateway's AMP_ATTACHMENT_ORIGINS/);
+  });
+
+  it('refuses before any fetch: another path, extra query, a user in the URL, AFP, a scan that is not clean, a bad digest form', async () => {
+    const bad = [
+      att({ url: 'http://169.254.169.254/latest/meta-data/?token=tok' }),
+      att({ url: `http://maestro.test/api/v1/attachments/${ID}/content?token=tok&x=1` }),
+      att({ url: `http://u:p@maestro.test/api/v1/attachments/${ID}/content?token=tok` }),
+      att({ url: `file:///api/v1/attachments/${ID}/content?token=tok` }),
+      att({ url: `http://maestro.test/api/v1/attachments/att_1_ffffffff/content?token=tok` }),
+      att({ id: '../../x' }),
+      { storage: 'afp', ref: 'afp://shared/files/f.zip', filename: 'f.zip', content_type: 'application/zip', size: 1, digest: digest(FILE) },
+      att({ scan_status: 'pending' }),
+      att({ scan_status: 'suspicious' }),
+      att({ digest: 'md5:abc' }),
+      att({ filename: 'a\r\nBcc: x@evil.example' }),
+      att({ size: 30 * 1024 * 1024 }),
+      att({ filename: 'invoice\u202etxt.exe' }),
+      att({ url: `http://maestro.test/api/v1/attachments/${ID}/%2e%2e/content?token=tok` }),
+      att({ url: `http://maestro.test//api/v1/attachments/${ID}/content?token=tok` }),
+    ];
+    for (const a of bad) {
+      const before = routed.length;
+      withAmp(request(sales()), [a]);
+      await scanInbox(config);
+      assert.strictEqual(routed.length, before + 1, 'one answer per request');
+      assert.match(lastConfirmation().subject, /^\[EMAIL-FAILED\]/, JSON.stringify(a));
+    }
+    assert.deepStrictEqual(ampFetches, []);
+    assert.strictEqual(received.length, 0);
+  });
+
+  it('refuses content that is not the declared size or digest, and stops reading a body longer than declared', async () => {
+    serveFile(Buffer.from('CANARY-ATTACHMENT quote tablX\n'));
+    withAmp(request(sales()), [att()]);
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /does not match its digest/);
+    serveFile(Buffer.alloc(FILE.length * 50, 'a'));
+    withAmp(request(sales()), [att()]);
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /not the size it declares/);
+    assert.strictEqual(received.length, 0);
+  });
+
+  it('the total of the declared sizes is checked before any fetch', async () => {
+    const big = 12 * 1024 * 1024;
+    withAmp(request(sales()), [att({ size: big }), att({ id: 'att_1765000000_0123abce', size: big, url: `http://maestro.test/api/v1/attachments/att_1765000000_0123abce/content?token=tok` })]);
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /message larger than 20 MB with its attachments/);
+    assert.deepStrictEqual(ampFetches, []);
+  });
+
+  it('a send refused for a cheaper reason (alias not live) fetches nothing', async () => {
+    serveFile();
+    withAmp(request(sales({ from: 'notlive@acme.example' })), [att()]);
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /alias not live/);
+    assert.deepStrictEqual(ampFetches, []);
+  });
+
+  it('an expired download link says so', async () => {
+    ampServe = async () => new Response('gone', { status: 410 });
+    withAmp(request(sales()), [att({ url: `http://maestro.test/api/v1/attachments/${ID}/content?token=tok` })]);
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /download link expired/);
+  });
+
+  it('an agent that may not send as the address makes the gateway fetch nothing', async () => {
+    serveFile();
+    withAmp(request(sales(), 'acme-finance@acme.aimaestro.local'), [att()]);
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, /not allowed to send as/);
+    assert.deepStrictEqual(ampFetches, []);
+  });
+
+  it('the count cap covers inline and AMP attachments together', async () => {
+    serveFile();
+    const inline = Array.from({ length: OUTBOUND_LIMITS.maxAttachments }, (_, i) => ({ name: `a${i}.txt`, type: 'text/plain', content: 'eA==' }));
+    withAmp(request(sales({ attachments: inline })), [att()]);
+    await scanInbox(config);
+    assert.match(lastConfirmation().message, new RegExp(`more than ${OUTBOUND_LIMITS.maxAttachments} attachments`));
+    assert.strictEqual(received.length, 0);
+    assert.deepStrictEqual(ampFetches, []);
+  });
+
+  it('shadow fetches and checks the attachment, sends nothing', async () => {
+    serveFile();
+    withAmp(request(sales({ from: 'trial@acme.example' })), [att()]);
+    await scanInbox(config);
+    assert.strictEqual(connections, 0);
+    assert.match(lastConfirmation().subject, /^\[EMAIL-SHADOW\]/);
+    assert.match(lastConfirmation().message, /1 attachment\(s\) \(1 fetched by AMP reference\)/);
   });
 });

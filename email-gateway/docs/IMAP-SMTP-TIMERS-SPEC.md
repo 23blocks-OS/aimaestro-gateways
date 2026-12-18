@@ -387,6 +387,21 @@ recipient domains (top 10) and counts. No subjects, no bodies. Built from the se
     receiving server that already took it can drop the copy.
   - Today's Mandrill path deletes a request whose send threw, without telling the agent. The SMTP path never does; the
     Mandrill path gets the same `[EMAIL-FAILED]` on throw as a small fix in this change.
+- **Send mode per address (G5, 0.2.20).** A `send_as` entry may set `mode: off | shadow | live`, independent of
+  `live_aliases`. Without `mode` an alias behaves as before (the rule above: `MAIL_SMTP_MODE` decides, and in `live`
+  the alias must be live in `live_aliases`). With `mode`, `MAIL_SMTP_MODE` is the ceiling (`off` refuses every
+  alias; `shadow` makes every alias with a mode shadow), and below it: `off` refuses ("sending is off for <alias>");
+  `shadow` runs every check of a live send (send-as, allow-list, AMP attachments, credential, daily cap), sends
+  nothing and answers `[EMAIL-SHADOW]`; `live` sends without a `live_aliases` entry (send without receive). A shadow
+  send is a ledger line with `status: shadow`, counted per alias in `/api/stats` `shadowSends`; the cap, reports and
+  digest skip it, and it does not acknowledge the urgent watchdog.
+- **AMP attachments on a send (G10, 0.2.20).** Besides inline base64 attachments, a request may carry AMP attachments
+  (`payload.attachments`, provider form). Their declared sizes and count are checked with the inline ones first;
+  they are fetched last, after every other check, only from AI Maestro's
+  attachment content path (`/api/v1/attachments/<id>/content?token=`), from an origin in `AMP_ATTACHMENT_ORIGINS` or
+  else from the gateway's own AI Maestro, with no redirect, read up to the declared size, and sent only when size and
+  SHA-256 match. `afp://` references and a `scan_status` other than `clean`/`basic_clean` are refused. The caps
+  above cover inline and fetched attachments together.
 - Every send, either transport, appends to the sent ledger.
 - Logs: alias, recipient **domain**, transport, result. No subject, no body, no outside address. Today's Mandrill log
   line and activity entries are changed to the same form.

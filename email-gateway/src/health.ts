@@ -232,12 +232,22 @@ export function mailHealth(i: HealthInput, conds = conditions(i)): MailHealth {
   };
 }
 
+/**
+ * What this version answers, by name: AI Maestro gates its Settings → Email page on these (lib/email-gateway.ts
+ * hasFeature, the pinned release's `features`). Add a name with each feature AI Maestro may rely on.
+ */
+export const FEATURES = [
+  'credentials-fd', 'validate-routing', 'reload', 'check-mailbox', 'test-send', 'sender-identity', 'send-cap', 'optional-authserv',
+  'send-mode', 'attachments-amp',
+] as const;
+
 /** The /health answer. It has no token: counts and states only; addresses, the AI Maestro URL and tenants are in /api/config */
 export function healthBody(config: GatewayConfig, imap: unknown, mail: MailHealth, now = new Date()): Record<string, unknown> {
   return {
     status: 'ok',
     service: 'email-gateway',
     protocol: 'AMP',
+    features: FEATURES,
     routes: Object.keys(config.routing.routes).length,
     defaults: Object.keys(config.routing.defaults).length,
     imap,

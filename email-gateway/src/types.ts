@@ -74,6 +74,8 @@ export interface GatewayConfig {
     inboxDir: string;
     /** AMP_SIGNING_KEY_FILE: the Ed25519 private key (PEM); unset: the bootstrap path under inboxDir */
     signingKeyFile?: string;
+    /** AMP_ATTACHMENT_ORIGINS (G10): other AI Maestro hosts an agent's attachment may be fetched from */
+    attachmentOrigins?: string[];
   };
   mandrill: {
     apiKey: string;
