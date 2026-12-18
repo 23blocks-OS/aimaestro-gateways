@@ -7,6 +7,8 @@
 import { Router, Request, Response } from 'express';
 import type { GatewayConfig } from '../types.js';
 import { getEventCount, getTodayStats } from './activity-log.js';
+import { mailStats } from '../mail-stats.js';
+import type { ImapStatus } from '../imap-service.js';
 
 const startTime = Date.now();
 
@@ -18,7 +20,7 @@ let lastMandrillCheck = 0;
 
 const HEALTH_CACHE_TTL_MS = 30000;
 
-export function createStatsRouter(getConfig: () => GatewayConfig): Router {
+export function createStatsRouter(getConfig: () => GatewayConfig, getImap: () => ImapStatus | null = () => null): Router {
   const router = Router();
 
   router.get('/', async (req: Request, res: Response) => {
@@ -77,6 +79,8 @@ export function createStatsRouter(getConfig: () => GatewayConfig): Router {
         routes: Object.keys(config.routing.routes).length,
         defaults: Object.keys(config.routing.defaults).length,
       },
+      // Per mailbox: trial, quarantine and spam counts per alias, live_aliases states, the day's sends and reads (G6, G12, G14)
+      mailboxes: mailStats(config, getImap(), Date.now()),
     });
   });
 

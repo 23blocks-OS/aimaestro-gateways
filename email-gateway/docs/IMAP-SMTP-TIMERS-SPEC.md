@@ -584,6 +584,7 @@ imap:
       max_send_retries: 5           # failed deliveries before a dead letter
       max_body_timeouts: 3          # polls whose body read stalls before the mail goes out headers only
       max_spoofed_records: 5000     # spoofed-mail records kept in state (3.8)
+      max_sends_per_day: 1800       # optional: SMTP sends in any 24 hours; the next is refused (0.2.18)
       groups:                       # required; exactly one has default: true
         urgent:          { schedule: fast-24x7,     aliases: [support@acme.example] }
         sales:           { schedule: fast-business, aliases: [sales@acme.example, quotes@acme.example] }
@@ -610,7 +611,8 @@ imap:
   outbound:
     send_as:                        # alias -> mailbox and the agents allowed to send as it
       "sales@acme.example":   { mailbox: acme-desk, agents: [acme-sales] }
-      "support@acme.example": { mailbox: acme-desk, agents: [acme-support] }
+      "support@acme.example":       # from_name and signature: optional, on every mail from the alias (0.2.18)
+        { mailbox: acme-desk, agents: [acme-support], from_name: "Ana from Acme", signature: "Ana · AI team member, Acme" }
     allowed_recipients: ["@acme.example", "@partner.example"]   # optional (3.7)
 
   timers:                           # 3.6 (being built)
@@ -1052,7 +1054,8 @@ starts only when every point is "pass" or has an accepted, written exception.
    agent's key on the front desk; send-as compares full AMP addresses.
 10. Outbound attachments: no file or URL access in `nodemailer`; no send-as through Mandrill.
 11. Runtime configuration writes are off on the front desk (`SETTINGS_READ_ONLY`).
-12. Read-only mailbox: EXAMINE and PEEK only, checked by the fake server.
+12. Read-only mailbox: EXAMINE and PEEK only, checked by the fake server. Since 0.2.18 one exception, the Sent copy
+    (see "Security notes, 0.2.18" below): one APPEND of the mail just sent, only from `sent-copy.ts`.
 13. The guard mutation script (5.3) passes in CI.
 14. `/health` carries no address, subject, secret or configuration value; the heartbeat goes over HTTPS only.
 15. Dependencies added (`nodemailer`, the IMAP library, a type-detection library if one is used, `smtp-server` for
@@ -1134,6 +1137,51 @@ The three merges asked about:
 - The `uidvalidity-changed`, `held-full` and open/recovered alarms have no rate limit of their own: only the
   500-message, 24-hour outbox bounds them (`timers.ts:45-46`).
 - The 192 MB heap ceiling is not applied when the front desk runner runs `tsx` directly: pending a runner change.
+
+### Security notes, 0.2.18 (Settings → Email: G6, G11 to G14)
+
+For the next review. Each point names the code and the test that holds it.
+
+- **A new mailbox write: the copy in Sent (G12).** After an SMTP send the gateway opens one IMAP connection, EXAMINEs
+  the folder flagged `\Sent`, searches the mail's `Message-ID`, waits 5 seconds and searches again, and only when it
+  is still missing APPENDs the mail as composed for the send (nodemailer's composer, no Bcc header), flagged `\Seen`.
+  Nothing else is written: no flag on an existing mail, no move, copy, expunge, delete or new folder (no `\Sent`
+  folder means no copy). The APPEND is a method of `SentCopyMailbox` (`sent-copy.ts`), a subclass the poll never
+  builds: the poll's `ImapFlowMailbox` has no write method. A resend with the same `Message-ID` finds the copy and
+  adds no second one. The step runs after the send is in the ledger and answered, from a queue (one at a time, each
+  cut at 2 minutes), so a restart during it cannot send the mail twice. Accepted risks: a provider that files its own
+  copy more than 5 seconds after the send gets a second copy; the result is kept in memory only (`/api/stats` shows
+  `null` after a restart). A failed copy is logged without the password or addresses and never fails the send. Tests:
+  `mailbox-tools.test.ts` "the Sent copy (G12)" (fake IMAP with `appendable`, violations empty, no STORE, COPY,
+  MOVE, EXPUNGE, CREATE, DELETE or SELECT), `outbound-smtp.test.ts` "after a send, the Sent copy step runs once",
+  guard row "G12".
+- **One-shot `--test-send` (G6 c)** sends one fixed text mail from the alias to the mailbox (the login, which must be
+  an address; there is no recipient flag, so it cannot mail anyone else), then reads one header block by `Message-ID` and
+  runs the Sent copy step above. It is run by the operator's settings page with the mailbox password; it does not go
+  through `send_as`, `live_aliases` or `allowed_recipients`, which are for agents. Every flag value is refused with a
+  control character; host names must be host names; the sender name and signature go to nodemailer as structured
+  fields. Tests: `mailbox-tools.test.ts` "--test-send", "refuses what could go wrong", and "refuses what could go wrong" (`--to` is unknown).
+- **One-shot `--check-mailbox` (G6 a)** is read-only: EXAMINE, `BODY.PEEK[HEADER]` of at most 1000 mails, never a
+  body. Its answer holds own-domain addresses and counts, authserv-ids and folder names: no subject, no outside
+  address. Test: "reports folders, spam and Sent ..." (no body fetch, no outside address, no violation).
+- **The password of a one-shot** is read from stdin, never a flag (flags show in the process list), and is taken out
+  of every error text (`errLineWithout`). Test: "server.ts runs the command ...", "a refused password ...".
+- **Sender name and signature (G13)** come from `routing.yaml` only (`send_as.<alias>.from_name`, `signature`): a
+  `from_name` with any control character, or a signature with a control character other than a line break, leaves the
+  alias out of `send_as`. nodemailer encodes the name; the signature is body text (HTML-escaped in an HTML body).
+  The agent's `fromName` cannot replace a set `from_name`. Tests: `outbound-smtp.test.ts` G13 cases, guard rows "G13".
+- **References (G11)**: an agent's `references` is checked like every header field (no control character), must be
+  plain Message-IDs, at most 16 KB, and at most 20 ids reach the header. What the agent is given is filtered the same
+  way. Tests: "refuses references that are not Message-IDs", "gives the agent the mail's references", guard row "G11".
+- **`/api/stats` (G6 b, G12, G14)** is behind the admin token like all of `/api`. Its `mailboxes` object holds alias
+  names, counts, UIDs and send times: no subject, body, sender or recipient address (the ledger's recipient domain is
+  not passed on). `/health` is unchanged and still names no address. Test: `mail-stats.test.ts`.
+- **Daily cap (G14)**: `max_sends_per_day` counts sent and partial SMTP sends of the last 24 hours from the sent ledger
+  (lines from before 0.2.18 are matched to their mailbox through `send_as`). Accepted limit: the ledger is read on each
+  send (it is pruned to 35 days). It counts mails, not recipients; a partial send counts its refused recipients;
+  pre-0.2.18 lines count one recipient; `--test-send` mails are not counted. `imapBytesRead` is approximate: a body
+  is counted when its read starts, and a header block over the cap counts 0. Test: "refuses the next send once the mailbox reached max_sends_per_day", guard row
+  "G14".
 
 ## 7. Per-company setup checklist
 

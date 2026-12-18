@@ -42,7 +42,8 @@ security, attachment storage, signed `POST /api/v1/route`). Spec: `docs/IMAP-SMT
   a new entry with a `from_uid` above the new cursor.
   To cut an alias over, give a `from_uid` above the gateway's cursor and keep the old reader running until then.
 - **Read-only**: one TLS connection per poll (certificate checked), folders opened with EXAMINE, every fetch is
-  `BODY.PEEK`. The gateway never sets a flag, moves, copies or deletes.
+  `BODY.PEEK`. The poll never sets a flag, moves, copies, deletes or appends. The gateway's one write to a mailbox is
+  the copy in Sent after an SMTP send (an APPEND, only when the provider kept none; see SMTP send-as).
 - **Cursors** per folder and group: `{ uidValidity, lastUid, retries }`, saved after every mail. First run (no
   cursor): cursor to the newest UID, nothing old announced. UIDVALIDITY changed: logged, cursor to the newest UID, no
   replay. A failed delivery stops the group's batch and is retried next poll; after `max_send_retries` (default 5)
@@ -116,12 +117,13 @@ imap:
     acme-desk:
       credential: acme-desk                       # a key under mailboxes: in the credentials file
       smtp: { host: smtp.gmail.com, port: 465 }   # required for send-as through this mailbox; implicit TLS
+      max_sends_per_day: 1800                     # optional: SMTP sends in any 24 hours
       live_aliases:                               # in live mode, only these aliases send; each must be in a group
         - { alias: sales@acme.example, from_uid: 48390 }
   outbound:
     send_as:
       "sales@acme.example":   { mailbox: acme-desk, agents: [acme-sales] }
-      "support@acme.example": { mailbox: acme-desk, agents: [acme-support] }
+      "support@acme.example": { mailbox: acme-desk, agents: [acme-support], from_name: "Ana from Acme", signature: "Ana · AI team member, Acme" }
 ```
 
 ```yaml
@@ -143,7 +145,25 @@ mailboxes:
   Mandrill cannot be used to send as a company address nobody gave out.
 - The gateway logs in as the mailbox user with implicit TLS (certificate checked) and sets `From:` to the alias.
   The alias must be set up as send-as for that user (Gmail rewrites `From` otherwise). `Message-ID` is made on the
-  alias's domain; `In-Reply-To` and `References` come from `inReplyTo`.
+  alias's domain; `In-Reply-To` comes from `inReplyTo`, and `References` is the request's `references` (the replied-to
+  mail's chain, which the gateway gives the agent as `email.references` with every mail) plus `inReplyTo`, each id once,
+  at most 20 (the first and the newest). `references` must be Message-IDs separated by spaces, at most 16 KB.
+- **Sender name and signature** (optional, per alias): `from_name` (one line, at most 100 characters) is the sender
+  name of every mail from the alias; the agent's `fromName` counts only when the alias has none. `signature` (at most
+  500 characters, line breaks allowed) is added under every text body after a `-- ` line, and as an escaped paragraph at
+  the end of every HTML body. Neither can be left out by an agent.
+- **Copy in Sent**: after each SMTP send the gateway signs in to the mailbox over IMAP, looks for the `Message-ID` in
+  the folder flagged `\Sent` (twice, 5 seconds apart) and, only when it is not there (Gmail files its own; most
+  providers do not), APPENDs the mail as sent (without Bcc), flagged `\Seen`. That APPEND is the gateway's only write
+  to a mailbox: it never flags, moves, copies or deletes a mail, and never makes a folder (no `\Sent` folder: no
+  copy). The step runs after the send is recorded and answered (one at a time, at most 2 minutes each), so it never
+  delays or fails a send, and a restart during it cannot send the mail again. `/api/stats` `recentSends[].sentCopy`
+  says `provider`, `appended`, `no-sent-folder`, `failed`, or `null` (pending, or from before the last restart).
+- **Daily cap** (optional, per mailbox): `max_sends_per_day` refuses an SMTP send once the mailbox sent that many mails
+  in the last 24 hours (sent and partial sends in the ledger), with `[EMAIL-FAILED]` "daily send limit reached ...".
+  It counts mails, not recipients (Google also caps recipients: `/api/stats` shows them); `--test-send` mails are
+  not counted.
+  Set it under the provider's own limit (Google: 2,000 a day), so the provider never stops the mailbox.
 - A 5xx answer, a refused login or a TLS/certificate error: `[EMAIL-FAILED]` at once. A recipient refused while the
   others were accepted is named in `[EMAIL-SENT]` (status `partial`). A 4xx, a timeout or a lost connection: the request moves
   to `{STATE_DIR}/outbound-retry/` and is sent again after 1, 5 and 15 minutes with the same `Message-ID`, then
@@ -152,7 +172,85 @@ mailboxes:
   "gateway in shadow mode".
 - Logs name the alias, the recipient domain, the transport and the result, never the subject, the body or the
   password. Every send through either transport adds one line to `{STATE_DIR}/sent-ledger.jsonl` (time, alias,
-  recipient domain, transport, status, AMP message id).
+  recipient domain, transport, status, AMP message id; for SMTP also the mailbox, the number of recipients and the copy
+  in Sent).
+
+### Mailbox numbers: `/api/stats` (admin token)
+
+`GET /api/stats` (behind `ADMIN_TOKEN`, as all of `/api`) has `mailboxes.<name>`, counts for the last 24 hours. Aliases
+and counts only: no subject, body, sender or recipient address. `/health` never carries these.
+
+```json
+{
+  "last24h": { "mailsSent": 34, "recipientsSent": 51, "imapBytesRead": 120000000 },
+  "maxSendsPerDay": 1800,
+  "trial": { "sales@acme.example": 9, "default": 3 },
+  "quarantined": { "sales@acme.example": 1 },
+  "spamFolder": { "support@acme.example": 2 },
+  "liveAliases": [{ "alias": "sales@acme.example", "folder": "INBOX", "fromUid": 48390, "untilUid": null, "state": "accepted" }],
+  "recentSends": [{ "time": "2026-12-17T14:32:00.000Z", "alias": "sales@acme.example", "status": "sent", "sentCopy": "provider" }]
+}
+```
+
+`trial`: mail that would have gone to an agent if the alias were live. `liveAliases[].state`: `accepted` (taken),
+`refused` (the cursor had already passed `from_uid`; issue a new entry above it) or `waiting` (its group has not
+checked the folder since). `imapBytesRead`: header blocks and bodies read by the poll. `recentSends`: the last 20 SMTP
+sends.
+
+### One-shot commands (no server)
+
+Two commands for a settings page that sets a mailbox up. They need no running gateway, no `routing.yaml` and no
+credentials file: the mailbox password is read from **stdin** (never a flag), everything else from flags. The result
+is one JSON object on stdout; exit 0 when the command ran, 1 on a failure (`ok: false`, `error` one of `login-refused`,
+`network-error`, `tls-error`, `too-many-connections`, `folder-missing`, `timeout`, `error`, and `message` without the
+password), 2 on a usage error. TLS certificates are always checked.
+
+```bash
+printf '%s' "$PASSWORD" | node --import tsx src/server.ts --check-mailbox --host imap.gmail.com --user desk@acme.example \
+  [--port 993] [--folder INBOX] [--domain acme.example] [--headers 200]
+```
+
+Signs in, lists folders, EXAMINEs the folder and the special-use spam folder, reads the header blocks (never a body)
+of the newest N mails (at most 1000), signs out. Changes nothing.
+
+```json
+{ "ok": true,
+  "folder": { "path": "INBOX", "messages": 12408, "uidValidity": 7, "uidNext": 48391 },
+  "folders": ["INBOX", "[Gmail]/Sent Mail", "[Gmail]/Spam"],
+  "spam": { "path": "[Gmail]/Spam", "uidValidity": 3, "uidNext": 911 },
+  "sent": { "path": "[Gmail]/Sent Mail" },
+  "headersRead": 200,
+  "authservIds": [{ "id": "mx.google.com", "mails": 198 }],
+  "ownDomain": "acme.example",
+  "ownDomainMail": { "mails": 40, "authenticated": 40, "authservId": "mx.google.com" },
+  "addresses": [{ "address": "desk@acme.example", "mails": 118 }, { "address": "support@acme.example", "mails": 54 }] }
+```
+
+`authservIds`: the topmost `Authentication-Results` server of each mail, most frequent first (the `authserv_id`).
+`ownDomainMail`: mail from the own domain (`--domain`, else the user's domain), and how much of it that server
+vouched for (`operator_senders` needs it). `addresses`: own-domain addresses in `To`, `Cc` and `Delivered-To`
+(and `X-Original-To`), with the number of mails that reached each. A mail that reached an alias only by Bcc names
+none of them.
+
+```bash
+printf '%s' "$PASSWORD" | node --import tsx src/server.ts --test-send sales@acme.example --host imap.gmail.com \
+  --smtp-host smtp.gmail.com --user desk@acme.example [--port 993] [--smtp-port 465] \
+  [--from-name "Ana from Acme"] [--signature "Ana · AI team member, Acme"] [--folder INBOX] [--wait-seconds 60]
+```
+
+Sends one mail from the alias to the mailbox itself (`--user`, which must be its address; there is no other
+recipient), looks for it by `Message-ID` in the folder and the spam folder every 3 seconds until `--wait-seconds`, then
+makes sure a copy is in `\Sent` exactly as after every send (one APPEND only when the provider kept none).
+
+```json
+{ "ok": true, "alias": "sales@acme.example", "messageId": "<…@acme.example>",
+  "arrived": { "found": true, "folder": "INBOX", "from": "sales@acme.example", "fromName": "Ana from Acme", "fromIsAlias": true },
+  "sentCopy": "provider" }
+```
+
+`fromIsAlias: false` means the provider rewrote `From` (Gmail does until the alias is in "Send mail as"). A failure
+says where: `"stage": "smtp"` (nothing was sent) or `"stage": "imap"` (sent, with `"sent": true` and the
+`messageId`). Each command uses one IMAP connection at a time.
 
 ### Outbound from the pending queue (`OUTBOUND_SOURCE=amp-pending`)
 
@@ -471,6 +569,7 @@ Agents send email through AI Maestro messages to `email-gateway`:
       "body": "Plain text body",
       "html": "<p>Optional HTML body</p>",
       "inReplyTo": "<message-id> (optional, for threading)",
+      "references": "<id> <id> (optional: the replied-to mail's references, as delivered)",
       "attachments": [
         {
           "type": "application/pdf",
@@ -540,7 +639,10 @@ file at mode `0600`; it is never served by `/api/config`.
 |------|---------|
 | `src/server.ts` | Express server, webhook handlers, attachment saving, forwarding |
 | `src/outbound.ts` | Outbound poller, request and send-as checks, Mandrill send API, SMTP retries |
-| `src/smtp.ts` | SMTP send-as transport (nodemailer), mailbox credential, error sorting |
+| `src/smtp.ts` | SMTP send-as transport (nodemailer), mailbox credential, error sorting, References chain |
+| `src/sent-copy.ts` | The copy in Sent: the gateway's one mailbox write (APPEND only when missing) |
+| `src/mailbox-tools.ts` | One-shot `--check-mailbox` and `--test-send` |
+| `src/mail-stats.ts` | Per-mailbox numbers in `/api/stats` (trial, quarantine, live entries, daily sends and reads) |
 | `src/config.ts` | Config loading from env + YAML files |
 | `src/imap-service.ts` | IMAP poll loop: schedules, login pause, backoff, state, `/health` |
 | `src/imap-engine.ts` | One poll of one mailbox: cursors, routing, trust, hold, shadow, live aliases, dead letters |

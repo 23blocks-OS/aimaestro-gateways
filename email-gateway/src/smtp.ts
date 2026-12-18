@@ -10,6 +10,7 @@ import nodemailer from 'nodemailer';
 import type SMTPTransport from 'nodemailer/lib/smtp-transport/index.js';
 import type { MailboxCredential } from './mail-config.js';
 import { errLineWithout } from './log-hygiene.js';
+import { referenceIds, trimReferences } from './inbound-email.js';
 
 export type SmtpMode = 'off' | 'shadow' | 'live';
 
@@ -73,7 +74,15 @@ export interface OutboundMail {
   body: string;
   html?: string;
   inReplyTo?: string;
+  /** The parent mail's References, as the agent got it (G11); the parent's id is added here, not by the agent */
+  references?: string;
   attachments?: { type: string; name: string; content: string }[];
+}
+
+/** A reply's References (G11): the parent's References plus the parent's Message-ID, each id once */
+export function replyReferences(parentReferences: string | undefined, inReplyTo: string | undefined): string[] | undefined {
+  const ids = [...new Set([...referenceIds(parentReferences).ids, ...(inReplyTo ? [inReplyTo] : [])])];
+  return ids.length ? trimReferences(ids) : undefined;
 }
 
 /** Made from the AMP message id when there is one, so a resend after a crash carries the same Message-ID. */
@@ -94,7 +103,7 @@ export function buildMail(mail: OutboundMail, messageId: string) {
     html: mail.html || undefined,
     messageId,
     inReplyTo: mail.inReplyTo || undefined,
-    references: mail.inReplyTo || undefined,
+    references: replyReferences(mail.references, mail.inReplyTo),
     attachments: (mail.attachments || []).map(a => ({
       filename: a.name,
       contentType: a.type,

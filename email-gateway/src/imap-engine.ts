@@ -248,7 +248,10 @@ export class MailboxPoll {
     // A full batch may have more behind it (UIDNEXT - 1 bounds it); otherwise the UIDs found are all there is (UIDs of
     // deleted mail below UIDNEXT never come back, so they must not count as waiting)
     const highest = Math.max(c.lastUid, ...uids, uids.length >= limit ? newest : 0);
-    const items = new Map((await this.d.client.fetchHeaders(uids, mb.limits.maxHeaderBytes)).map((i) => [i.uid, i]));
+    const fetched = await this.d.client.fetchHeaders(uids, mb.limits.maxHeaderBytes);
+    // IMAP download per day (G14; Google caps it): header blocks here, bodies where they are read
+    count(st, this.d.now(), 'imap-bytes', fetched.reduce((n, i) => n + (i.header?.length ?? 0), 0));
+    const items = new Map(fetched.map((i) => [i.uid, i]));
     for (const uid of uids) {
       const item = items.get(uid);
       let outcome: Outcome;
@@ -536,6 +539,7 @@ export class MailboxPoll {
         st.bodyTimeouts[tk] = unfinished + 1;
         this.d.save();
         try {
+          count(st, this.d.now(), 'imap-bytes', Math.min(item.size, mb.limits.maxFetchBytes));
           const stream = await this.d.client.download(item.uid, mb.limits.maxFetchBytes);
           if (!stream) {
             this.d.log(`${this.prefix()}: ${folder} UID ${item.uid} is gone from the mailbox; skipped`);

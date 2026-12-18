@@ -32,6 +32,7 @@ import { createConfigRouter } from './api/config-api.js';
 import { createActivityRouter } from './api/activity-api.js';
 import { createStatsRouter } from './api/stats-api.js';
 import type { GatewayConfig } from './types.js';
+import { isToolCommand, runTool } from './mailbox-tools.js';
 
 
 function authMiddleware(adminToken: string) {
@@ -119,7 +120,7 @@ async function main(): Promise<void> {
   ));
 
   app.use('/api/activity', createActivityRouter());
-  app.use('/api/stats', createStatsRouter(() => config));
+  app.use('/api/stats', createStatsRouter(() => config, () => imapService?.status() ?? null));
 
   // Health check
   app.get('/health', (req: Request, res: Response) => {
@@ -377,7 +378,12 @@ function healthInput(): HealthInput {
   };
 }
 
-main().catch((err) => {
-  console.error('Fatal error:', err);
-  process.exit(1);
-});
+// One-shot commands (--check-mailbox, --test-send) run without the server and exit
+if (isToolCommand(process.argv.slice(2))) {
+  void runTool(process.argv.slice(2));
+} else {
+  main().catch((err) => {
+    console.error('Fatal error:', err);
+    process.exit(1);
+  });
+}

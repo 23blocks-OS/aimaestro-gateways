@@ -92,8 +92,19 @@ export interface MailLimits {
   maxSendRetries: number;
   /** Polls whose body read stalls the connection before the mail goes out with its headers only */
   maxBodyTimeouts: number;
+  /** SMTP sends through this mailbox in any 24 hours (G14); null: no cap */
+  maxSendsPerDay: number | null;
   /** Spoofed-mail records kept in state per mailbox; the oldest are dropped and counted */
   maxSpoofedRecords: number;
+}
+
+export interface SendAsEntry {
+  mailbox: string;
+  agents: string[];
+  /** G13: the sender name of every mail from this alias; the agent's fromName cannot replace it */
+  fromName: string | null;
+  /** G13: added under the body of every mail from this alias */
+  signature: string | null;
 }
 
 export interface ImapConfig {
@@ -109,7 +120,7 @@ export interface ImapConfig {
   /** Set when the imap section as a whole is invalid: no mailbox starts */
   error: string | null;
   /** `outbound.send_as`: alias (lower case) -> the mailbox it is sent through and the agents that may send as it */
-  sendAs: Record<string, { mailbox: string; agents: string[] }>;
+  sendAs: Record<string, SendAsEntry>;
   /** send_as alias -> why it is left out */
   sendAsErrors: Record<string, string>;
 }
@@ -159,6 +170,7 @@ export const DEFAULT_LIMITS: MailLimits = {
   maxSendRetries: 5,
   maxBodyTimeouts: 3,
   maxSpoofedRecords: 5000,
+  maxSendsPerDay: null,
 };
 
 /** password, app_password, passwd, pass, secret, client_secret, token, access_token, api_key, apikey, private_key ... */
@@ -314,7 +326,7 @@ function parseMailbox(
   if (!isObj(raw)) throw new ConfigError(`${where}: must be a map`);
   knownKeys(raw, ['tenant', 'host', 'port', 'credential', 'authserv_id', 'folder', 'spam', 'groups', 'default_agent', 'operator_senders', 'full_body_senders', 'alerts',
     'smtp', 'live_aliases', 'max_fetch_bytes', 'max_header_bytes', 'max_attachment_bytes', 'max_attachments', 'max_body_chars', 'max_send_retries',
-    'max_body_timeouts', 'max_spoofed_records'], where);
+    'max_body_timeouts', 'max_spoofed_records', 'max_sends_per_day'], where);
   const str = (k: string, required = true): string => {
     const v = raw[k];
     if (v === undefined && !required) return '';
@@ -393,6 +405,7 @@ function parseMailbox(
     maxSendRetries: positiveInt(raw.max_send_retries, DEFAULT_LIMITS.maxSendRetries, `${where}.max_send_retries`),
     maxBodyTimeouts: positiveInt(raw.max_body_timeouts, DEFAULT_LIMITS.maxBodyTimeouts, `${where}.max_body_timeouts`),
     maxSpoofedRecords: positiveInt(raw.max_spoofed_records, DEFAULT_LIMITS.maxSpoofedRecords, `${where}.max_spoofed_records`),
+    maxSendsPerDay: raw.max_sends_per_day === undefined ? null : positiveInt(raw.max_sends_per_day, 0, `${where}.max_sends_per_day`),
   };
 
   let smtp: MailboxConfig['smtp'] = null;
@@ -463,6 +476,16 @@ function parseImap(raw: unknown, routes: Record<string, RouteEntry>, defaults: R
   return out;
 }
 
+/** A header value never holds a line break; a signature (body text) may hold LF, never another control character */
+function optionalText(raw: unknown, where: string, max: number, lines: boolean): string | null {
+  if (raw === undefined) return null;
+  if (typeof raw !== 'string') throw new ConfigError(`${where} must be text`);
+  const v = raw.replace(/\r\n/g, '\n').trim();
+  if (!v || v.length > max) throw new ConfigError(`${where} must be 1 to ${max} characters`);
+  if ((lines ? /[\x00-\x09\x0b-\x1f\x7f]/ : /[\x00-\x1f\x7f]/).test(v)) throw new ConfigError(`${where} holds a ${lines ? 'control character' : 'line break or control character'}`);
+  return v;
+}
+
 /**
  * `imap.outbound.send_as` (spec 3.7, 3.9). A bad entry is left out (that alias cannot send by SMTP); the others
  * stand. An `outbound` that is not a map refuses the imap section.
@@ -483,13 +506,17 @@ function parseSendAs(raw: unknown, out: ImapConfig): void {
     try {
       if (!ADDRESS.test(alias)) throw new ConfigError(`${where}: not an email address`);
       if (!isObj(e)) throw new ConfigError(`${where}: must be { mailbox, agents }`);
-      knownKeys(e, ['mailbox', 'agents'], where);
+      knownKeys(e, ['mailbox', 'agents', 'from_name', 'signature'], where);
       const mb = out.mailboxes.find((m) => m.name === e.mailbox);
       if (!mb) throw new ConfigError(`${where}.mailbox: "${String(e.mailbox)}" is not a valid mailbox`);
       if (!mb.smtp) throw new ConfigError(`${where}.mailbox: ${mb.name} has no smtp`);
       const agents = agentList(e.agents, `${where}.agents`);
       if (agents.length === 0) throw new ConfigError(`${where}.agents: at least one agent`);
-      out.sendAs[alias] = { mailbox: mb.name, agents: agents.map((a) => a.toLowerCase()) };
+      out.sendAs[alias] = {
+        mailbox: mb.name, agents: agents.map((a) => a.toLowerCase()),
+        fromName: optionalText(e.from_name, `${where}.from_name`, 100, false),
+        signature: optionalText(e.signature, `${where}.signature`, 500, true),
+      };
     } catch (err) {
       if (!(err instanceof ConfigError)) throw err;
       out.sendAsErrors[alias] = err.message;

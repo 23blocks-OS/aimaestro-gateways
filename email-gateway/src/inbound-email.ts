@@ -81,6 +81,21 @@ export function plainMessageId(raw: string | null | undefined): string | null {
   return raw && /^<[\x21-\x3b\x3d\x3f-\x7e]{1,250}@[\x21-\x3b\x3d\x3f-\x7e]{1,250}>$/.test(raw.trim()) ? raw.trim() : null;
 }
 
+/** At most this many ids in References: the first (the thread's root) and the newest (RFC 5322 3.6.4 trimming) */
+export const MAX_REFERENCES = 20;
+
+/** The ids of a References value, in order; `bad` counts tokens that are not one plain Message-ID */
+export function referenceIds(raw: string | null | undefined): { ids: string[]; bad: number } {
+  const tokens = String(raw ?? '').replace(/></g, '> <').trim().split(/\s+/).filter(Boolean);
+  const ids = tokens.map(plainMessageId).filter((t): t is string => t !== null);
+  return { ids, bad: tokens.length - ids.length };
+}
+
+/** Keep the root and the newest ids, at most MAX_REFERENCES */
+export function trimReferences(ids: string[]): string[] {
+  return ids.length <= MAX_REFERENCES ? ids : [ids[0], ...ids.slice(ids.length - MAX_REFERENCES + 1)];
+}
+
 /** The address Mandrill received the mail at (ours), not the first To the sender wrote (it can be anyone's) */
 export function mandrillRecipient(msg: any): string {
   return String((typeof msg?.email === 'string' && msg.email) || msg?.to?.[0]?.[0] || '');

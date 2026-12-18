@@ -3,6 +3,31 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-17 (mailbox tools for Settings → Email: check, test send, Sent copy, sender name, daily cap)
+
+### email-gateway 0.2.18
+
+- `--check-mailbox` (one-shot, no server): signs in, lists folders, reads UIDVALIDITY and UIDNEXT of the folder and
+  the special-use spam folder, the header blocks of the newest N mails (never a body), and prints one JSON object:
+  the authserv-ids seen, whether own-domain mail is authenticated, and the own-domain addresses in `To`, `Cc` and
+  `Delivered-To` with their counts. The password comes from stdin. Changes nothing in the mailbox.
+- `--test-send <alias>` (one-shot): sends one mail from the alias to the mailbox itself (no other recipient), finds it by Message-ID, and returns
+  the `From` it arrived with and whether a copy is in `\Sent`.
+- **New mailbox write, the copy in Sent:** after each SMTP send the gateway looks for the Message-ID in the `\Sent`
+  folder and APPENDs the mail only when it is missing (Gmail keeps its own copy; most providers do not). One APPEND,
+  never a flag, move or delete. It runs after the send is recorded and answered, so it never delays or repeats a send;
+  `/api/stats` reports it per send. Security notes in the
+  spec (6, "Security notes, 0.2.18").
+- Threads: a reply's `References` is the replied-to mail's `references` (now given to the agent with every mail as
+  `email.references`) plus `inReplyTo`, each id once, at most 20. Agents pass `references` back in `emailReply`.
+- `send_as.<alias>.from_name` and `signature`: the sender name and a signature line on every mail from the alias; the
+  agent's `fromName` cannot replace them.
+- `imap.mailboxes.<name>.max_sends_per_day`: a send past it in any 24 hours is refused with `[EMAIL-FAILED]` and the
+  reason.
+- `/api/stats` (admin token) has `mailboxes.<name>`: trial, quarantine and spam-folder counts per alias,
+  each `live_aliases` entry's state (accepted, refused, waiting), and the last 24 hours' mails and recipients sent,
+  IMAP bytes read and the last 20 sends with their Sent copy. `/health` is unchanged.
+
 ## 2026-12-16 (amp-notify-gateway security review)
 
 ### amp-notify-gateway 0.1.1

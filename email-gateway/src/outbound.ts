@@ -20,6 +20,7 @@
  *       body: "The reply text",
  *       html: "<p>HTML body</p>" (optional),
  *       inReplyTo: "<message-id>" (optional),
+ *       references: "<id> <id>" (optional: the replied-to mail's references as delivered; the gateway adds inReplyTo),
  *       cc: "cc@example.com" (optional),
  *       bcc: "bcc@example.com" (optional),
  *       attachments: [{ type: "...", name: "...", content: "base64..." }] (optional)
@@ -28,7 +29,7 @@
  * }
  */
 
-import { errLine, logOnce } from './log-hygiene.js';
+import { errLine, errLineWithout, logOnce } from './log-hygiene.js';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -36,9 +37,14 @@ import type { GatewayConfig, AMPMessage, AMPRouteRequest } from './types.js';
 import { logEvent } from './api/activity-log.js';
 import { fetchRoute, signRoute } from './amp-sign.js';
 import { buildAddress, fetchEmailIndex, senderMatches } from './router.js';
+import { referenceIds } from './inbound-email.js';
 import {
-  buildMail, newMessageId, sendViaSmtp, smtpCredential, smtpMode, type SmtpSendError,
+  buildMail, newMessageId, sendViaSmtp, smtpCredential, smtpMode, type SmtpCredential, type SmtpSendError,
 } from './smtp.js';
+import { ensureSentCopy, rawMessage, SentCopyMailbox, type SentCopy } from './sent-copy.js';
+import { DAY_MS, sentThrough } from './mail-stats.js';
+import { readLedger } from './timers.js';
+import type { MailboxConfig, SendAsEntry } from './mail-config.js';
 
 /**
  * An empty sender folder is only removed after it has been quiet for this long. amp-send.sh creates the folder
@@ -62,6 +68,7 @@ interface EmailReplyPayload {
   body: string;
   html?: string;
   inReplyTo?: string;
+  references?: string;
   attachments?: EmailAttachment[];
 }
 
@@ -196,6 +203,7 @@ function extractReplyPayload(msg: AMPMessage): EmailReplyPayload | null {
     body: reply.body,
     html: reply.html,
     inReplyTo: reply.inReplyTo,
+    references: reply.references,
     attachments: reply.attachments,
   };
 }
@@ -216,13 +224,16 @@ const ADDRESS = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A
 // Every control character but tab: a CR or LF in a header value starts a new header.
 const CONTROL = /[\x00-\x08\x0a-\x1f\x7f]/;
 
+/** An agent's references: far more than the MAX_REFERENCES ids kept */
+const MAX_REFERENCES_CHARS = 16 * 1024;
+
 const mb = (bytes: number) => `${bytes / 1024 / 1024} MB`;
 
 /** Why this request must not be sent, or null. Runs before either transport. */
 export function checkReply(reply: EmailReplyPayload): string | null {
   const headers: Record<string, unknown> = {
     from: reply.from, fromName: reply.fromName, to: reply.to, cc: reply.cc, bcc: reply.bcc,
-    subject: reply.subject, inReplyTo: reply.inReplyTo,
+    subject: reply.subject, inReplyTo: reply.inReplyTo, references: reply.references,
   };
   for (const [name, value] of Object.entries(headers)) {
     if (value === undefined || value === null) continue;
@@ -230,6 +241,10 @@ export function checkReply(reply: EmailReplyPayload): string | null {
     if (CONTROL.test(value)) return `line break or control character in ${name}`;
   }
   if (typeof reply.body !== 'string' || (reply.html != null && typeof reply.html !== 'string')) return 'body is not text';
+  if (reply.references != null) {
+    if (reply.references.length > MAX_REFERENCES_CHARS) return 'references too long';
+    if (referenceIds(reply.references).bad > 0) return 'references must be Message-IDs (<id@domain>) separated by spaces';
+  }
   if (!ADDRESS.test(reply.from)) return 'invalid from address';
   if (!ADDRESS.test(reply.to)) return 'invalid to address';
   let recipients = 1;
@@ -331,7 +346,10 @@ function notifySent(agent: string, inReplyTo: string | undefined): void {
 }
 
 /** One line per send, either transport (spec 3.8). No subject, no body, recipient domain only. */
-function appendLedger(config: GatewayConfig, entry: { alias: string; recipientDomain: string; transport: 'smtp' | 'mandrill'; status: 'sent' | 'partial' | 'failed'; ampMessageId?: string }): void {
+function appendLedger(config: GatewayConfig, entry: {
+  alias: string; recipientDomain: string; transport: 'smtp' | 'mandrill'; status: 'sent' | 'partial' | 'failed'; ampMessageId?: string;
+  mailbox?: string; recipients?: number;
+}): void {
   try {
     const dir = path.resolve(config.stateDir);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -415,7 +433,7 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   }
   const server = mailbox.smtp;
   const messageId = attempt.messageId || newMessageId(alias, msg.envelope?.id);
-  const mail = buildMail({ ...reply, alias: reply.from }, messageId);
+  const mail = { ...buildMail(withSender(reply, sendAs), messageId), date: new Date() };
   const cred = smtpCredential(config.mailboxCredentials, mailbox.credential);
 
   if (mode === 'shadow') {
@@ -429,6 +447,15 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   if (!cred) {
     console.error(`[OUTBOUND] smtp alias=${alias} no credential for mailbox ${sendAs.mailbox}`);
     return fail(`no credential for mailbox ${sendAs.mailbox}`);
+  }
+  const cap = mailbox.limits.maxSendsPerDay;
+  if (cap !== null) {
+    const sent = sentThrough(config, readLedger(config.stateDir, Date.now() - DAY_MS), mailbox.name).mails;
+    if (sent >= cap) {
+      console.warn(`[OUTBOUND] smtp alias=${alias} mailbox=${mailbox.name} refused: daily send limit ${cap} reached`);
+      logEvent('security', `Send refused: daily send limit of mailbox ${mailbox.name} reached`, { from: alias, error: 'daily send limit' });
+      return fail(`daily send limit reached: mailbox ${mailbox.name} sent ${sent} of its ${cap} mails in the last 24 hours (max_sends_per_day). Try again later`);
+    }
   }
 
   let rejected: string[];
@@ -449,7 +476,9 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
   }
   const status = rejected.length ? 'partial' : 'sent';
   console.log(`[OUTBOUND] smtp alias=${alias} rcpt=${rcpt} result=${status}${rejected.length ? ` refused=${rejected.length}` : ''}`);
-  appendLedger(config, { alias, recipientDomain: rcpt, transport: 'smtp', status, ampMessageId: msg.envelope?.id });
+  appendLedger(config, { alias, recipientDomain: rcpt, transport: 'smtp', status, ampMessageId: msg.envelope?.id, mailbox: mailbox.name, recipients: recipientCount(reply) });
+  // After the ledger, and not awaited: the request finishes now, so a restart during the IMAP step cannot send it again
+  queueSentCopy(msg.envelope?.id ?? messageId, () => sentCopier(mailbox, cred, mail, alias), alias);
   notifySent(sender, reply.inReplyTo);
   logEvent('outbound', `Email sent (smtp): ${alias} -> ${rcpt}`, { from: alias, to: rcpt, ampMessageId: msg.envelope?.id, deliveryStatus: status });
   // Not retried: the accepted recipients already have it.
@@ -457,6 +486,83 @@ async function handleEmailReply(config: GatewayConfig, msg: AMPMessage, attempt:
     `Email sent to ${reply.to}\nSubject: ${subject}\nStatus: ${status}\nTransport: smtp\nMessage-ID: ${messageId}`
     + (rejected.length ? `\nNot delivered to (refused by the server): ${rejected.join(', ')}` : ''));
   return {};
+}
+
+/** One Sent copy at a time (one extra IMAP connection at most), each bounded */
+const SENT_COPY_TIMEOUT_MS = 120_000;
+const SENT_COPIES_KEPT = 500;
+// shortcut: results are kept in memory for /api/stats, so a restart forgets them (shown as null); a file if the page needs them across restarts
+const sentCopyResults = new Map<string, SentCopy>();
+let sentCopyQueue: Promise<void> = Promise.resolve();
+
+function queueSentCopy(key: string, run: () => Promise<SentCopy>, alias: string): void {
+  sentCopyQueue = sentCopyQueue.then(async () => {
+    let timer: NodeJS.Timeout | undefined;
+    const r = await Promise.race([run(), new Promise<SentCopy>((res) => { timer = setTimeout(() => res('failed'), SENT_COPY_TIMEOUT_MS); })])
+      .catch((): SentCopy => 'failed').finally(() => clearTimeout(timer));
+    console.log(`[OUTBOUND] smtp alias=${alias} sent-copy=${r}`);
+    sentCopyResults.set(key, r);
+    if (sentCopyResults.size > SENT_COPIES_KEPT) sentCopyResults.delete(sentCopyResults.keys().next().value!);
+  });
+}
+
+/** The Sent copy of a send, by its AMP message id (G12); undefined while pending or forgotten */
+export function sentCopyOf(ampMessageId: string | undefined): SentCopy | undefined {
+  return ampMessageId ? sentCopyResults.get(ampMessageId) : undefined;
+}
+
+/** Tests: resolves when every queued Sent copy is done */
+export function sentCopiesIdle(): Promise<void> {
+  return sentCopyQueue;
+}
+
+/** To + Cc + Bcc (checkReply already refused anything that is not a plain address list) */
+function recipientCount(reply: EmailReplyPayload): number {
+  return 1 + [reply.cc, reply.bcc].reduce((n, l) => n + (l ? l.split(',').length : 0), 0);
+}
+
+/**
+ * The alias's sender name and signature (G13), set by the operator in send_as: the agent's fromName counts only
+ * when the alias has no from_name, and the signature is always added.
+ */
+export function withSender(reply: EmailReplyPayload, sendAs: Pick<SendAsEntry, 'fromName' | 'signature'>) {
+  const sig = sendAs.signature;
+  return {
+    ...reply,
+    alias: reply.from,
+    fromName: sendAs.fromName ?? reply.fromName,
+    body: sig ? `${reply.body.trimEnd()}\n\n-- \n${sig}\n` : reply.body,
+    html: sig && reply.html ? addHtmlSignature(reply.html, sig) : reply.html,
+  };
+}
+
+function addHtmlSignature(html: string, sig: string): string {
+  const esc = sig.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`).replace(/\n/g, '<br>');
+  const block = `<p>-- <br>${esc}</p>`;
+  const i = html.toLowerCase().lastIndexOf('</body>');
+  return i < 0 ? html + block : html.slice(0, i) + block + html.slice(i);
+}
+
+type SentCopier = (mailbox: MailboxConfig, cred: SmtpCredential, mail: ReturnType<typeof buildMail>, alias: string) => Promise<SentCopy>;
+
+/** G12: one IMAP connection after the send; a failure is logged and reported, never fails the send */
+const realSentCopier: SentCopier = async (mailbox, cred, mail, alias) => {
+  const client = new SentCopyMailbox({ host: mailbox.host, port: mailbox.port, username: cred.user, password: cred.pass });
+  try {
+    await client.connect();
+    return await ensureSentCopy(client, () => rawMessage(mail), mail.messageId);
+  } catch (err) {
+    console.error(`[OUTBOUND] smtp alias=${alias} mailbox=${mailbox.name} copy in Sent failed: ${hideAddresses(errLineWithout(err, cred.pass))}`);
+    return 'failed';
+  } finally {
+    await client.close();
+  }
+};
+let sentCopier: SentCopier = realSentCopier;
+
+/** Tests only: the Sent copy without a real IMAP server */
+export function setSentCopierForTests(f: SentCopier | null): void {
+  sentCopier = f ?? realSentCopier;
 }
 
 async function sendMandrill(

@@ -1,6 +1,6 @@
 {
   "name": "@aimaestro/email-gateway",
-  "version": "0.2.17",
+  "version": "0.2.18",
   "description": "Email gateway for AI Maestro - routes inbound emails (Mandrill or IMAP) to agents, sends outbound replies via Mandrill or SMTP send-as",
   "main": "src/server.ts",
   "type": "module",
