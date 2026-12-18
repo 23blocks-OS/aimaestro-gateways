@@ -102,7 +102,8 @@ export interface MailLimits {
 
 /** G9: implicit TLS (465) or STARTTLS with TLS required (587); never plain text */
 export type SmtpSecurity = 'tls' | 'starttls';
-export const defaultSmtpSecurity = (port: number): SmtpSecurity => (port === 465 ? 'tls' : 'starttls');
+/** 587 is the submission port (STARTTLS); every other port keeps implicit TLS, as before 0.2.20 */
+export const defaultSmtpSecurity = (port: number): SmtpSecurity => (port === 587 ? 'starttls' : 'tls');
 
 export interface SendAsEntry {
   mailbox: string;

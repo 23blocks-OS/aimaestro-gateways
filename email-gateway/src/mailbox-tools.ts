@@ -51,7 +51,7 @@ const domainOf = (a: string) => a.slice(a.lastIndexOf('@') + 1).toLowerCase();
 /** A failure as the page reads it: a code it maps to words, and the library's message without the password */
 export function failure(err: unknown, secrets: string | string[], stage?: string): ToolResult {
   const msg = errLineWithout(err, secrets);
-  const e = err as { code?: unknown };
+  const e = { code: (err as { kind?: unknown })?.kind ?? (err as { code?: unknown })?.code ?? /^(oauth-error|oauth-network):/.exec(msg)?.[1] };
   // SmtpSendError keeps the message only: a refused SMTP login is read from its text (535, "Invalid login")
   const error = e?.code === OAUTH_REVOKED || msg.startsWith(`${OAUTH_REVOKED}:`) ? OAUTH_REVOKED
     : e?.code === 'oauth-error' || e?.code === 'oauth-network' ? String(e.code)
@@ -110,7 +110,7 @@ export async function checkMailbox(input: CheckInput, test: ImapTestOptions = {}
       addresses: [...addresses.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([address, mails]) => ({ address, mails })),
     };
   } catch (err) {
-    return failure(err, credentialSecrets(input.account), 'imap');
+    return failure(err, credentialSecrets(input.account), 'imap'); // read now: a refresh may have added tokens
   } finally {
     await c.close();
   }
@@ -121,7 +121,8 @@ const POLL_MS = 3_000;
 
 /** --test-send (G6 c) */
 export async function testSend(input: TestSendInput, test: ImapTestOptions = {}, pollMs = POLL_MS, sentRecheckMs?: number): Promise<ToolResult> {
-  const secrets = credentialSecrets(input.account);
+  // Read at error time: a refresh adds the access token and may rotate the refresh token
+  const secrets = () => credentialSecrets(input.account);
   const messageId = newMessageId(input.alias);
   const subject = `AI Maestro send test ${randomUUID().slice(0, 8)}`;
   const reply = {
@@ -132,7 +133,7 @@ export async function testSend(input: TestSendInput, test: ImapTestOptions = {},
   try {
     await sendViaSmtp(input.smtp, { user: input.account.username, pass: input.account.password, token: input.account.token }, mail);
   } catch (err) {
-    return { ...failure(err, secrets, 'smtp'), ...(err instanceof SmtpSendError && /\b5\d\d\b/.test(err.message) ? { refused: true } : {}) };
+    return { ...failure(err, secrets(), 'smtp'), ...(err instanceof SmtpSendError && /\b5\d\d\b/.test(err.message) ? { refused: true } : {}) };
   }
 
   const c = new SentCopyMailbox(input.account, test);
@@ -159,7 +160,7 @@ export async function testSend(input: TestSendInput, test: ImapTestOptions = {},
       sentCopy = await ensureSentCopy(c, () => rawMessage(mail), messageId, sentRecheckMs === undefined ? {} : { recheckMs: sentRecheckMs });
     } catch (err) {
       sentCopy = 'failed';
-      sentCopyError = errLineWithout(err, secrets);
+      sentCopyError = errLineWithout(err, secrets());
     }
     return {
       ok: true,
@@ -172,7 +173,7 @@ export async function testSend(input: TestSendInput, test: ImapTestOptions = {},
       ...(sentCopyError ? { sentCopyError } : {}),
     };
   } catch (err) {
-    return { ...failure(err, secrets, 'imap'), sent: true, messageId };
+    return { ...failure(err, secrets(), 'imap'), sent: true, messageId };
   } finally {
     await c.close();
   }
@@ -290,15 +291,15 @@ export async function runTool(argv: string[]): Promise<void> {
   // A caller or server that never answers must not leave AI Maestro waiting (armed before stdin is read)
   const timeout = (ms: number) => setTimeout(() => print({ ok: false, error: 'timeout', message: `no answer in ${ms / 1000} s` }, 1), ms).unref();
   const timer = timeout(120_000);
-  let secrets: string[] = [];
+  let account: ImapAccount | undefined;
   try {
     const parsed = parseToolArgs(argv, await readStdin());
-    secrets = credentialSecrets(parsed.input.account);
+    account = parsed.input.account;
     if (parsed.kind === 'send') { clearTimeout(timer); timeout(parsed.input.waitMs + 120_000); }
     const r = parsed.kind === 'check' ? await checkMailbox(parsed.input) : await testSend(parsed.input);
     print(r, r.ok ? 0 : 1);
   } catch (err) {
     if (err instanceof UsageError) print({ ok: false, error: 'usage', message: err.message }, 2);
-    else print(failure(err, secrets), 1);
+    else print(failure(err, account ? credentialSecrets(account) : []), 1);
   }
 }

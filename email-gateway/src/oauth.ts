@@ -33,6 +33,7 @@ const TENANT = /^[A-Za-z0-9][A-Za-z0-9.-]{0,99}$/;
 /** Renew this long before the access token expires */
 const EARLY_MS = 5 * 60_000;
 const REFRESH_TIMEOUT_MS = 20_000;
+const FORCE_COOLDOWN_MS = 30_000;
 
 export const OAUTH_REVOKED = 'oauth-revoked';
 
@@ -60,8 +61,11 @@ export function parseOAuth(raw: unknown): OAuthSettings | null {
 }
 
 export class OAuthError extends Error {
+  /** oauth-network, oauth-error or oauth-revoked; kept apart from `code`, which nodemailer overwrites with EAUTH */
+  readonly kind: string;
   constructor(message: string, readonly code: string) {
     super(message);
+    this.kind = code;
   }
 }
 
@@ -72,18 +76,35 @@ export class OAuthRevoked extends OAuthError {
   }
 }
 
-/** Writes the rotated refresh token for AI Maestro (TOKEN_UPDATES_FD); the token stays in memory either way */
-export function writeTokenUpdate(credential: string, refreshToken: string, fdText = process.env.TOKEN_UPDATES_FD, log = (l: string) => console.error(l)): void {
+/**
+ * TOKEN_UPDATES_FD, checked once when this module loads (before the gateway opens a file or socket of its own) and
+ * taken out of the environment so no child inherits it. Accepted only when it is open and a pipe, a socket or a
+ * file: a number that was not really inherited could later name one of the gateway's own sockets or files.
+ */
+export function updatesFd(fdText: string | undefined, log = (l: string) => console.error(l)): number | null {
   const v = fdText?.trim();
-  if (!v) return;
+  if (!v) return null;
   // 0, 1 and 2 are stdin, stdout and stderr: the token would land in a log
   if (!/^\d+$/.test(v) || Number(v) < 3) {
-    log(`[OAUTH] ${credential}: TOKEN_UPDATES_FD must be a descriptor number of 3 or more; the new refresh token is kept in memory only`);
-    return;
+    log('[OAUTH] TOKEN_UPDATES_FD must be a descriptor number of 3 or more; rotated refresh tokens are kept in memory only');
+    return null;
   }
+  try {
+    const st = fs.fstatSync(Number(v));
+    if (st.isFIFO() || st.isSocket() || st.isFile()) return Number(v);
+  } catch { /* not open */ }
+  log(`[OAUTH] TOKEN_UPDATES_FD ${v} is not an open pipe, socket or file; rotated refresh tokens are kept in memory only`);
+  return null;
+}
+const UPDATES_FD = updatesFd(process.env.TOKEN_UPDATES_FD);
+delete process.env.TOKEN_UPDATES_FD;
+
+/** Writes the rotated refresh token for AI Maestro (TOKEN_UPDATES_FD); the token stays in memory either way */
+export function writeTokenUpdate(credential: string, refreshToken: string, fd: number | null = UPDATES_FD, log = (l: string) => console.error(l)): void {
+  if (fd === null) return;
   const line = Buffer.from(JSON.stringify({ credential, refresh_token: refreshToken }) + '\n');
   try {
-    for (let off = 0; off < line.length;) off += fs.writeSync(Number(v), line, off);
+    for (let off = 0; off < line.length;) off += fs.writeSync(fd, line, off);
   } catch (err) {
     log(`[OAUTH] ${credential}: the new refresh token could not be written to TOKEN_UPDATES_FD (${(err as NodeJS.ErrnoException)?.code ?? 'error'}); kept in memory only`);
   }
@@ -105,6 +126,8 @@ export class TokenSource {
   private access: { token: string; expiresAt: number } | null = null;
   private inflight: Promise<string> | null = null;
   private revokedFlag = false;
+  /** When a forced refresh last ended: a server that refuses every token (SMTP AUTH off) must not cost a refresh per send */
+  private forcedAt = -Infinity;
 
   constructor(
     readonly credential: string,
@@ -129,7 +152,9 @@ export class TokenSource {
   async accessToken(force = false): Promise<string> {
     if (this.revokedFlag) throw new OAuthRevoked(this.credential);
     const now = (this.opts.now ?? Date.now)();
+    if (force && this.access && now - this.forcedAt < FORCE_COOLDOWN_MS) force = false;
     if (!force && this.access && now < this.access.expiresAt) return this.access.token;
+    if (force) this.forcedAt = now;
     // One refresh at a time: a rotated refresh token must not be sent twice
     this.inflight ??= this.refresh().finally(() => { this.inflight = null; });
     return this.inflight;

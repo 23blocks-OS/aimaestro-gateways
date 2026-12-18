@@ -16,6 +16,10 @@ gateway versions they changed.
   a time per credential, so a rotating refresh token is never sent twice. The tenant must be a plain name.
 - A refresh token the provider rotates (Microsoft) is kept in memory and written as one JSON line
   `{"credential":"<name>","refresh_token":"..."}` to the descriptor `TOKEN_UPDATES_FD` (3 or more) when it is set.
+  The descriptor is checked once at start (it must be an open pipe, socket or file, so a number that was not
+  inherited can never name one of the gateway's own sockets) and taken out of the environment.
+- A server that refuses every token (SMTP AUTH off for the mailbox) costs at most one forced refresh per 30 seconds,
+  not one per send. Only an unreachable token endpoint is a send retry; a refused client (`invalid_client`) fails.
 - `invalid_grant` stops the mailbox with the code `oauth-revoked`: `/health` `mail.mailboxes.<name>.errors`
   (`{path: "login", code: "oauth-revoked"}`, state `stopped`), and `/api/stats` `mailboxes.<name>.error` (new field:
   `oauth-revoked`, `first-run-refused` or `null`). No more polls or token requests until a restart; a send through it
@@ -26,8 +30,8 @@ gateway versions they changed.
   shape) instead of a bare password, and `--user` may be left out (if given, it must match). The bare password on stdin
   still works. A rotated token goes to `TOKEN_UPDATES_FD` as `{"credential":"stdin",...}`. New error codes:
   `oauth-revoked`, `oauth-error`, `oauth-network`.
-- STARTTLS (G9): `imap.mailboxes.<name>.smtp.security: tls | starttls`, by port when left out (465 `tls`, any other
-  `starttls`). STARTTLS is required (`requireTLS`): a server that does not offer it is refused before AUTH. The
+- STARTTLS (G9): `imap.mailboxes.<name>.smtp.security: tls | starttls`, by port when left out (587 `starttls`, any other
+  port `tls`, as before). STARTTLS is required (`requireTLS`): a server that does not offer it is refused before AUTH. The
   certificate is always checked; there is no plain-text mode. `--test-send` takes `--smtp-security`.
 - For AI Maestro's feature list (the gateway has no list of its own): this release adds `oauth` and `starttls`.
 ## 2026-12-17 (email-gateway: send mode per address and attachments carried by AMP, F170 G5 G10)

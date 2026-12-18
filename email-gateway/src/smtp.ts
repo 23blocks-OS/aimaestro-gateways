@@ -27,7 +27,7 @@ export function smtpMode(value = process.env.MAIL_SMTP_MODE): SmtpMode {
 export interface SmtpServer {
   host: string;
   port: number;
-  /** G9; left out: by port (465 implicit TLS, any other STARTTLS) */
+  /** G9; left out: by port (587 STARTTLS, any other implicit TLS) */
   security?: SmtpSecurity;
 }
 
@@ -189,6 +189,9 @@ export async function sendViaSmtp(server: SmtpServer, cred: SmtpCredential, mail
     // A revoked sign-in is final; the token endpoint out of reach is worth a retry
     if (cred.token?.revoked) throw new SmtpSendError(`oauth-revoked: the sign-in of ${cred.user} was revoked or expired; sign in again`, false);
     const reason = errLineWithout(err, credentialSecrets(cred));
-    throw new SmtpSendError(reason, err instanceof OAuthError || isTransient(err));
+    // The OAuth kind leads the reason (nodemailer replaces the error's code with EAUTH); only an unreachable token
+    // endpoint is worth a retry, a refused client (invalid_client) is not
+    if (err instanceof OAuthError) throw new SmtpSendError(`${err.kind}: ${reason}`, err.kind === 'oauth-network');
+    throw new SmtpSendError(reason, isTransient(err));
   }
 }

@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import nodemailer from 'nodemailer';
 import { SMTPServer, type SMTPServerAuthentication, type SMTPServerAuthenticationResponse } from 'smtp-server';
-import { TokenSource, parseOAuth, setOAuthFetchForTests, writeTokenUpdate, MICROSOFT_SCOPES, OAuthRevoked, type OAuthSettings } from '../oauth.js';
+import { TokenSource, parseOAuth, setOAuthFetchForTests, updatesFd, writeTokenUpdate, MICROSOFT_SCOPES, OAuthRevoked, type OAuthSettings } from '../oauth.js';
 import { parseMailboxCredentials, parseRouting } from '../mail-config.js';
 import { ImapFlowMailbox } from '../imap-client.js';
 import { sendViaSmtp, setTransportFactoryForTests, transportOptions, buildMail } from '../smtp.js';
@@ -72,35 +72,62 @@ describe('token refresh (G1)', () => {
   it('callers during a refresh share it: one request, so a rotating refresh token is never sent twice', async () => {
     const calls = tokenEndpoint([{ json: { access_token: 'at-1', expires_in: 3600, refresh_token: 'rt-2' } }, { json: { access_token: 'at-2', expires_in: 3600 } }]);
     const rotated: string[] = [];
-    const t = new TokenSource('acme-desk', { ...google }, { onRotate: (_c, r) => rotated.push(r) });
+    let now = 1_000_000;
+    const t = new TokenSource('acme-desk', { ...google }, { now: () => now, onRotate: (_c, r) => rotated.push(r) });
     const got = await Promise.all([t.accessToken(), t.accessToken(true), t.accessToken()]);
     assert.deepStrictEqual(got, ['at-1', 'at-1', 'at-1']);
     assert.strictEqual(calls.length, 1);
     assert.deepStrictEqual(rotated, ['rt-2']);
     // The next refresh sends the rotated token
+    now += 31_000;
     assert.strictEqual(await t.accessToken(true), 'at-2');
     assert.strictEqual(calls[1].body.get('refresh_token'), 'rt-2');
     assert.ok(t.secrets().includes('rt-2') && t.secrets().includes('at-2'));
   });
 
-  it('a rotated refresh token is written as one JSON line to TOKEN_UPDATES_FD, never to stdout or stderr', () => {
-    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'gw-oauth-')), 'updates');
+  it('a rotated refresh token is written as one JSON line to TOKEN_UPDATES_FD, never to stdout, stderr or a closed descriptor', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-oauth-'));
+    const file = path.join(dir, 'updates');
     const fd = fs.openSync(file, 'w');
+    const closed = fs.openSync(path.join(dir, 'other'), 'w');
+    fs.closeSync(closed);
     const logs: string[] = [];
+    const log = (l: string) => logs.push(l);
     try {
-      writeTokenUpdate('acme-desk', 'rt-new', String(fd), (l) => logs.push(l));
-      writeTokenUpdate('acme-desk', 'rt-newer', String(fd), (l) => logs.push(l));
-      for (const bad of ['1', '2', 'x']) writeTokenUpdate('acme-desk', 'rt-leak', bad, (l) => logs.push(l));
-      writeTokenUpdate('acme-desk', 'rt-leak', undefined, (l) => logs.push(l));
+      assert.strictEqual(updatesFd(String(fd), log), fd);
+      const dirFd = fs.openSync(dir, 'r');
+      try {
+        for (const bad of ['1', '2', 'x', String(closed), String(dirFd)]) assert.strictEqual(updatesFd(bad, log), null, bad);
+      } finally {
+        fs.closeSync(dirFd);
+      }
+      assert.strictEqual(updatesFd(undefined, log), null);
+      writeTokenUpdate('acme-desk', 'rt-new', fd, log);
+      writeTokenUpdate('acme-desk', 'rt-newer', fd, log);
+      writeTokenUpdate('acme-desk', 'rt-leak', null, log);
+      assert.strictEqual(process.env.TOKEN_UPDATES_FD, undefined, 'taken out of the environment');
     } finally {
       fs.closeSync(fd);
     }
     assert.deepStrictEqual(fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)), [
       { credential: 'acme-desk', refresh_token: 'rt-new' }, { credential: 'acme-desk', refresh_token: 'rt-newer' },
     ]);
-    assert.strictEqual(logs.length, 3);
+    assert.strictEqual(logs.length, 5);
     assert.ok(!logs.join('\n').includes('rt-'), 'no token in a log line');
-    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a forced refresh right after another is skipped: a server that refuses every token costs no refresh per send', async () => {
+    const calls = tokenEndpoint([{ json: { access_token: 'at-1', expires_in: 3600 } }, { json: { access_token: 'at-2', expires_in: 3600 } }, { json: { access_token: 'at-3', expires_in: 3600 } }]);
+    let now = 1_000_000;
+    const t = new TokenSource('acme-desk', { ...google }, { now: () => now });
+    await t.accessToken();
+    assert.strictEqual(await t.accessToken(true), 'at-2');
+    now += 10_000;
+    assert.strictEqual(await t.accessToken(true), 'at-2');
+    now += 30_000;
+    assert.strictEqual(await t.accessToken(true), 'at-3');
+    assert.strictEqual(calls.length, 3);
   });
 
   it('invalid_grant: revoked, every later call fails at once with no request; other errors give the code only', async () => {
@@ -215,6 +242,24 @@ describe('IMAP service: a revoked sign-in stops the mailbox (G1)', () => {
   });
 });
 
+describe('IMAP service: a sign-in revoked by a send', () => {
+  it('a sign-in revoked by a send stops the mailbox before it connects', async () => {
+    tokenEndpoint([{ status: 400, json: { error: 'invalid_grant' } }]);
+    const token = new TokenSource('acme-desk', { ...google });
+    await token.accessToken().catch(() => {});
+    const cfg = testConfig(acmeRouting(), { mailboxCredentials: { 'acme-desk': { username: 'desk@acme.example', password: '', token } } });
+    let connects = 0;
+    const svc = new ImapService({
+      config: cfg, securityConfig: () => ({ operatorEmails: [] }), log: () => {},
+      makeClient: () => ({ connect: async () => { connects++; }, close: async () => {} } as any),
+      now: () => new Date('2026-12-14T15:00:00Z'),
+    });
+    await svc.tick();
+    assert.strictEqual(connects, 0);
+    assert.strictEqual(svc.health().mailboxes['acme-desk'].error, 'oauth-revoked');
+  });
+});
+
 describe('SMTP: XOAUTH2 (G1) and STARTTLS (G9)', () => {
   let smtp: SMTPServer;
   let plain: SMTPServer;
@@ -300,11 +345,16 @@ describe('SMTP: XOAUTH2 (G1) and STARTTLS (G9)', () => {
     assert.deepStrictEqual(tokens, []);
   });
 
-  it('the token endpoint out of reach is a retry, not a failure', async () => {
+  it('the token endpoint out of reach is a retry; a refused client is not', async () => {
     tokenEndpoint(['down']);
     await assert.rejects(
       sendViaSmtp({ host: '127.0.0.1', port, security: 'starttls' }, { user: 'desk@acme.example', pass: '', token: new TokenSource('x', { ...google }) }, mail()),
-      (e: Error & { transient?: boolean }) => e.transient === true,
+      (e: Error & { transient?: boolean }) => e.transient === true && e.message.startsWith('oauth-network:'),
+    );
+    tokenEndpoint([{ status: 401, json: { error: 'invalid_client' } }]);
+    await assert.rejects(
+      sendViaSmtp({ host: '127.0.0.1', port, security: 'starttls' }, { user: 'desk@acme.example', pass: '', token: new TokenSource('x', { ...google }) }, mail()),
+      (e: Error & { transient?: boolean }) => e.transient === false && e.message.startsWith('oauth-error:'),
     );
   });
 
@@ -328,7 +378,7 @@ describe('SMTP: XOAUTH2 (G1) and STARTTLS (G9)', () => {
 });
 
 describe('configuration and one-shot flags (G1, G9)', () => {
-  it('smtp.security: tls or starttls, by port when left out; anything else refuses the mailbox', () => {
+  it('smtp.security: tls or starttls, by port when left out (587 starttls, else tls); anything else refuses the mailbox', () => {
     const smtpOf = (smtp: unknown) => {
       const r = acmeRouting();
       r.imap.mailboxes['acme-desk'].smtp = smtp;
@@ -336,7 +386,7 @@ describe('configuration and one-shot flags (G1, G9)', () => {
     };
     assert.deepStrictEqual(smtpOf({ host: 'smtp.example.com', port: 587 }).mailboxes[0].smtp, { host: 'smtp.example.com', port: 587, security: 'starttls' });
     assert.deepStrictEqual(smtpOf({ host: 'smtp.example.com' }).mailboxes[0].smtp, { host: 'smtp.example.com', port: 465, security: 'tls' });
-    assert.deepStrictEqual(smtpOf({ host: 'smtp.example.com', port: 2525, security: 'tls' }).mailboxes[0].smtp, { host: 'smtp.example.com', port: 2525, security: 'tls' });
+    assert.deepStrictEqual(smtpOf({ host: 'smtp.example.com', port: 2525 }).mailboxes[0].smtp, { host: 'smtp.example.com', port: 2525, security: 'tls' });
     assert.match(smtpOf({ host: 'smtp.example.com', port: 25, security: 'none' }).mailboxErrors['acme-desk'], /security must be tls or starttls/);
   });
 

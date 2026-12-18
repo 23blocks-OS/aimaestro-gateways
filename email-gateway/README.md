@@ -138,8 +138,8 @@ imap:
     acme-desk:
       credential: acme-desk                       # a key under mailboxes: in the credentials file
       smtp: { host: smtp.gmail.com, port: 465 }   # required for send-as through this mailbox
-      # security: tls (implicit TLS, the default on 465) or starttls (TLS required, the default on any other port,
-      # e.g. smtp.office365.com:587). The certificate is always checked; there is no plain-text mode.
+      # security: tls (implicit TLS, the default on any port but 587) or starttls (TLS required, the default on 587,
+      # e.g. smtp.office365.com). The certificate is always checked; there is no plain-text mode.
       max_sends_per_day: 1800                     # optional: SMTP sends in any 24 hours
       live_aliases:                               # in live mode, only these aliases send; each must be in a group
         - { alias: sales@acme.example, from_uid: 48390 }
@@ -665,7 +665,7 @@ Agents send email through AI Maestro messages to `email-gateway`:
 | `HOST_ID` | `localhost` | Host identifier |
 | `CREDENTIALS_FILE` | `./credentials.yaml` | Path to Mandrill API key + webhook keys |
 | `CREDENTIALS_FD` | (unset) | A descriptor number (3 or more) the gateway inherits: the credentials as JSON, in the credentials file's shape, read once at start and closed. When set, `CREDENTIALS_FILE` is not read, the descriptor's `admin_token` and `amp.api_key` win over the environment (a stray `.env` cannot replace them), a wrong-typed one stops the start, and no AMP identity is ever bootstrapped. The writer must close its end |
-| `TOKEN_UPDATES_FD` | (unset) | A descriptor number (3 or more) the gateway inherits for writing: each refresh token a provider rotates, as one JSON line `{"credential":"<name>","refresh_token":"..."}`. Unset or invalid: the new token is kept in memory only (lost at a restart) |
+| `TOKEN_UPDATES_FD` | (unset) | A descriptor number (3 or more) the gateway inherits for writing: each refresh token a provider rotates, as one JSON line `{"credential":"<name>","refresh_token":"..."}`. Checked once at start (an open pipe, socket or file) and taken out of the environment. Unset or invalid: the new token is kept in memory only (lost at a restart) |
 | `ROUTING_FILE` | `./routing.yaml` | Local routing fallback |
 | `OUTBOUND_POLL_INTERVAL_MS` | `30000` | How often to check for outbound requests |
 | `OUTBOUND_SOURCE` | `files` | `files` (local AMP inbox) or `amp-pending` (AI Maestro's pending queue); anything else turns outbound off with an error |
